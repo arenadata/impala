@@ -223,7 +223,7 @@ public final class DialectCheck {
     return next.equals("GO") || next.equals("END") || next.equals("ELSE");
   }
 
-  private static int skipIgnored(String sql, int i) {
+  static int skipIgnored(String sql, int i) {
     while (i < sql.length()) {
       char c = sql.charAt(i);
       if (c == '\uFEFF') {
@@ -249,7 +249,7 @@ public final class DialectCheck {
     return i;
   }
 
-  private static boolean startsWithKeyword(String sql, int i, String keyword) {
+  static boolean startsWithKeyword(String sql, int i, String keyword) {
     if (i < 0 || i + keyword.length() > sql.length()) return false;
     if (!sql.regionMatches(true, i, keyword, 0, keyword.length())) return false;
     int end = i + keyword.length();

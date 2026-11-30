@@ -66,6 +66,7 @@ public final class TsqlRuntimeTest {
     stringCompareDoesNotCoerce();
     stringPlusConcatenatesDigits();
     ownerCanReplaceAndStrangerCannot();
+    memoryStoreListsNames();
     if (failed > 0) {
       System.err.println(failed + " test(s) failed");
       throw new AssertionError(failed + " test(s) failed");
@@ -530,6 +531,20 @@ public final class TsqlRuntimeTest {
         "default", "dave", store, noCreate).next(null);
     check(step.kind == TsqlRuntime.Kind.FAILED, "create should fail");
     check(step.errorMessage.contains("CREATE"), "dave message was " + step.errorMessage);
+  }
+
+  private static void memoryStoreListsNames() {
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("default", "b", "owner", "TSQL");
+    store.upsert("default", "a", "owner", "TSQL");
+    store.upsert("other", "a", "owner", "TSQL");
+    List<String> names = store.list("default");
+    check(names.size() == 2 && "a".equals(names.get(0)) && "b".equals(names.get(1)),
+        "listed " + names);
+    store.drop("default", "a");
+    names = store.list("Default");
+    check(names.size() == 1 && "b".equals(names.get(0)), "after drop " + names);
+    check(store.list("missing").isEmpty(), "missing database");
   }
 
   private static void negativeArgumentSubstitutes() {

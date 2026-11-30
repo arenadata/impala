@@ -45,6 +45,8 @@ class TsqlExecutor {
 
  private:
   Status RunInternal();
+  // SHOW PROCEDURES rows already computed by the frontend. No JNI runtime.
+  Status PublishPreparedRows(const TSqlRequest& request);
   // One STRING cell per output column. Caller does not hold parent_->lock().
   void PublishClientResult(const TsqlChildQuery& child);
   ClientRequestState* parent_;

@@ -117,6 +117,11 @@ TsqlExecutor::~TsqlExecutor() {
 }
 
 Status TsqlExecutor::Admit() {
+  // ADH-TSQL. SHOW PROCEDURES is one metadata read, not a procedure batch.
+  const TExecRequest& exec = parent_->exec_request();
+  if (exec.__isset.tsql_request && exec.tsql_request.__isset.result_rows) {
+    return Status::OK();
+  }
   int limit = FLAGS_tsql_max_concurrent_batches;
   if (limit <= 0) {
     admitted_ = true;
@@ -196,7 +201,34 @@ void TsqlExecutor::PublishClientResult(const TsqlChildQuery& child) {
   }
 }
 
+Status TsqlExecutor::PublishPreparedRows(const TSqlRequest& request) {
+  const TResultSetMetadata& meta = parent_->exec_request().result_set_metadata;
+  vector<TResultRow> rows;
+  rows.reserve(request.result_rows.size());
+  int ncols = meta.columns.size();
+  for (const vector<string>& src : request.result_rows) {
+    TResultRow row;
+    row.__isset.colVals = true;
+    int width = ncols > 0 ? ncols : static_cast<int>(src.size());
+    row.colVals.resize(width);
+    for (int c = 0; c < width && c < static_cast<int>(src.size()); ++c) {
+      row.colVals[c].__set_string_val(src[c]);
+    }
+    rows.push_back(std::move(row));
+  }
+  {
+    lock_guard<mutex> guard(*parent_->lock());
+    parent_->SetResultSet(meta, std::move(rows));
+  }
+  return Status::OK();
+}
+
 Status TsqlExecutor::RunInternal() {
+  // ADH-TSQL. Rows were filled in by the frontend. Do not start the runtime.
+  if (parent_->exec_request().__isset.tsql_request
+      && parent_->exec_request().tsql_request.__isset.result_rows) {
+    return PublishPreparedRows(parent_->exec_request().tsql_request);
+  }
   RETURN_IF_ERROR(InitBridge());
   TSqlRequest request = parent_->exec_request().tsql_request;
   if (FLAGS_tsql_max_steps > 0) request.__set_max_steps(FLAGS_tsql_max_steps);

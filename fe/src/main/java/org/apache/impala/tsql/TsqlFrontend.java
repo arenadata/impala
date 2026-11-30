@@ -19,9 +19,13 @@ package org.apache.impala.tsql;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.function.Predicate;
 
 import org.apache.impala.analysis.Parser;
 import org.apache.impala.authorization.AuthorizationException;
+import org.apache.impala.catalog.FeDb;
 import org.apache.impala.catalog.PrimitiveType;
 import org.apache.impala.common.AnalysisException;
 import org.apache.impala.common.ImpalaException;
@@ -34,6 +38,7 @@ import org.apache.impala.thrift.TQueryCtx;
 import org.apache.impala.thrift.TResultSetMetadata;
 import org.apache.impala.thrift.TSqlRequest;
 import org.apache.impala.thrift.TStmtType;
+import org.apache.impala.util.PatternMatcher;
 import org.apache.impala.util.TSessionStateUtil;
 
 /**
@@ -50,6 +55,14 @@ public final class TsqlFrontend {
       return null;
     }
     String sql = queryCtx.client_request.stmt;
+    ShowProcedures.Stmt show;
+    try {
+      show = ShowProcedures.parse(sql);
+    } catch (TsqlParser.ParseException e) {
+      throw new AnalysisException(e.getMessage());
+    }
+    if (show != null) return showProcedures(frontend, queryCtx, show);
+
     TsqlAst.Script script;
     if (LpsqlParser.looksLikeLpsql(sql)) {
       script = rejectUnlessParsed(sql, true);
@@ -94,6 +107,71 @@ public final class TsqlFrontend {
     request.setUser_has_profile_access(true);
     request.setTsql_request(tsql);
     return request;
+  }
+
+  private static TExecRequest showProcedures(Frontend frontend, TQueryCtx queryCtx,
+      ShowProcedures.Stmt show) throws ImpalaException {
+    String database = show.database != null ? show.database : queryCtx.session.database;
+    if (database == null || database.isEmpty()) {
+      throw new AnalysisException("No database selected for SHOW PROCEDURES");
+    }
+    if (frontend != null) {
+      FeDb db = frontend.getCatalog().getDb(database);
+      if (db == null) {
+        throw new AnalysisException("Database '" + database + "' not found");
+      }
+      database = db.getName();
+    } else {
+      database = database.toLowerCase(Locale.ROOT);
+    }
+
+    TsqlProcedureStore store = frontend == null || frontend.getMetaStoreClientPool() == null
+        ? new TsqlRuntime.MemoryStore()
+        : new TsqlHms(frontend.getMetaStoreClientPool());
+    String pattern = show.pattern == null ? null : show.pattern.toLowerCase(Locale.ROOT);
+    final PatternMatcher matcher = PatternMatcher.createHivePatternMatcher(pattern);
+    List<List<String>> listed;
+    try {
+      listed = ShowProcedures.rows(store, database, new Predicate<String>() {
+        @Override
+        public boolean test(String name) {
+          return matcher.matches(name);
+        }
+      });
+    } catch (RuntimeException e) {
+      String message = e.getMessage();
+      throw new AnalysisException(message == null ? "Could not list procedures" : message);
+    }
+
+    String user = TSessionStateUtil.getEffectiveUser(queryCtx.session);
+    TSqlRequest tsql = new TSqlRequest();
+    tsql.setSource(queryCtx.client_request.stmt);
+    tsql.setDatabase(database);
+    tsql.setOwner(user == null ? "" : user);
+    tsql.setArg_literals(Collections.<String>emptyList());
+    tsql.setResult_rows(listed);
+
+    TResultSetMetadata metadata = new TResultSetMetadata();
+    metadata.setColumns(new ArrayList<TColumn>());
+    metadata.addToColumns(stringColumn("name"));
+    metadata.addToColumns(stringColumn("dialect"));
+    metadata.addToColumns(stringColumn("owner"));
+
+    TExecRequest request = new TExecRequest();
+    request.setStmt_type(TStmtType.TSQL);
+    request.setQuery_options(queryCtx.client_request.query_options);
+    request.setAnalysis_warnings(new ArrayList<String>());
+    request.setResult_set_metadata(metadata);
+    request.setUser_has_profile_access(true);
+    request.setTsql_request(tsql);
+    return request;
+  }
+
+  private static TColumn stringColumn(String name) {
+    TColumn column = new TColumn();
+    column.setColumnName(name);
+    column.setColumnType(ScalarType.createType(PrimitiveType.STRING).toThrift());
+    return column;
   }
 
   private static TsqlAst.Script rejectUnlessParsed(String sql, boolean lpsql)

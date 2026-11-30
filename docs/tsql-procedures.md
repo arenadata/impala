@@ -61,6 +61,36 @@ escapes. `EXEC(@sql)` is already Impala SQL and is not rewritten.
 it. `GetResultSetMetadata` waits until the batch has produced its final schema.
 A loop that runs no SQL yields often enough for cancellation to be noticed.
 
+## Listing procedures
+
+`SHOW PROCEDURES [IN database] [[LIKE] 'pattern']` returns one row per procedure
+in a database. Without `IN`, that database is the current one. `database` may be
+a plain name or backtick-quoted. The pattern uses Hive wildcards (`*` and `|`)
+and is case-insensitive. A trailing semicolon is allowed.
+
+| Column | Meaning |
+|---|---|
+| `name` | Procedure name, lowercase |
+| `dialect` | `TSQL` or `LPSQL`, from the stored batch. Empty when the source has neither keyword |
+| `owner` | Owner recorded at create time |
+
+The statement is not a `TSQL` or `LPSQL` batch. It is recognized before Impala's
+parser. It is not accepted inside a procedure body.
+
+HiveServer2 has no `GetProcedures` call, so the stock Hive JDBC driver answers
+`DatabaseMetaData.getProcedures()` with an empty result and never asks the
+server. A `getFunctions` call that names a schema also returns procedures in
+that schema. `REMARKS` is `stored procedure` and `FUNCTION_NAME` is the
+procedure name. A call with no schema (null, empty or `%`) does not list them,
+so built-in function lookup is unchanged.
+
+The Arenadata `hive-jdbc` driver in the `hive/` checkout (version
+`4.3.0.3-4.5.0-0`, and later releases that include the same change) fills
+`getProcedures()` when the server reports its name as `Impala`. It runs
+``SHOW PROCEDURES IN `db` `` and puts the dialect in `REMARKS`. Against
+HiveServer2 the driver still returns no procedures. `supportsStoredProcedures()`
+is true only for Impala. `getProcedureColumns()` stays empty.
+
 ## Known limits
 
 Client result columns are all STRING. `NULL` concatenated with `+` or `||` is treated

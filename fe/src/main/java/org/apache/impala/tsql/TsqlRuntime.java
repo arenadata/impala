@@ -19,6 +19,7 @@ package org.apache.impala.tsql;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -1016,6 +1017,16 @@ public final class TsqlRuntime {
       String key = key(database, name);
       sources.remove(key);
       ownerNames.remove(key);
+    }
+
+    public List<String> list(String database) {
+      String prefix = (database == null ? "" : database).toLowerCase(Locale.ROOT) + ".";
+      List<String> names = new ArrayList<String>();
+      for (String key : sources.keySet()) {
+        if (key.startsWith(prefix)) names.add(key.substring(prefix.length()));
+      }
+      Collections.sort(names);
+      return names;
     }
 
     public String getSource(String database, String name) {

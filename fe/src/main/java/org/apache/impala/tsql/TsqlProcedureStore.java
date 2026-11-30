@@ -17,11 +17,16 @@
 
 package org.apache.impala.tsql;
 
+import java.util.List;
+
 /**
  * In-memory or HMS-backed procedure catalog. Names are case-insensitive.
  */
 public interface TsqlProcedureStore {
   void upsert(String database, String name, String owner, String source);
+
+  /** Procedure names in one database, lowercase and sorted. Empty when there are none. */
+  List<String> list(String database);
 
   /** The stored batch, starting with TSQL or LPSQL, or null when absent. */
   String getSource(String database, String name);

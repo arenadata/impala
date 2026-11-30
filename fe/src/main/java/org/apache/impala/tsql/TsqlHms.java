@@ -17,8 +17,12 @@
 
 package org.apache.impala.tsql;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 
+import org.apache.hadoop.hive.metastore.api.ListStoredProcedureRequest;
 import org.apache.hadoop.hive.metastore.api.MetaException;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.hadoop.hive.metastore.api.StoredProcedure;
@@ -54,6 +58,28 @@ public final class TsqlHms implements TsqlProcedureStore {
       client.getHiveClient().getThriftClient().getClient().create_stored_procedure(proc);
     } catch (TException e) {
       throw new TsqlParser.ParseException("Could not store procedure " + name
+          + ": " + e.getMessage());
+    }
+  }
+
+  @Override
+  public List<String> list(String database) {
+    if (pool == null || database == null) return Collections.emptyList();
+    ListStoredProcedureRequest request = new ListStoredProcedureRequest(CATALOG);
+    request.setDbName(database);
+    try (MetaStoreClient client = pool.getClient()) {
+      List<String> names = client.getHiveClient().getThriftClient().getClient()
+          .get_all_stored_procedures(request);
+      List<String> out = new ArrayList<String>();
+      if (names != null) {
+        for (String name : names) {
+          if (name != null) out.add(name.toLowerCase(Locale.ROOT));
+        }
+      }
+      Collections.sort(out);
+      return out;
+    } catch (TException e) {
+      throw new TsqlParser.ParseException("Could not list procedures in " + database
           + ": " + e.getMessage());
     }
   }
