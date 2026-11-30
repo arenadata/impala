@@ -23,16 +23,32 @@ import org.apache.hive.service.rpc.thrift.TOperationHandle;
 /**
  * A statement started on a loopback session: its result is ready to be fetched.
  * Statements without a result set (DDL, DML) have already finished: no session, no
- * operation, empty schema.
+ * operation, empty schema, and the rows they modified.
  */
 final class StartedStatement {
   final LoopbackSession session;
   final TOperationHandle operation;
   final Schema schema;
+  /** Rows modified by a finished statement (-1: unknown or DDL). */
+  final long updateCount;
 
   StartedStatement(LoopbackSession session, TOperationHandle operation, Schema schema) {
+    this(session, operation, schema, -1);
+  }
+
+  private StartedStatement(LoopbackSession session, TOperationHandle operation,
+      Schema schema, long updateCount) {
     this.session = session;
     this.operation = operation;
     this.schema = schema;
+    this.updateCount = updateCount;
   }
+
+  /** A statement without a result set that already ran. */
+  static StartedStatement finished(Schema emptySchema, long updateCount) {
+    return new StartedStatement(null, null, emptySchema, updateCount);
+  }
+
+  /** True if the statement already ran to completion (no result to fetch). */
+  boolean isFinished() { return operation == null; }
 }

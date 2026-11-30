@@ -67,16 +67,24 @@ final class LoopbackSessions implements AutoCloseable {
   /** Sessions to the coordinator's HS2 port as configured. */
   static LoopbackSessions create(LoopbackConfig config) throws IOException {
     LoopbackLogin login = config.kerberos() ? new LoopbackLogin(config) : null;
-    SSLSocketFactory tls = config.ssl
-        ? TlsUtil.socketFactoryTrusting(new File(config.caCertificate),
-              "HS2 loopback CA (--ssl_client_ca_certificate or the system CA list)")
-        : null;
-    LOG.info("HS2 loopback: {}:{} ({}{}, {})", config.host, config.port,
-        tls != null ? "TLS" : "plaintext",
+    SSLSocketFactory tls = null;
+    String trust = "";
+    if (config.ssl && !config.caCertificate.isEmpty()) {
+      tls = TlsUtil.socketFactoryTrusting(new File(config.caCertificate),
+          "HS2 loopback CA (--ssl_client_ca_certificate or the system CA bundle)");
+      trust = " trusting " + config.caCertificate;
+    } else if (config.ssl) {
+      // no CA file found: the JVM's default truststore
+      tls = (SSLSocketFactory) SSLSocketFactory.getDefault();
+      trust = " trusting the JVM truststore";
+    }
+    LOG.info("HS2 loopback: {}:{} ({}{}{}, {})", config.host, config.port,
+        tls != null ? "TLS" : "plaintext", trust,
         config.kerberos() ? ", Kerberos as " + config.principal : "",
         config.doAs ? "impala.doas.user" : "session user name");
+    SSLSocketFactory socketFactory = tls;
     return new LoopbackSessions(
-        user -> LoopbackSession.open(config, login, tls, user),
+        user -> LoopbackSession.open(config, login, socketFactory, user),
         config.idleTimeoutMs, config.maxSessionsPerUser);
   }
 

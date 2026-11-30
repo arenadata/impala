@@ -23,27 +23,34 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.arrow.flight.CallOption;
 import org.apache.arrow.flight.CancelFlightInfoRequest;
 import org.apache.arrow.flight.CancelStatus;
 import org.apache.arrow.flight.FlightCallHeaders;
 import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightProducer;
+import org.apache.arrow.flight.FlightServerMiddleware;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.HeaderCallOption;
 import org.apache.arrow.flight.sql.FlightSqlClient;
+import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.hive.service.rpc.thrift.TColumn;
 import org.apache.hive.service.rpc.thrift.TI32Column;
+import org.apache.hive.service.rpc.thrift.TOperationHandle;
 import org.apache.hive.service.rpc.thrift.TTypeId;
+import org.apache.impala.shaded.flight.com.google.protobuf.ByteString;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -72,6 +79,7 @@ public class ImpalaFlightStatementTest {
     conf.port = 0;
     conf.authMethods = "none";
     conf.fetchRows = 2;
+    conf.clientWaitMs = 1000;
     conf.loopbackHost = "127.0.0.1";
     conf.loopbackPort = hs2_.port;
     conf.loopbackSsl = false;
@@ -143,6 +151,132 @@ public class ImpalaFlightStatementTest {
     assertEquals(1, hs2_.opened.size());
   }
 
+  /**
+   * Impala returns no rows with more to come when the coordinator has none within
+   * fetch_rows_timeout_ms (a slow query): the stream must go on.
+   */
+  @Test
+  public void testEmptyFetchWithMoreRowsDoesNotEndTheStream() throws Exception {
+    hs2_.on("select id, name from slow")
+        .schema(column("id", TTypeId.INT_TYPE), column("name", TTypeId.STRING_TYPE))
+        .page(FakeHs2.ints(1), strings("a"))
+        .page(FakeHs2.ints(), strings())
+        .page(FakeHs2.ints(2), strings("b"));
+    assertEquals(Arrays.asList("1:a", "2:b"),
+        rows(sql_.execute("select id, name from slow", ALICE), ALICE, null));
+  }
+
+  /**
+   * A client that stops reading gets an error, never a cut-off "complete" result. The
+   * producer is called directly with a listener that never becomes ready (over the
+   * network the Arrow client buffers the stream, so the server would not wait).
+   */
+  @Test
+  public void testSlowReaderGetsAnError() throws Exception {
+    hs2_.on("select id, name from t")
+        .schema(column("id", TTypeId.INT_TYPE), column("name", TTypeId.STRING_TYPE))
+        .page(FakeHs2.ints(1), strings("a"))
+        .page(FakeHs2.ints(2), strings("b"));
+    List<String> calls = new ArrayList<>();
+    Throwable[] error = {null};
+    FlightProducer.ServerStreamListener listener = (FlightProducer.ServerStreamListener)
+        Proxy.newProxyInstance(getClass().getClassLoader(),
+            new Class<?>[] {FlightProducer.ServerStreamListener.class},
+            (proxy, method, args) -> {
+              calls.add(method.getName());
+              if (method.getName().equals("error")) error[0] = (Throwable) args[0];
+              // never ready, never cancelled
+              return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+            });
+    try (LoopbackSessions sessions =
+             LoopbackSessions.create(new LoopbackConfig(loopbackConf()));
+         QueryRegistry queries = new QueryRegistry(sessions, 60_000);
+         PreparedRegistry prepared = new PreparedRegistry(s -> {}, 60_000, 60_000);
+         BufferAllocator allocator = new RootAllocator()) {
+      ImpalaFlightSqlProducer producer = new ImpalaFlightSqlProducer("test", sessions,
+          queries, prepared, allocator, 2, 200, new ClientStates(60));
+      LoopbackSession session = sessions.borrow("alice");
+      TOperationHandle op = session.execute("select id, name from t");
+      String id = queries.register("alice", session, op,
+          HiveRowSetConverter.arrowSchema(session.resultSchema(op)));
+      producer.getStreamStatement(TicketStatementQuery.newBuilder()
+          .setStatementHandle(ByteString.copyFromUtf8(id)).build(),
+          context("alice"), listener);
+    }
+    assertTrue(calls.toString(), calls.contains("error"));
+    assertTrue(calls.toString(), !calls.contains("completed"));
+    assertTrue(calls.toString(), !calls.contains("putNext"));
+    assertEquals(FlightStatusCode.TIMED_OUT,
+        ((FlightRuntimeException) error[0]).status().code());
+    assertEquals(1, hs2_.cancelledOperations.get());
+  }
+
+  private static FlightProducer.CallContext context(String user) {
+    return new FlightProducer.CallContext() {
+      @Override public String peerIdentity() { return user; }
+      @Override public boolean isCancelled() { return false; }
+      @Override public <T extends FlightServerMiddleware> T getMiddleware(
+          FlightServerMiddleware.Key<T> key) {
+        return null;
+      }
+      @Override public Map<FlightServerMiddleware.Key<?>, FlightServerMiddleware>
+          getMiddleware() {
+        return Collections.emptyMap();
+      }
+    };
+  }
+
+  /** A client that goes away while the query runs: the query is cancelled. */
+  @Test
+  public void testClientCancelStopsARunningQuery() throws Exception {
+    FakeHs2.Script slow = hs2_.on("select slow").schema(column("x", TTypeId.STRING_TYPE))
+        .page(strings("never"));
+    slow.stillExecutingFetches = Integer.MAX_VALUE;
+    slow.fetchDelayMs = 20;
+    FlightInfo info = sql_.execute("select slow", ALICE);
+    FlightStream stream = sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE);
+    Thread.sleep(200);
+    stream.cancel("client gone", null);
+    closeQuietly(stream);
+    waitFor(() -> hs2_.cancelledOperations.get() == 1);
+    // the operation was closed and the session went back to the pool
+    waitFor(() -> hs2_.closedOperations.get() == 1);
+  }
+
+  private static void closeQuietly(FlightStream stream) {
+    try {
+      stream.close();
+    } catch (Exception e) {
+      // cancelled or failed streams may fail to close
+    }
+  }
+
+  private static void waitFor(java.util.function.BooleanSupplier condition)
+      throws InterruptedException {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (!condition.getAsBoolean()) {
+      assertTrue("condition not met within 10 s", System.currentTimeMillis() < deadline);
+      Thread.sleep(20);
+    }
+  }
+
+  /**
+   * A client that does not send its bearer token back (this one sends x-user-name with
+   * every call) has no session state: its USE / SET / UNSET are rejected.
+   */
+  @Test
+  public void testSessionStatementsNeedAClientSession() {
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "USE needs a Flight SQL session",
+        () -> sql_.execute("use db2", ALICE));
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "SET needs a Flight SQL session",
+        () -> sql_.executeUpdate("set mem_limit=1g", ALICE));
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "UNSET needs a Flight SQL session",
+        () -> sql_.getExecuteSchema("unset mem_limit", ALICE));
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "db.table",
+        () -> sql_.prepare(" /* c */ USE db2", ALICE));
+    assertTrue(hs2_.statements.isEmpty());
+  }
+
   @Test
   public void testColumnMetadataInFlightInfoAndStream() throws Exception {
     hs2_.on("select id, name from t")
@@ -209,10 +343,19 @@ public class ImpalaFlightStatementTest {
         "AuthorizationException: User 'alice' does not have privileges to access: secret";
     hs2_.on("select boom").schema(column("x", TTypeId.STRING_TYPE)).fetchError =
         "Query 1 failed: something went wrong";
+    hs2_.on("select * from ambiguous").executeError =
+        "Query 1 failed:\nAnalysisException: Column/field reference is ambiguous";
+    // exception and status names inside a message do not count
+    hs2_.on("select * from cancelled_orders").executeError =
+        "Failed to open hdfs://nn/wh/Cancelled_orders/1.parq: no AnalysisException here";
     assertCode(FlightStatusCode.INVALID_ARGUMENT, "Could not resolve table reference",
         () -> sql_.execute("select * from missing", ALICE));
     assertCode(FlightStatusCode.UNAUTHORIZED, "does not have privileges",
         () -> sql_.execute("select * from secret", ALICE));
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "is ambiguous",
+        () -> sql_.execute("select * from ambiguous", ALICE));
+    assertCode(FlightStatusCode.INTERNAL, "Cancelled_orders",
+        () -> sql_.execute("select * from cancelled_orders", ALICE));
     FlightInfo info = sql_.execute("select boom", ALICE);
     assertCode(FlightStatusCode.INTERNAL, "something went wrong",
         () -> drain(info, ALICE));

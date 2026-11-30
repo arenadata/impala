@@ -83,6 +83,10 @@ final class FakeHs2 implements AutoCloseable {
     String executeError;
     String fetchError;
     Map<String, Long> dmlRows; // CloseImpalaOperation result for DML
+    /** FetchResults calls answered STILL_EXECUTING before the first page. */
+    int stillExecutingFetches;
+    /** Delay of each FetchResults call (Impala's fetch_rows_timeout_ms). */
+    long fetchDelayMs;
 
     Script schema(TColumnDesc... columns) {
       schema = new TTableSchema(Arrays.asList(columns));
@@ -100,11 +104,16 @@ final class FakeHs2 implements AutoCloseable {
   private static final class Operation {
     final Script script;
     int nextPage;
+    int stillExecuting;
     Operation(Script script) { this.script = script; }
   }
 
   final List<TOpenSessionReq> opened = new CopyOnWriteArrayList<>();
   final List<String> statements = new CopyOnWriteArrayList<>();
+  /** The confOverlay (query options) of each statement, in the order of 'statements'. */
+  final List<Map<String, String>> overlays = new CopyOnWriteArrayList<>();
+  /** A query option name ExecuteStatement rejects in a confOverlay, like Impala. */
+  volatile String invalidOption;
   final AtomicInteger closedSessions = new AtomicInteger();
   final AtomicInteger closedOperations = new AtomicInteger();
   final AtomicInteger cancelledOperations = new AtomicInteger();
@@ -244,6 +253,13 @@ final class FakeHs2 implements AutoCloseable {
         TExecuteStatementReq req = (TExecuteStatementReq) args[0];
         String sql = req.getStatement();
         statements.add(sql);
+        Map<String, String> overlay = req.isSetConfOverlay()
+            ? req.getConfOverlay() : Collections.<String, String>emptyMap();
+        overlays.add(overlay);
+        if (invalidOption != null && overlay.containsKey(invalidOption)) {
+          return new TExecuteStatementResp(
+              error("Invalid query option: " + invalidOption));
+        }
         // the client sees a TApplicationException, like a broken connection
         if ("break".equals(sql)) throw new TException("connection broken");
         Script script = scriptFor(sql, session(req.getSessionHandle()));
@@ -266,6 +282,19 @@ final class FakeHs2 implements AutoCloseable {
       }
       case "FetchResults": {
         Operation op = operation(((TFetchResultsReq) args[0]).getOperationHandle());
+        if (op.script.fetchDelayMs > 0) {
+          try {
+            Thread.sleep(op.script.fetchDelayMs);
+          } catch (InterruptedException e) {
+            throw new TException(e);
+          }
+        }
+        if (op.stillExecuting++ < op.script.stillExecutingFetches) {
+          TFetchResultsResp running =
+              new TFetchResultsResp(new TStatus(TStatusCode.STILL_EXECUTING_STATUS));
+          running.setHasMoreRows(true);
+          return running;
+        }
         if (op.script.fetchError != null) {
           return new TFetchResultsResp(error(op.script.fetchError));
         }

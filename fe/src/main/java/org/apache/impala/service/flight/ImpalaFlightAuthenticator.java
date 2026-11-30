@@ -51,7 +51,8 @@ import com.google.common.base.Splitter;
  *   auth_to_local rules, as for HiveServer2</li>
  *   <li>after either, the response carries {@code authorization: Bearer <token>}
  *   ({@link GeneratedBearerTokenAuthenticator}), valid on this coordinator for
- *   {@link FlightSqlConfig#tokenTtlMinutes} minutes after its last use</li>
+ *   {@link FlightSqlConfig#tokenTtlMinutes} minutes after its last use; it also
+ *   identifies the client for its session state ({@link ClientStates})</li>
  * </ul>
  * --flight_sql_auth_methods (default: those of HS2) lists the enabled methods:
  * {@code kerberos}, {@code ldap}, or {@code none} alone (no authentication: user from
@@ -79,7 +80,7 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   public static CallHeaderAuthenticator create(FlightSqlConfig config)
       throws IOException {
     ImpalaFlightAuthenticator auth = new ImpalaFlightAuthenticator(config);
-    if (auth.methods_.contains(Method.NONE)) return auth;
+    // with none too: the bearer token identifies the client for its session state
     int ttl = config.tokenTtlMinutes;
     Preconditions.checkArgument(ttl > 0, "token lifetime must be positive");
     return new GeneratedBearerTokenAuthenticator(auth, ttl);

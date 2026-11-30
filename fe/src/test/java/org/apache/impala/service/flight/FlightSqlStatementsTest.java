@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import org.junit.Test;
 
@@ -29,15 +30,57 @@ public class FlightSqlStatementsTest {
   public void testIsQuery() {
     for (String q : new String[] {"select 1", "  WITH a AS (SELECT 1) SELECT * FROM a",
         "values (1)", "show tables", "describe t", "desc t", "explain select 1",
-        "(select 1) union all (select 2)", "-- c\n/* d */ select 1"}) {
+        "(select 1) union all (select 2)", "-- c\n/* d */ select 1",
+        "with a as (select 1 x) select x from a union all select 2",
+        // does not parse: taken for a query, running it reports the error
+        "with broken"}) {
       assertTrue(q, FlightSqlStatements.isQuery(q));
     }
     for (String q : new String[] {"create table t (a int)", "insert into t values (1)",
         "drop table t", "use db", "set mem_limit=1g", "invalidate metadata t", "", "  ",
-        null, "/* unterminated"}) {
+        null, "/* unterminated", "with a as (select 1 x) insert into t select x from a",
+        "WITH a AS (SELECT 1 x) INSERT OVERWRITE t SELECT x FROM a",
+        "with a as (select 1 x) upsert into t select x from a"}) {
       assertFalse(String.valueOf(q), FlightSqlStatements.isQuery(q));
     }
     assertEquals("select", FlightSqlStatements.firstKeyword("--x\nSELECT 1"));
     assertNull(FlightSqlStatements.firstKeyword("-- only a comment"));
+  }
+
+  @Test
+  public void testSessionStatements() {
+    assertSession("USE", "db2", null, "use db2");
+    assertSession("USE", "my db", null, " /* c */ USE `My DB`;");
+    assertSession("SET", "mem_limit", "1g", "set MEM_LIMIT=1g");
+    assertSession("SET", "mem_limit", "2gb", "SET mem_limit = '2gb' ;");
+    assertSession("SET", "num_nodes", "-1", "set num_nodes=-1");
+    assertSession("SET", "explain_level", "", "set explain_level=''");
+    assertSession("SET", "request_pool", "root.a-b", "set request_pool=\"root.a-b\"");
+    assertSession("UNSET", "mem_limit", null, "unset mem_limit");
+    assertSession("UNSET_ALL", null, null, "UNSET ALL");
+    // SET and SET ALL list the options: queries, not session changes
+    for (String q : new String[] {"set", "SET ALL;", "select 1", "", null}) {
+      assertNull(String.valueOf(q), FlightSqlStatements.sessionStatement(q));
+    }
+    assertTrue(FlightSqlStatements.isQuery("set"));
+    assertTrue(FlightSqlStatements.isQuery("set all"));
+    assertFalse(FlightSqlStatements.isQuery("set mem_limit=1g"));
+    // statements it cannot read are rejected, never run
+    for (String q : new String[] {"use", "use a b", "use db.t", "set mem_limit",
+        "set mem_limit 1g", "unset", "unset a b", "(use db)"}) {
+      try {
+        FlightSqlStatements.sessionStatement(q);
+        fail("not rejected: " + q);
+      } catch (FlightSqlStatements.SessionSyntaxException e) {
+        assertTrue(e.getMessage(), e.getMessage().startsWith("Cannot read this"));
+      }
+    }
+  }
+
+  private static void assertSession(String kind, String name, String value, String sql) {
+    FlightSqlStatements.SessionStatement s = FlightSqlStatements.sessionStatement(sql);
+    assertEquals(sql, kind, s.kind.name());
+    assertEquals(sql, name, s.name);
+    assertEquals(sql, value, s.value);
   }
 }

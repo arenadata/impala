@@ -39,6 +39,8 @@ import com.google.common.annotations.VisibleForTesting;
  * handed to the first execution, later executions run the query again (as in Kyuubi).
  * A kept result not used within the cached-result TTL is discarded (the statement stays,
  * its next execution runs the query); handles idle longer than the idle TTL are dropped.
+ * A kept result holds a loopback session: when a user has none left, the oldest kept
+ * result of that user is discarded ({@link #discardOldestCached}).
  */
 final class PreparedRegistry implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PreparedRegistry.class);
@@ -59,8 +61,14 @@ final class PreparedRegistry implements AutoCloseable {
       this.sql = sql;
       this.isQuery = isQuery;
       this.schema = schema;
-      pending_ = cached == null ? Pending.NONE
-          : Pending.cached(cached, System.currentTimeMillis());
+      long now = System.currentTimeMillis();
+      if (cached == null) {
+        pending_ = Pending.NONE;
+      } else if (cached.isFinished()) {
+        pending_ = Pending.ranAtPrepare(cached.updateCount, now);
+      } else {
+        pending_ = Pending.cached(cached, now);
+      }
     }
 
     /** The pending work; reset to none. */
@@ -78,33 +86,50 @@ final class PreparedRegistry implements AutoCloseable {
       return takePending().cached;
     }
 
+    /** When the kept result was started, or Long.MAX_VALUE if there is none. */
+    private synchronized long cachedSinceMs() {
+      return pending_.kind == Pending.Kind.CACHED ? pending_.atMs : Long.MAX_VALUE;
+    }
+
     void touch() { lastUseMs_ = System.currentTimeMillis(); }
   }
 
   /** Pending work of a prepared statement; taken (and reset to NONE) by an execution. */
   static final class Pending {
-    enum Kind { NONE, CACHED, UPDATE_RAN }
+    /**
+     * CACHED: a query started at prepare time; UPDATE_RAN: an update just ran through
+     * DoPut; RAN_AT_PREPARE: a statement taken for a query turned out to have no result
+     * set, so it already ran when it was prepared.
+     */
+    enum Kind { NONE, CACHED, UPDATE_RAN, RAN_AT_PREPARE }
 
-    static final Pending NONE = new Pending(Kind.NONE, null, 0);
+    static final Pending NONE = new Pending(Kind.NONE, null, 0, -1);
 
     final Kind kind;
     /** The result started at prepare time (CACHED), else null. */
     final StartedStatement cached;
-    /** CACHED: when the result was started; UPDATE_RAN: when the update ran. */
+    /** When the result was started, the update ran or the statement was prepared. */
     final long atMs;
+    /** RAN_AT_PREPARE: rows the statement modified (-1: unknown). */
+    final long updateCount;
 
-    private Pending(Kind kind, StartedStatement cached, long atMs) {
+    private Pending(Kind kind, StartedStatement cached, long atMs, long updateCount) {
       this.kind = kind;
       this.cached = cached;
       this.atMs = atMs;
+      this.updateCount = updateCount;
     }
 
     static Pending cached(StartedStatement cached, long atMs) {
-      return new Pending(Kind.CACHED, cached, atMs);
+      return new Pending(Kind.CACHED, cached, atMs, -1);
     }
 
     static Pending updateRan(long atMs) {
-      return new Pending(Kind.UPDATE_RAN, null, atMs);
+      return new Pending(Kind.UPDATE_RAN, null, atMs, -1);
+    }
+
+    static Pending ranAtPrepare(long updateCount, long atMs) {
+      return new Pending(Kind.RAN_AT_PREPARE, null, atMs, updateCount);
     }
   }
 
@@ -123,6 +148,9 @@ final class PreparedRegistry implements AutoCloseable {
     switch (pending.kind) {
       case CACHED:
         return Execution.USE_CACHED;
+      case RAN_AT_PREPARE:
+        // it already ran: its (empty) result, not a second run
+        return Execution.EMPTY_RESULT;
       case UPDATE_RAN:
         return !isQuery && nowMs - pending.atMs <= UPDATE_RESULT_WINDOW_MS
             ? Execution.EMPTY_RESULT : Execution.RUN;
@@ -173,6 +201,34 @@ final class PreparedRegistry implements AutoCloseable {
     if (p == null || !prepared_.remove(id, p)) return false;
     discardQuietly(p.takePending().cached);
     return true;
+  }
+
+  /**
+   * Discards the oldest result kept for an unexecuted prepared query of 'owner', which
+   * frees its loopback session; false if there is none.
+   */
+  boolean discardOldestCached(String owner) {
+    while (true) {
+      Prepared oldest = null;
+      long oldestMs = Long.MAX_VALUE;
+      for (Prepared p : prepared_.values()) {
+        if (!p.owner.equals(owner)) continue;
+        long since = p.cachedSinceMs();
+        if (since < oldestMs) {
+          oldest = p;
+          oldestMs = since;
+        }
+      }
+      if (oldest == null) return false;
+      // null if an execution took it meanwhile: look again
+      StartedStatement s = oldest.takeCachedOlderThan(oldestMs);
+      if (s != null) {
+        LOG.info("{} has no loopback session left, stopping the result of an unexecuted "
+            + "prepared Flight SQL query", owner);
+        discardQuietly(s);
+        return true;
+      }
+    }
   }
 
   /** Discards kept results older than the cached TTL and drops idle handles. */

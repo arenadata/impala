@@ -79,6 +79,7 @@ public class ImpalaFlightPreparedTest {
     conf.loopbackPort = hs2_.port;
     conf.loopbackSsl = false;
     conf.loopbackDoAs = true;
+    conf.loopbackMaxSessionsPerUser = 2;
     server_ = ImpalaFlightSqlServer.start(conf);
     allocator_ = new RootAllocator();
     sql_ = ImpalaFlightSqlServerTest.clientFor(allocator_, server_);
@@ -174,6 +175,66 @@ public class ImpalaFlightPreparedTest {
     ps.close(ALICE);
   }
 
+  /** WITH ... INSERT is an update: not run at prepare, run once by executeUpdate. */
+  @Test
+  public void testWithInsertRunsOnce() throws Exception {
+    String sql = "with a as (select 1 x) insert into t select x from a";
+    hs2_.on(sql).dmlRows = Collections.singletonMap("", 1L);
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+    assertEquals(0, ps.getResultSetSchema().getFields().size());
+    assertTrue("nothing runs at prepare", hs2_.statements.isEmpty());
+    assertEquals(1, ps.executeUpdate(ALICE));
+    // the JDBC driver's result request right after does not run it again
+    assertEquals(Collections.emptyList(), rows(ps.execute(ALICE)));
+    assertEquals(Collections.singletonList(sql), hs2_.statements);
+    ps.close(ALICE);
+  }
+
+  /**
+   * A statement taken for a query that has no result set ran at prepare time: its
+   * update and its result report that run, it is not run again.
+   */
+  @Test
+  public void testStatementWithoutResultSetRanAtPrepareRunsOnce() throws Exception {
+    String sql = "show nothing";
+    hs2_.on(sql).dmlRows = Collections.singletonMap("", 3L);
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+    assertEquals(0, ps.getResultSetSchema().getFields().size());
+    assertEquals(1, hs2_.statements.size());
+    assertEquals(3, ps.executeUpdate(ALICE));
+    assertEquals(Collections.emptyList(), rows(ps.execute(ALICE)));
+    assertEquals(1, hs2_.statements.size());
+    ps.close(ALICE);
+
+    FlightSqlClient.PreparedStatement other = sql_.prepare(sql, ALICE);
+    assertEquals(Collections.emptyList(), rows(other.execute(ALICE)));
+    assertEquals(2, hs2_.statements.size());
+    other.close(ALICE);
+  }
+
+  /**
+   * Prepared but unexecuted queries hold sessions: with none left, the oldest result is
+   * stopped (that statement runs again when executed) instead of failing the call.
+   */
+  @Test
+  public void testOldestPreparedResultMakesRoomForANewCall() throws Exception {
+    FlightSqlClient.PreparedStatement first = sql_.prepare(QUERY, ALICE);
+    Thread.sleep(5);
+    FlightSqlClient.PreparedStatement second = sql_.prepare(QUERY, ALICE);
+    // both sessions are held by the prepared results: this call frees the first
+    sql_.executeUpdate("drop table t", ALICE);
+    assertEquals(1, hs2_.cancelledOperations.get());
+    assertEquals(2, hs2_.opened.size());
+    assertEquals(3, hs2_.statements.size());
+    // the second still has its result, the first runs again
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(second.execute(ALICE)));
+    assertEquals(3, hs2_.statements.size());
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(first.execute(ALICE)));
+    assertEquals(4, hs2_.statements.size());
+    first.close(ALICE);
+    second.close(ALICE);
+  }
+
   @Test
   public void testQueryThroughTheUpdatePath() {
     FlightSqlClient.PreparedStatement ps = sql_.prepare(QUERY, ALICE);
@@ -233,7 +294,9 @@ public class ImpalaFlightPreparedTest {
   @Test
   public void testRegistryExpiry() {
     AtomicInteger discarded = new AtomicInteger();
-    StartedStatement started = new StartedStatement(null, null, null);
+    // a running result (an operation): kept for the first execution
+    StartedStatement started = new StartedStatement(null,
+        new org.apache.hive.service.rpc.thrift.TOperationHandle(), null);
     try (PreparedRegistry registry =
              new PreparedRegistry(s -> discarded.incrementAndGet(), 1000, 10000)) {
       String id = registry.register("alice", "select 1", true, null, started);
@@ -259,6 +322,9 @@ public class ImpalaFlightPreparedTest {
         PreparedRegistry.Pending.cached(started, now), true, now));
     assertEquals(PreparedRegistry.Execution.RUN,
         PreparedRegistry.nextExecution(PreparedRegistry.Pending.NONE, false, now));
+    // ran when it was prepared: never again for its first execution
+    assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
+        PreparedRegistry.Pending.ranAtPrepare(2, now - 10 * window), false, now));
     // right after an update: its result request does not run it again
     assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
         PreparedRegistry.Pending.updateRan(now - window), false, now));

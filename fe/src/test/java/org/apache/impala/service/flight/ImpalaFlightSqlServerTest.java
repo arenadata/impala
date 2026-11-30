@@ -22,6 +22,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.io.File;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -211,7 +212,8 @@ public class ImpalaFlightSqlServerTest {
     assertEquals("coord.example.com", c.loopbackHost);
     assertEquals(21050, c.loopbackPort);
     assertTrue(c.loopbackSsl);
-    assertEquals(FlightSqlConfig.SYSTEM_CA_CERTIFICATES, c.loopbackCaCertificate);
+    assertEquals(FlightSqlConfig.firstReadable(FlightSqlConfig.SYSTEM_CA_BUNDLES),
+        c.loopbackCaCertificate);
     assertEquals("impala/_HOST@EXAMPLE.COM", c.loopbackPrincipal);
     assertEquals("/etc/impala.keytab", c.loopbackKeytab);
     assertNull(c.loopbackDoAs);
@@ -233,6 +235,56 @@ public class ImpalaFlightSqlServerTest {
     assertTrue(!c.tls() && !c.loopbackSsl);
     cfg.enable_ldap_auth = true;
     assertEquals("ldap", FlightSqlConfig.fromBackend(cfg).authMethods);
+  }
+
+  /** The system CA bundle is looked up (Debian or RHEL paths), else the JVM's. */
+  @Test
+  public void testLoopbackCaFallback() throws Exception {
+    File bundle = File.createTempFile("ca-bundle", ".crt");
+    try {
+      assertEquals(bundle.getPath(), FlightSqlConfig.firstReadable(
+          java.util.Arrays.asList("/nonexistent/ca.crt", bundle.getPath())));
+      assertEquals("", FlightSqlConfig.firstReadable(
+          java.util.Collections.singletonList("/nonexistent/ca.crt")));
+    } finally {
+      bundle.delete();
+    }
+    // no CA file: TLS to HS2 with the JVM truststore (nothing connects yet)
+    FlightSqlConfig conf = plaintextOnLoopback();
+    conf.loopbackSsl = true;
+    conf.loopbackCaCertificate = "";
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf)) {
+      assertTrue(server.getPort() > 0);
+    }
+  }
+
+  /** A start that fails after the registries were created stops their threads. */
+  @Test
+  public void testFailedStartStopsItsThreads() throws Exception {
+    try (java.net.ServerSocket taken = new java.net.ServerSocket(0, 1,
+             java.net.InetAddress.getByName("127.0.0.1"))) {
+      FlightSqlConfig conf = plaintextOnLoopback();
+      conf.port = taken.getLocalPort();
+      long before = flightThreads();
+      try {
+        ImpalaFlightSqlServer.start(conf).close();
+        fail("the port is taken");
+      } catch (java.io.IOException e) {
+        // expected
+      }
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (flightThreads() > before) {
+        assertTrue("reaper threads still running", System.currentTimeMillis() < deadline);
+        Thread.sleep(20);
+      }
+    }
+  }
+
+  private static long flightThreads() {
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> t.isAlive() && t.getName().startsWith("flight-sql-")
+            && t.getName().endsWith("-reaper"))
+        .count();
   }
 
   @Test
