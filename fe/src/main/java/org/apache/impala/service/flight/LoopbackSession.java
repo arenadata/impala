@@ -20,10 +20,12 @@ package org.apache.impala.service.flight;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -89,6 +91,11 @@ final class LoopbackSession implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(LoopbackSession.class);
 
   static final String DOAS_KEY = "impala.doas.user";
+  /** Error of a statement stopped because its Flight SQL call was cancelled. */
+  static final String CANCELLED_BY_CLIENT =
+      "Cancelled: the Flight SQL call was cancelled";
+  private static final BooleanSupplier NEVER = () -> false;
+  static final String DEFAULT_DATABASE = "default";
   private static final int FETCH_ROWS = 1024;
 
   final String user;
@@ -96,6 +103,8 @@ final class LoopbackSession implements AutoCloseable {
   private final ImpalaHiveServer2Service.Client client_;
   private final TSessionHandle session_;
   private volatile boolean broken_;
+  /** The session's current database (HS2 starts in "default"); changed by useDatabase. */
+  private String database_ = DEFAULT_DATABASE;
   private volatile long lastUsedMs_ = System.currentTimeMillis();
 
   private LoopbackSession(String user, TTransport transport,
@@ -177,11 +186,21 @@ final class LoopbackSession implements AutoCloseable {
   long lastUsedMs() { return lastUsedMs_; }
   void touch() { lastUsedMs_ = System.currentTimeMillis(); }
 
-  /** Starts 'sql'; Impala plans it before returning, so the result schema is known. */
   TOperationHandle execute(String sql) throws LoopbackException {
+    return execute(sql, Collections.emptyMap());
+  }
+
+  /**
+   * Starts 'sql' with the query options 'options' (confOverlay: for this statement only,
+   * the session keeps none); Impala plans it before returning, so the result schema is
+   * known.
+   */
+  TOperationHandle execute(String sql, Map<String, String> options)
+      throws LoopbackException {
     try {
-      TExecuteStatementResp exec =
-          client_.ExecuteStatement(new TExecuteStatementReq(session_, sql));
+      TExecuteStatementReq req = new TExecuteStatementReq(session_, sql);
+      if (!options.isEmpty()) req.setConfOverlay(new HashMap<>(options));
+      TExecuteStatementResp exec = client_.ExecuteStatement(req);
       check(exec.getStatus());
       return exec.getOperationHandle();
     } catch (TException e) {
@@ -203,11 +222,19 @@ final class LoopbackSession implements AutoCloseable {
     }
   }
 
-  /**
-   * Next rows (at most 'maxRows'); blocks until rows are available (Impala answers
-   * STILL_EXECUTING after fetch_rows_timeout_ms, then this asks again).
-   */
   TFetchResultsResp fetch(TOperationHandle op, int maxRows) throws LoopbackException {
+    return fetch(op, maxRows, NEVER);
+  }
+
+  /**
+   * Next rows (at most 'maxRows'); blocks until the query has a result (Impala answers
+   * STILL_EXECUTING after fetch_rows_timeout_ms, then this asks again unless 'cancelled'
+   * says the caller is gone: then the operation is cancelled). The result can have no
+   * rows while more are coming (hasMoreRows): the coordinator had none within
+   * fetch_rows_timeout_ms.
+   */
+  TFetchResultsResp fetch(TOperationHandle op, int maxRows, BooleanSupplier cancelled)
+      throws LoopbackException {
     try {
       while (true) {
         TFetchResultsResp fetch = client_.FetchResults(
@@ -216,6 +243,7 @@ final class LoopbackSession implements AutoCloseable {
           check(fetch.getStatus());
           return fetch;
         }
+        stopIfCancelled(op, cancelled);
       }
     } catch (TException e) {
       throw broken(e);
@@ -224,11 +252,20 @@ final class LoopbackSession implements AutoCloseable {
     }
   }
 
-  /** Waits until a statement without a result set (DDL, DML) has finished. */
   void waitForCompletion(TOperationHandle op) throws LoopbackException {
+    waitForCompletion(op, NEVER);
+  }
+
+  /**
+   * Waits until a statement without a result set (DDL, DML) has finished; cancels it
+   * when 'cancelled' says the caller is gone.
+   */
+  void waitForCompletion(TOperationHandle op, BooleanSupplier cancelled)
+      throws LoopbackException {
     long sleepMs = 10;
     try {
       while (true) {
+        stopIfCancelled(op, cancelled);
         TGetOperationStatusResp status =
             client_.GetOperationStatus(new TGetOperationStatusReq(op));
         check(status.getStatus());
@@ -251,6 +288,30 @@ final class LoopbackSession implements AutoCloseable {
     } finally {
       touch();
     }
+  }
+
+  /** The session's current database (lower case). */
+  String database() { return database_; }
+
+  /** Makes 'database' current (USE; Impala checks it exists and may be used). */
+  void useDatabase(String database) throws LoopbackException {
+    TOperationHandle op = execute("use `" + database + "`");
+    waitForCompletion(op);
+    closeOperation(op);
+    database_ = database.toLowerCase(Locale.ROOT);
+  }
+
+  /** Makes 'database' current unless it already is (no HS2 call then). */
+  void ensureDatabase(String database) throws LoopbackException {
+    if (!database.equalsIgnoreCase(database_)) useDatabase(database);
+  }
+
+  /** Cancels 'op' and fails with CANCELLED_BY_CLIENT if 'cancelled' says so. */
+  private void stopIfCancelled(TOperationHandle op, BooleanSupplier cancelled)
+      throws LoopbackException {
+    if (!cancelled.getAsBoolean()) return;
+    cancel(op);
+    throw new LoopbackException(CANCELLED_BY_CLIENT);
   }
 
   // ----------------------------------------------------------------------- metadata
@@ -370,7 +431,8 @@ final class LoopbackSession implements AutoCloseable {
             }
             rows.add(row);
           }
-          if (!fetch.isHasMoreRows() || n == 0) return rows;
+          // no rows yet with more coming: fetch again
+          if (!fetch.isHasMoreRows()) return rows;
         }
       }
     } finally {

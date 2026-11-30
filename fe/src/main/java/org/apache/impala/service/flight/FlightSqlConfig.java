@@ -17,7 +17,9 @@
 
 package org.apache.impala.service.flight;
 
+import java.io.File;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.apache.impala.thrift.TBackendGflags;
@@ -40,7 +42,8 @@ import com.google.common.base.Strings;
  *   --ldap_passwords_in_clear_ok (used by Flight even when --enable_ldap_auth is
  *   off)</li>
  *   <li>HS2 loopback: impalad's host, --hs2_port, --principal and --keytab_file; TLS as
- *   HS2, trusting --ssl_client_ca_certificate or the system CA list</li>
+ *   HS2, trusting --ssl_client_ca_certificate, else the system CA bundle (Debian or RHEL
+ *   paths), else the JVM truststore</li>
  * </ul>
  * The other fields are fixed in impalad; tests change them directly.
  */
@@ -49,7 +52,12 @@ public final class FlightSqlConfig {
   public static final String AUTH_METHODS_FLAG = "--flight_sql_auth_methods";
   public static final String MEMORY_LIMIT_FLAG = "--flight_sql_memory_limit_bytes";
 
-  static final String SYSTEM_CA_CERTIFICATES = "/etc/ssl/certs/ca-certificates.crt";
+  /** System CA bundles: Debian / Ubuntu, RHEL family (incl. Alt), SUSE. */
+  static final List<String> SYSTEM_CA_BUNDLES = Arrays.asList(
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+      "/etc/ssl/ca-bundle.pem");
 
   /** The coordinator's FQDN: replaces _HOST in the SPNEGO principal. */
   String hostname = "localhost";
@@ -64,8 +72,15 @@ public final class FlightSqlConfig {
   long memoryLimitBytes = 256L << 20;
   /** Rows per HS2 fetch and Arrow batch. */
   int fetchRows = 10000;
+  /** Longest wait for a slow client to take the next batch; then the query stops. */
+  long clientWaitMs = 300_000L;
   /** How long a started statement waits for its DoGet. */
   long ticketTtlMs = 300_000L;
+  /**
+   * How long a query started at prepare time keeps its result (and loopback session)
+   * for the first execution; clients execute right after preparing.
+   */
+  long preparedResultTtlMs = 30_000L;
   /** How long an unused prepared statement is kept. */
   long preparedIdleMs = 7_200_000L;
 
@@ -92,7 +107,8 @@ public final class FlightSqlConfig {
   String loopbackHost = "localhost";
   int loopbackPort = 21050;
   boolean loopbackSsl = false;
-  String loopbackCaCertificate = SYSTEM_CA_CERTIFICATES;
+  /** PEM CA (bundle) for HS2 TLS; empty: the JVM truststore. */
+  String loopbackCaCertificate = "";
   /** Kerberos principal (_HOST resolved); empty: no SASL. */
   String loopbackPrincipal = "";
   String loopbackKeytab = "";
@@ -135,7 +151,7 @@ public final class FlightSqlConfig {
     c.loopbackPort = cfg.hs2_port;
     c.loopbackSsl = !c.sslCertificate.isEmpty();
     String ca = Strings.nullToEmpty(cfg.ssl_client_ca_certificate).trim();
-    c.loopbackCaCertificate = ca.isEmpty() ? SYSTEM_CA_CERTIFICATES : ca;
+    c.loopbackCaCertificate = ca.isEmpty() ? firstReadable(SYSTEM_CA_BUNDLES) : ca;
     c.loopbackPrincipal = principal;
     c.loopbackKeytab = keytab;
     return c;
@@ -151,6 +167,14 @@ public final class FlightSqlConfig {
     if (!principal.isEmpty()) methods.add("kerberos");
     if (ldapEnabled) methods.add("ldap");
     return String.join(",", methods);
+  }
+
+  /** The first readable file of 'paths', or "" (none: the JVM truststore is used). */
+  static String firstReadable(List<String> paths) {
+    for (String path : paths) {
+      if (new File(path).canRead()) return path;
+    }
+    return "";
   }
 
   boolean tls() { return !sslCertificate.isEmpty() || !sslPrivateKey.isEmpty(); }

@@ -154,6 +154,7 @@ public final class FlightSqlTestServer {
     // after PREPARED_IDLE_S by a reaper running every TICKET_TTL_S / 4 (here 5 s)
     conf.preparedIdleMs = PREPARED_IDLE_S * 1000L;
     conf.ticketTtlMs = TICKET_TTL_S * 1000L;
+    conf.preparedResultTtlMs = TICKET_TTL_S * 1000L;
     info.put("prepared_idle_s", PREPARED_IDLE_S);
     info.put("reaper_period_s", TICKET_TTL_S / 4);
     info.put("tls", tls);

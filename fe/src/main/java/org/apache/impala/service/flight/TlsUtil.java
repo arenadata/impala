@@ -38,7 +38,7 @@ final class TlsUtil {
 
   /**
    * TLS socket factory trusting the PEM certificate(s) in 'pem' (one CA or a bundle such
-   * as /etc/ssl/certs/ca-certificates.crt). 'key' names the setting for error messages.
+   * as /etc/pki/tls/certs/ca-bundle.crt). 'key' names the setting for error messages.
    */
   static SSLSocketFactory socketFactoryTrusting(File pem, String key) throws IOException {
     Preconditions.checkArgument(pem.canRead(), "%s: cannot read %s", key, pem);

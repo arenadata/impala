@@ -101,28 +101,48 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
         ? requiredFile(config.sslPrivateKey, "--ssl_private_key") : null;
     // misconfigured authentication fails here, before anything listens
     CallHeaderAuthenticator authenticator = ImpalaFlightAuthenticator.create(config);
-    sessions_ = LoopbackSessions.create(new LoopbackConfig(config));
-    allocator_ = new RootAllocator(config.memoryLimitBytes);
-    queries_ = new QueryRegistry(sessions_, config.ticketTtlMs);
-    // a query started at prepare time keeps its result as long as an unfetched ticket
-    prepared_ = new PreparedRegistry(
-        s -> ImpalaFlightSqlProducer.discard(sessions_, s), config.ticketTtlMs,
-        config.preparedIdleMs);
+    // everything started is closed again if a later step fails (reaper threads too)
+    LoopbackSessions sessions = null;
+    BufferAllocator allocator = null;
+    QueryRegistry queries = null;
+    PreparedRegistry prepared = null;
     try {
+      sessions = LoopbackSessions.create(new LoopbackConfig(config));
+      allocator = new RootAllocator(config.memoryLimitBytes);
+      queries = new QueryRegistry(sessions, config.ticketTtlMs);
+      LoopbackSessions s = sessions;
+      // a query started at prepare time holds a session until it is executed
+      prepared = new PreparedRegistry(st -> ImpalaFlightSqlProducer.discard(s, st),
+          config.preparedResultTtlMs, config.preparedIdleMs);
       Location location = tls_ ? Location.forGrpcTls(config.bindHost, config.port)
                                : Location.forGrpcInsecure(config.bindHost, config.port);
       FlightServer.Builder builder = FlightServer.builder(
-          allocator_, location, new ImpalaFlightSqlProducer(impalaVersion(), sessions_,
-          queries_, prepared_, allocator_, config.fetchRows))
-          .headerAuthenticator(authenticator);
+          allocator, location, new ImpalaFlightSqlProducer(impalaVersion(), sessions,
+          queries, prepared, allocator, config.fetchRows, config.clientWaitMs,
+          new ClientStates(config.tokenTtlMinutes)))
+          .headerAuthenticator(authenticator)
+          .middleware(ClientTokenMiddleware.KEY, new ClientTokenMiddleware.Factory());
       if (tls_) builder.useTls(certificate, privateKey);
       server_ = builder.build().start();
     } catch (IOException | RuntimeException e) {
-      prepared_.close();
-      queries_.close();
-      sessions_.close();
-      allocator_.close();
+      closeAll(e, prepared, queries, sessions, allocator);
       throw e;
+    }
+    sessions_ = sessions;
+    allocator_ = allocator;
+    queries_ = queries;
+    prepared_ = prepared;
+  }
+
+  /** Closes the non-null 'resources' in order; their failures are added to 'cause'. */
+  private static void closeAll(Exception cause, AutoCloseable... resources) {
+    for (AutoCloseable r : resources) {
+      if (r == null) continue;
+      try {
+        r.close();
+      } catch (Exception e) {
+        cause.addSuppressed(e);
+      }
     }
   }
 

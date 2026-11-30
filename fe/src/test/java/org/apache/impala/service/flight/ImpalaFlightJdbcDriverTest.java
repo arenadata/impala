@@ -431,7 +431,7 @@ public class ImpalaFlightJdbcDriverTest {
    * Closing the connection with an unread result set. 19.0.0 closes cleanly; 16.0.0
    * closes its allocators before its result sets and fails ("Memory was leaked"), a
    * driver bug fixed in later versions. The server then keeps that stream until
-   * CLIENT_WAIT_MS.
+   * FlightSqlConfig.clientWaitMs.
    */
   @Test
   public void testCloseWithOpenResultSet() throws Exception {

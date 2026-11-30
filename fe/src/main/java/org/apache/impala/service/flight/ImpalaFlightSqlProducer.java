@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 
 import org.apache.arrow.flight.BackpressureStrategy;
 import org.apache.arrow.flight.CallStatus;
@@ -30,6 +32,7 @@ import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.PutResult;
 import org.apache.arrow.flight.Result;
@@ -76,6 +79,12 @@ import org.slf4j.LoggerFactory;
  * GetFlightInfo + DoGet, updates via DoPut), cancel, and metadata (catalogs, schemas,
  * tables with schemas, table types, keys, XDBC type info), run as the caller on the HS2
  * loopback, and parameterless prepared statements.
+ *
+ * Statements run on pooled HS2 sessions of the caller. Session state (USE, SET, UNSET) is
+ * kept per Flight SQL client in {@link ClientStates} and applied to each statement: query
+ * options as its confOverlay, the database by bringing the borrowed session to it. So
+ * one client's state never reaches another client's statements. Clients without a bearer
+ * token have no state: their USE / SET / UNSET are rejected.
  */
 public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   private static final Logger LOG =
@@ -89,24 +98,36 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       "INCREMENTAL", "INVALIDATE", "KUDU", "LOCATION", "METADATA", "OVERWRITE",
       "PARQUET", "PARTITIONED", "REFRESH", "STATS", "STORED", "TBLPROPERTIES",
       "UNCACHED", "UPSERT"};
-  /** Longest wait for a slow client to take the next batch. */
-  private static final long CLIENT_WAIT_MS = 300_000;
+  // Impala's error messages start with the exception name (possibly after a line such
+  // as "Query 1 failed:"); matched at line starts only, so that table names or values
+  // in a message (cancelled_orders) do not count
+  private static final Pattern CLIENT_ERROR =
+      Pattern.compile("^(AnalysisException|ParseException):", Pattern.MULTILINE);
+  private static final Pattern AUTHORIZATION_ERROR =
+      Pattern.compile("^AuthorizationException:", Pattern.MULTILINE);
+  private static final Pattern CANCELLED =
+      Pattern.compile("^Cancelled\\b", Pattern.MULTILINE);
 
   private final SqlInfoBuilder sqlInfo_;
   private final LoopbackSessions sessions_;
   private final QueryRegistry queries_;
   private final PreparedRegistry prepared_;
+  private final ClientStates clients_;
   private final BufferAllocator allocator_;
   private final int fetchRows_;
+  /** Longest wait for a slow client to take the next batch. */
+  private final long clientWaitMs_;
 
   public ImpalaFlightSqlProducer(String impalaVersion, LoopbackSessions sessions,
       QueryRegistry queries, PreparedRegistry prepared, BufferAllocator allocator,
-      int fetchRows) {
+      int fetchRows, long clientWaitMs, ClientStates clients) {
     sessions_ = sessions;
     queries_ = queries;
     prepared_ = prepared;
     allocator_ = allocator;
     fetchRows_ = fetchRows;
+    clientWaitMs_ = clientWaitMs;
+    clients_ = clients;
     sqlInfo_ = new SqlInfoBuilder()
         .withFlightSqlServerName("Impala")
         .withFlightSqlServerVersion(impalaVersion)
@@ -168,27 +189,119 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   public FlightInfo getFlightInfoStatement(CommandStatementQuery command,
       CallContext context, FlightDescriptor descriptor) {
     String user = context.peerIdentity();
-    return register(user, start(user, command.getQuery()), descriptor);
+    return register(user, start(user, clientState(context), command.getQuery(),
+        context::isCancelled), descriptor);
+  }
+
+  /** The session state of the calling client; null if it has none (no bearer token). */
+  private ClientStates.State clientState(CallContext context) {
+    ClientTokenMiddleware token = context.getMiddleware(ClientTokenMiddleware.KEY);
+    return token == null ? null : clients_.get(token.bearerToken);
+  }
+
+  /**
+   * The session change 'sql' makes, or null; INVALID_ARGUMENT for one that cannot be
+   * read, or (if 'state' is null) for a client without a session.
+   */
+  private static FlightSqlStatements.SessionStatement sessionStatement(String sql,
+      ClientStates.State state) {
+    FlightSqlStatements.SessionStatement change;
+    try {
+      change = FlightSqlStatements.sessionStatement(sql);
+    } catch (FlightSqlStatements.SessionSyntaxException e) {
+      throw CallStatus.INVALID_ARGUMENT.withDescription(e.getMessage())
+          .toRuntimeException();
+    }
+    if (change != null && state == null) {
+      throw CallStatus.INVALID_ARGUMENT
+          .withDescription(FlightSqlStatements.needsClientSession(sql))
+          .toRuntimeException();
+    }
+    return change;
+  }
+
+  /**
+   * Applies a session change to the client's state. USE runs on a loopback session (so
+   * Impala checks the database), SET is checked by running SELECT 1 with the option; the
+   * state changes only if they succeed.
+   */
+  private void applySessionChange(String user, ClientStates.State state,
+      FlightSqlStatements.SessionStatement change) {
+    switch (change.kind) {
+      case USE: {
+        LoopbackSession session = borrow(user, state);
+        try {
+          session.useDatabase(change.name);
+          state.setDatabase(session.database());
+        } catch (LoopbackException e) {
+          throw clientError(e);
+        } finally {
+          sessions_.release(session);
+        }
+        break;
+      }
+      case SET:
+        if (change.value.isEmpty()) {
+          state.removeOption(change.name);
+          break;
+        }
+        LoopbackSession session = borrow(user, state);
+        TOperationHandle op = null;
+        try {
+          op = session.execute("select 1",
+              Collections.singletonMap(change.name, change.value));
+        } catch (LoopbackException e) {
+          throw clientError(e);
+        } finally {
+          abandon(session, op);
+        }
+        state.setOption(change.name, change.value);
+        break;
+      case UNSET:
+        state.removeOption(change.name);
+        break;
+      default: // UNSET_ALL
+        state.clearOptions();
+    }
+    LOG.debug("Flight SQL session change of {}: {}", user, change);
+  }
+
+  /** A rejected USE / SET is the client's error, unless the loopback broke. */
+  private static FlightRuntimeException clientError(LoopbackException e) {
+    if (e.isBroken()) return flightError(e);
+    FlightRuntimeException mapped = flightError(e);
+    if (mapped.status().code() != FlightStatusCode.INTERNAL) {
+      return mapped;
+    }
+    return CallStatus.INVALID_ARGUMENT.withDescription(e.getMessage()).withCause(e)
+        .toRuntimeException();
   }
 
   /**
    * Starts 'sql' as 'user'. With a result set the statement is left running for its
-   * DoGet; without one (DDL, DML) it runs to completion and the session is released.
+   * DoGet; without one (DDL, DML) it runs to completion (cancelled if 'cancelled' says
+   * the caller is gone) and the session is released.
    */
-  private StartedStatement start(String user, String sql) {
-    LoopbackSession session = borrow(user);
+  private StartedStatement start(String user, ClientStates.State state, String sql,
+      BooleanSupplier cancelled) {
+    FlightSqlStatements.SessionStatement change = sessionStatement(sql, state);
+    if (change != null) {
+      applySessionChange(user, state, change);
+      return StartedStatement.finished(EMPTY_SCHEMA, -1);
+    }
+    LoopbackSession session = borrow(user, state);
     TOperationHandle op = null;
     try {
-      op = session.execute(sql);
+      op = session.execute(sql, options(state));
       StartedStatement started;
       if (op.isHasResultSet()) {
         started = new StartedStatement(session, op,
             HiveRowSetConverter.arrowSchema(session.resultSchema(op)));
       } else {
-        session.waitForCompletion(op);
-        session.closeOperation(op);
+        session.waitForCompletion(op, cancelled);
+        long rows = session.closeOperation(op);
         sessions_.release(session);
-        started = new StartedStatement(null, null, EMPTY_SCHEMA);
+        started = StartedStatement.finished(EMPTY_SCHEMA, rows);
       }
       session = null; // handed over (or released)
       op = null;
@@ -209,13 +322,19 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   }
 
   /** Runs an update as 'user'; returns the rows modified (-1 for DDL). */
-  private long runUpdate(String user, String sql) throws LoopbackException {
+  private long runUpdate(String user, ClientStates.State state, String sql,
+      BooleanSupplier cancelled) throws LoopbackException {
+    FlightSqlStatements.SessionStatement change = sessionStatement(sql, state);
+    if (change != null) {
+      applySessionChange(user, state, change);
+      return -1;
+    }
     LoopbackSession session = null;
     TOperationHandle op = null;
     try {
-      session = borrow(user);
-      op = session.execute(sql);
-      session.waitForCompletion(op);
+      session = borrow(user, state);
+      op = session.execute(sql, options(state));
+      session.waitForCompletion(op, cancelled);
       long rows = session.closeOperation(op);
       op = null;
       return rows;
@@ -247,13 +366,15 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   @Override
   public SchemaResult getSchemaStatement(CommandStatementQuery command,
       CallContext context, FlightDescriptor descriptor) {
+    ClientStates.State state = clientState(context);
+    sessionStatement(command.getQuery(), state); // rejects what cannot run
     if (!FlightSqlStatements.isQuery(command.getQuery())) {
       return new SchemaResult(EMPTY_SCHEMA);
     }
-    LoopbackSession session = borrow(context.peerIdentity());
+    LoopbackSession session = borrow(context.peerIdentity(), state);
     TOperationHandle op = null;
     try {
-      op = session.execute(command.getQuery());
+      op = session.execute(command.getQuery(), options(state));
       Schema schema = op.isHasResultSet()
           ? HiveRowSetConverter.arrowSchema(session.resultSchema(op))
           : EMPTY_SCHEMA;
@@ -284,22 +405,38 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
              allocator_.newChildAllocator("flight-sql-" + q.id, 0, Long.MAX_VALUE);
          VectorSchemaRoot root = VectorSchemaRoot.create(q.schema, child)) {
       listener.start(root);
-      boolean stopped = false;
-      while (q.operation != null && !stopped) {
-        TFetchResultsResp fetch = q.session.fetch(q.operation, fetchRows_);
+      // statements without a result set have no operation: an empty, complete stream
+      boolean complete = q.operation == null;
+      while (!complete) {
+        if (listener.isCancelled()) {
+          LOG.info("Flight SQL stream {} of {} cancelled by the client", q.id, q.owner);
+          q.session.cancel(q.operation);
+          return;
+        }
+        TFetchResultsResp fetch =
+            q.session.fetch(q.operation, fetchRows_, listener::isCancelled);
         int rows = HiveRowSetConverter.fill(root, fetch.getResults());
         if (rows > 0) {
           BackpressureStrategy.WaitResult wait =
-              backpressure.waitForListener(CLIENT_WAIT_MS);
+              backpressure.waitForListener(clientWaitMs_);
           if (wait != BackpressureStrategy.WaitResult.READY) {
             LOG.info("Flight SQL stream {} of {} stopped: {}", q.id, q.owner, wait);
             q.session.cancel(q.operation);
-            stopped = true;
-            continue;
+            if (wait != BackpressureStrategy.WaitResult.CANCELLED
+                && !listener.isCancelled()) {
+              // the result is cut off: an error, never a complete stream
+              listener.error((wait == BackpressureStrategy.WaitResult.TIMEOUT
+                  ? CallStatus.TIMED_OUT.withDescription("The client did not read the "
+                      + "result for " + clientWaitMs_ / 1000 + " s; statement cancelled")
+                  : CallStatus.INTERNAL.withDescription("Result stream stopped (" + wait
+                      + "); statement cancelled")).toRuntimeException());
+            }
+            return;
           }
           listener.putNext();
         }
-        stopped = !fetch.isHasMoreRows() || rows == 0;
+        // a fetch can return no rows while more are coming (fetch_rows_timeout_ms)
+        complete = !fetch.isHasMoreRows();
       }
       if (!listener.isCancelled()) listener.completed();
     } catch (LoopbackException | RuntimeException e) {
@@ -319,7 +456,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       FlightStream flightStream, StreamListener<PutResult> ackStream) {
     return () -> {
       try {
-        sendUpdateCount(ackStream, runUpdate(context.peerIdentity(), command.getQuery()));
+        sendUpdateCount(ackStream, runUpdate(context.peerIdentity(),
+            clientState(context), command.getQuery(), context::isCancelled));
       } catch (LoopbackException | RuntimeException e) {
         ackStream.onError(flightError(e));
       }
@@ -364,8 +502,14 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     try {
       String user = context.peerIdentity();
       String sql = request.getQuery();
-      boolean isQuery = FlightSqlStatements.isQuery(sql);
-      StartedStatement cached = isQuery ? start(user, sql) : null;
+      ClientStates.State state = clientState(context);
+      // USE / SET / UNSET run when executed; rejected now if they cannot run at all
+      sessionStatement(sql, state);
+      StartedStatement cached = FlightSqlStatements.isQuery(sql)
+          ? start(user, state, sql, context::isCancelled) : null;
+      // a statement without a result set has already run: it is an update from now on,
+      // and its next execution reports that run instead of running it again
+      boolean isQuery = cached != null && !cached.isFinished();
       Schema schema = cached != null ? cached.schema : EMPTY_SCHEMA;
       String id = prepared_.register(user, sql, isQuery, schema, cached);
       ActionCreatePreparedStatementResult result =
@@ -417,7 +561,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         started = new StartedStatement(null, null, EMPTY_SCHEMA);
         break;
       default:
-        started = start(p.owner, p.sql);
+        started = start(p.owner, clientState(context), p.sql, context::isCancelled);
     }
     return register(p.owner, started, descriptor);
   }
@@ -440,9 +584,16 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         rejectParameters(flightStream);
         PreparedRegistry.Prepared p =
             prepared(command.getPreparedStatementHandle(), context);
-        // a query sent through the update path: its prepare-time result is not needed
-        discard(sessions_, p.takePending().cached);
-        long rows = runUpdate(p.owner, p.sql);
+        PreparedRegistry.Pending pending = p.takePending();
+        long rows;
+        if (pending.kind == PreparedRegistry.Pending.Kind.RAN_AT_PREPARE) {
+          // it ran when it was prepared: report that run, do not run it twice
+          rows = pending.updateCount;
+        } else {
+          // a query sent through the update path: its prepare-time result is not needed
+          discard(sessions_, pending.cached);
+          rows = runUpdate(p.owner, clientState(context), p.sql, context::isCancelled);
+        }
         p.setPending(PreparedRegistry.Pending.updateRan(System.currentTimeMillis()));
         sendUpdateCount(ackStream, rows);
       } catch (LoopbackException | RuntimeException e) {
@@ -512,7 +663,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       List<Map<String, Object>> result = Collections.emptyList();
       Map<String, byte[]> tableSchemas = Collections.emptyMap();
       if (rows != null) {
-        LoopbackSession session = borrow(context.peerIdentity());
+        LoopbackSession session = borrow(context.peerIdentity(), clientState(context));
         try {
           result = rows.collect(session, child);
           if (columns != null && !result.isEmpty()) {
@@ -697,12 +848,37 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
 
   // ------------------------------------------------------------------------ helpers
 
-  private LoopbackSession borrow(String user) {
+  /**
+   * A loopback session of 'user', in the client's database ('state', or "default"
+   * without one). With none left, results kept for unexecuted prepared queries of the
+   * user are stopped, oldest first, to free one.
+   */
+  private LoopbackSession borrow(String user, ClientStates.State state) {
+    LoopbackSession session;
+    while (true) {
+      try {
+        session = sessions_.borrow(user);
+        break;
+      } catch (LoopbackSessions.TooManySessionsException e) {
+        if (!prepared_.discardOldestCached(user)) throw flightError(e);
+      } catch (LoopbackException e) {
+        throw flightError(e);
+      }
+    }
+    String database = state == null ? null : state.database();
     try {
-      return sessions_.borrow(user);
+      session.ensureDatabase(
+          database == null ? LoopbackSession.DEFAULT_DATABASE : database);
+      return session;
     } catch (LoopbackException e) {
+      sessions_.release(session);
       throw flightError(e);
     }
+  }
+
+  /** The client's query options for a statement's confOverlay (none without state). */
+  private static Map<String, String> options(ClientStates.State state) {
+    return state == null ? Collections.<String, String>emptyMap() : state.options();
   }
 
   /** Closes a statement left behind by an error and gives the session back. */
@@ -760,12 +936,11 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     CallStatus status;
     if (e instanceof LoopbackSessions.TooManySessionsException) {
       status = CallStatus.UNAVAILABLE;
-    } else if (message.contains("AnalysisException") || message.contains("ParseException")
-        || message.contains("Syntax error")) {
+    } else if (CLIENT_ERROR.matcher(message).find()) {
       status = CallStatus.INVALID_ARGUMENT;
-    } else if (message.contains("AuthorizationException")) {
+    } else if (AUTHORIZATION_ERROR.matcher(message).find()) {
       status = CallStatus.UNAUTHORIZED;
-    } else if (message.contains("Cancelled")) {
+    } else if (CANCELLED.matcher(message).find()) {
       status = CallStatus.CANCELLED;
     } else {
       status = CallStatus.INTERNAL;
