@@ -20,6 +20,8 @@ package org.apache.impala.service.flight;
 import static org.apache.impala.service.flight.FakeHs2.column;
 import static org.apache.impala.service.flight.FakeHs2.strings;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -155,6 +157,70 @@ public class ImpalaFlightStatementTest {
    * Impala returns no rows with more to come when the coordinator has none within
    * fetch_rows_timeout_ms (a slow query): the stream must go on.
    */
+  /**
+   * Wide rows go out in batches of about batchBytes, so a page larger than the memory
+   * limit still streams, and the next fetch asks for fewer rows.
+   */
+  @Test
+  public void testWideRowsAreSplitIntoBatches() throws Exception {
+    char[] chars = new char[1_000_000];
+    Arrays.fill(chars, 'x');
+    String wide = new String(chars);
+    try (FakeHs2 hs2 = new FakeHs2()) {
+      hs2.on("select id, doc from wide")
+          .schema(column("id", TTypeId.INT_TYPE), column("doc", TTypeId.STRING_TYPE))
+          .page(ints(1, 2, 3, 4), strings(wide, wide, wide, wide))
+          .page(ints(5, 6, 7, 8), strings(wide, wide, wide, wide));
+      FlightSqlConfig conf = new FlightSqlConfig();
+      conf.bindHost = "127.0.0.1";
+      conf.port = 0;
+      conf.authMethods = "none";
+      conf.loopbackHost = "127.0.0.1";
+      conf.loopbackPort = hs2.port;
+      conf.loopbackSsl = false;
+      conf.loopbackDoAs = true;
+      // one page (4 MB) does not fit in the limit, one row does
+      conf.memoryLimitBytes = 3L << 20;
+      conf.fetchRows = 100;
+      conf.batchBytes = 1L << 20;
+      conf.fetchBytes = 2L << 20;
+      try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf);
+           FlightSqlClient sql =
+               ImpalaFlightSqlServerTest.clientFor(allocator_, server)) {
+        FlightInfo info = sql.execute("select id, doc from wide", ALICE);
+        int[] batches = {0};
+        List<Integer> ids = new ArrayList<>();
+        try (FlightStream stream =
+                 sql.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+          while (stream.next()) {
+            if (stream.getRoot().getRowCount() > 0) batches[0]++;
+            for (int r = 0; r < stream.getRoot().getRowCount(); r++) {
+              ids.add((Integer) stream.getRoot().getVector(0).getObject(r));
+              assertEquals(wide.length(),
+                  stream.getRoot().getVector(1).getObject(r).toString().length());
+            }
+          }
+        }
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8), ids);
+        assertEquals(8, batches[0]);
+        // ~1 MB rows: the second fetch asks for 2 MB of them
+        assertEquals(Arrays.asList(100, 2), hs2.fetchSizes);
+      }
+    }
+  }
+
+  @Test
+  public void testNextFetchRows() {
+    // narrow rows: the configured maximum
+    assertEquals(10000, ImpalaFlightSqlProducer.nextFetchRows(1000, 10, 32 << 20, 10000));
+    // 1 MB rows, 32 MB per fetch
+    assertEquals(32,
+        ImpalaFlightSqlProducer.nextFetchRows(4L << 20, 4, 32 << 20, 10000));
+    // a row larger than a whole fetch: still one
+    assertEquals(1,
+        ImpalaFlightSqlProducer.nextFetchRows(64L << 20, 1, 32 << 20, 10000));
+  }
+
   @Test
   public void testEmptyFetchWithMoreRowsDoesNotEndTheStream() throws Exception {
     hs2_.on("select id, name from slow")
@@ -190,11 +256,12 @@ public class ImpalaFlightStatementTest {
             });
     try (LoopbackSessions sessions =
              LoopbackSessions.create(new LoopbackConfig(loopbackConf()));
-         QueryRegistry queries = new QueryRegistry(sessions, 60_000);
+         QueryRegistry queries = new QueryRegistry(sessions, 60_000, 0);
          PreparedRegistry prepared = new PreparedRegistry(s -> {}, 60_000, 60_000);
          BufferAllocator allocator = new RootAllocator()) {
       ImpalaFlightSqlProducer producer = new ImpalaFlightSqlProducer("test", sessions,
-          queries, prepared, allocator, 2, 200, new ClientStates(60));
+          queries, prepared, allocator, 2, 8L << 20, 32L << 20, 200,
+          new ClientStates(60));
       LoopbackSession session = sessions.borrow("alice");
       TOperationHandle op = session.execute("select id, name from t");
       String id = queries.register("alice", session, op,
@@ -390,14 +457,37 @@ public class ImpalaFlightStatementTest {
   }
 
   /**
-   * Loopback sessions carry their own HS2 idle timeout, above the pool's, so the pool
-   * closes them first.
+   * The first fetch of a statement asks for few rows (their width is unknown), not
+   * fetchRows: wide rows never come 10000 at a time onto the heap.
    */
   @Test
-  public void testLoopbackSessionsOutliveThePool() throws Exception {
+  public void testFirstFetchIsSmall() throws Exception {
+    FlightSqlConfig conf = new FlightSqlConfig();
+    conf.bindHost = "127.0.0.1";
+    conf.port = 0;
+    conf.authMethods = "none";
+    conf.loopbackHost = "127.0.0.1";
+    conf.loopbackPort = hs2_.port;
+    conf.loopbackSsl = false;
+    conf.loopbackDoAs = true;
+    assertEquals(10000, conf.fetchRows);
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf);
+         FlightSqlClient sql = ImpalaFlightSqlServerTest.clientFor(allocator_, server)) {
+      FlightInfo info = sql.execute("select user(), effective_user()", ALICE);
+      try (FlightStream stream =
+               sql.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+        while (stream.next()) {}
+      }
+    }
+    assertEquals(Integer.valueOf(ImpalaFlightSqlProducer.FIRST_FETCH_ROWS),
+        hs2_.fetchSizes.get(0));
+  }
+
+  /** Every statement is sent with fetch_rows_timeout_ms of at most 10 s. */
+  @Test
+  public void testFetchTimeoutIsSent() throws Exception {
     rows(sql_.execute("select user(), effective_user()", ALICE), ALICE, null);
-    assertEquals("660", hs2_.opened.get(0).getConfiguration()
-        .get(LoopbackSession.IDLE_SESSION_TIMEOUT));
+    assertEquals("10000", hs2_.fetchTimeouts.get(0));
   }
 
   /**
@@ -423,7 +513,7 @@ public class ImpalaFlightStatementTest {
   public void testUnfetchedStatementsExpire() throws Exception {
     try (LoopbackSessions sessions =
              LoopbackSessions.create(new LoopbackConfig(loopbackConf()));
-         QueryRegistry registry = new QueryRegistry(sessions, 1000)) {
+         QueryRegistry registry = new QueryRegistry(sessions, 1000, 0)) {
       LoopbackSession s = sessions.borrow("alice");
       registry.register("alice", s, s.execute("select 1"), null);
       assertEquals(0, registry.expire(System.currentTimeMillis()));
@@ -432,6 +522,79 @@ public class ImpalaFlightStatementTest {
       assertEquals(1, hs2_.cancelledOperations.get());
       assertEquals(1, hs2_.closedOperations.get());
       assertEquals(1, sessions.idleSessions("alice"));
+    }
+  }
+
+  /**
+   * At a session limit, only statements not fetched for the reclaim time are given up,
+   * oldest first, and only the user's own unless the total limit was hit.
+   */
+  @Test
+  public void testDiscardOldestUnfetched() throws Exception {
+    try (LoopbackSessions sessions =
+             LoopbackSessions.create(new LoopbackConfig(loopbackConf()));
+         QueryRegistry registry = new QueryRegistry(sessions, 600_000, 30_000)) {
+      LoopbackSession a = sessions.borrow("alice");
+      String old = registry.register("alice", a, a.execute("select 1"), null);
+      LoopbackSession b = sessions.borrow("bob");
+      String bobs = registry.register("bob", b, b.execute("select 1"), null);
+      long now = System.currentTimeMillis();
+      // too recent to give up
+      assertFalse(registry.discardOldest("alice", now));
+      assertFalse(registry.discardOldest(null, now));
+      // nothing of carol's to give up
+      assertFalse(registry.discardOldest("carol", now + 60_000));
+      assertTrue(registry.discardOldest("alice", now + 60_000));
+      assertNull(registry.take(old, "alice"));
+      assertEquals(1, hs2_.cancelledOperations.get());
+      assertEquals(1, sessions.idleSessions("alice"));
+      // at the total limit anyone's
+      assertTrue(registry.discardOldest(null, now + 60_000));
+      assertNull(registry.take(bobs, "bob"));
+      assertEquals(1, sessions.idleSessions("bob"));
+      assertFalse(registry.discardOldest(null, now + 60_000));
+    }
+  }
+
+  /**
+   * A user whose sessions are all held by statements nobody fetches is not locked out:
+   * the oldest is given up for the next call (DBeaver, clients failing before DoGet).
+   */
+  @Test
+  public void testUnfetchedStatementsDoNotLockOutTheUser() throws Exception {
+    FlightSqlConfig conf = new FlightSqlConfig();
+    conf.bindHost = "127.0.0.1";
+    conf.port = 0;
+    conf.authMethods = "none";
+    conf.loopbackHost = "127.0.0.1";
+    conf.loopbackPort = hs2_.port;
+    conf.loopbackSsl = false;
+    conf.loopbackDoAs = true;
+    conf.loopbackMaxSessionsPerUser = 2;
+    conf.ticketReclaimMs = 0;
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf);
+         FlightSqlClient sql = ImpalaFlightSqlServerTest.clientFor(allocator_, server)) {
+      FlightInfo first = sql.execute("select id, name from t", ALICE);
+      FlightInfo second = sql.execute("select id, name from t", ALICE);
+      // both sessions held: the first statement is given up for the third
+      FlightInfo third = sql.execute("select id, name from t", ALICE);
+      assertEquals(1, hs2_.cancelledOperations.get());
+      assertCode(FlightStatusCode.NOT_FOUND, "Unknown, expired or already fetched",
+          () -> {
+            try (FlightStream stream =
+                     sql.getStream(first.getEndpoints().get(0).getTicket(), ALICE)) {
+              stream.next();
+            } catch (Exception e) {
+              throw e instanceof RuntimeException ? (RuntimeException) e
+                                                  : new RuntimeException(e);
+            }
+          });
+      for (FlightInfo info : new FlightInfo[] {second, third}) {
+        try (FlightStream stream =
+                 sql.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+          while (stream.next()) {}
+        }
+      }
     }
   }
 

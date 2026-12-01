@@ -216,22 +216,22 @@ public class SpnegoValidatorTest {
   }
 
   /**
-   * Principals no auth_to_local rule maps (a trusted realm) get the user name HS2 gives
-   * them: the part before the first '/' or '@'.
+   * A principal no auth_to_local rule maps (e.g. a trusted realm the rules leave out)
+   * cannot log in: HS2's authorization maps names the same way and would refuse it.
    */
   @Test
-  public void testShortNameOfOtherRealms() throws Exception {
+  public void testUnmappedPrincipalsAreRejected() throws Exception {
     String saved = KerberosName.hasRulesBeenSet() ? KerberosName.getRules() : null;
     KerberosName.setRules("RULE:[1:$1@$0](.*@EXAMPLE\\.COM)s/@.*//");
     try {
       assertEquals("alice", ImpalaFlightAuthenticator.shortName("alice@EXAMPLE.COM"));
-      assertEquals("bob", ImpalaFlightAuthenticator.shortName("bob@AD.CORP"));
-      assertEquals("svc", ImpalaFlightAuthenticator.shortName("svc/host@AD.CORP"));
-      try {
-        ImpalaFlightAuthenticator.shortName("@AD.CORP");
-        fail("a principal without a name was accepted");
-      } catch (FlightLoginException e) {
-        assertTrue(e.getMessage(), e.getMessage().contains("No user name"));
+      for (String p : new String[] {"bob@AD.CORP", "svc/host@AD.CORP", "@AD.CORP"}) {
+        try {
+          ImpalaFlightAuthenticator.shortName(p);
+          fail("unmapped principal accepted: " + p);
+        } catch (FlightLoginException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("principal " + p));
+        }
       }
     } finally {
       KerberosName.setRules(saved != null ? saved : "DEFAULT");

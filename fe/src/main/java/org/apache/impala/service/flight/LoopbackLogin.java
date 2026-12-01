@@ -38,6 +38,14 @@ final class LoopbackLogin {
         "--keytab_file", config.keytab);
     ugi_ = UserGroupInformation.loginUserFromKeytabAndReturnUGI(
         config.principal, config.keytab);
+    // with Hadoop security off, the call above returns the current user without
+    // reading the keytab, and every loopback connection would fail in GSSAPI
+    if (!ugi_.hasKerberosCredentials()) {
+      throw new IOException("Kerberos login of the Flight SQL HS2 loopback as "
+          + config.principal + " from " + config.keytab + " gave no Kerberos "
+          + "credentials: hadoop.security.authentication must be 'kerberos' in "
+          + "impalad's core-site.xml");
+    }
   }
 
   <T> T doAs(PrivilegedExceptionAction<T> action) throws Exception {

@@ -58,6 +58,8 @@ import org.apache.hive.service.rpc.thrift.TTableSchema;
 import org.apache.hive.service.rpc.thrift.TTypeEntry;
 import org.apache.hive.service.rpc.thrift.TTypeQualifierValue;
 
+import com.google.common.base.Preconditions;
+
 /**
  * Converts HiveServer2 results of the coordinator into Arrow: the result schema
  * (GetResultSetMetadata) to an Arrow schema, and row sets (FetchResults, columnar V6 or
@@ -134,7 +136,8 @@ final class HiveRowSetConverter {
     }
     TPrimitiveTypeEntry primitive = types.get(0).getPrimitiveEntry();
     return ImpalaArrowTypes.forTypeId(primitive.getType(),
-        qualifier(primitive, "precision", 38), qualifier(primitive, "scale", 0));
+        qualifier(primitive, "precision", ImpalaArrowTypes.DEFAULT_PRECISION),
+        qualifier(primitive, "scale", ImpalaArrowTypes.DEFAULT_SCALE));
   }
 
   private static int qualifier(TPrimitiveTypeEntry primitive, String name, int dflt) {
@@ -158,12 +161,30 @@ final class HiveRowSetConverter {
    * The root's schema must be arrowSchema() of the same result.
    */
   static int fill(VectorSchemaRoot root, TRowSet rowSet) {
-    int rows = rowCount(rowSet);
-    root.allocateNew();
+    return fill(root, rowSet, 0, rowCount(rowSet));
+  }
+
+  /**
+   * Replaces the contents of 'root' with rows [from, to) of 'rowSet'; returns the row
+   * count. The root's schema must be arrowSchema() of the same result.
+   */
+  static int fill(VectorSchemaRoot root, TRowSet rowSet, int from, int to) {
+    Preconditions.checkArgument(0 <= from && from <= to && to <= rowCount(rowSet),
+        "rows [%s, %s) of %s", from, to, rowCount(rowSet));
+    int rows = to - from;
     List<FieldVector> vectors = root.getFieldVectors();
+    // sized for this slice: a slice of a few wide rows needs no room for thousands
+    for (FieldVector vector : vectors) vector.setInitialCapacity(Math.max(rows, 1));
+    root.allocateNew();
     boolean columnar = rowSet != null && rowSet.isSetColumns()
         && !rowSet.getColumns().isEmpty();
-    if (rows > 0 && columnar && rowSet.getColumnsSize() != vectors.size()) {
+    if (rows == 0) {
+      // nothing to read (an empty batch may carry fewer columns)
+      for (FieldVector vector : vectors) vector.setValueCount(0);
+      root.setRowCount(0);
+      return 0;
+    }
+    if (columnar && rowSet.getColumnsSize() != vectors.size()) {
       throw new IllegalStateException("Result has " + rowSet.getColumnsSize()
           + " columns, schema " + vectors.size());
     }
@@ -173,19 +194,82 @@ final class HiveRowSetConverter {
         TColumn column = rowSet.getColumns().get(c);
         List<?> values = values(column);
         byte[] nulls = nulls(column);
-        for (int r = 0; r < rows; r++) {
-          set(vector, r, isNull(nulls, r) ? null : values.get(r));
+        for (int r = from; r < to; r++) {
+          set(vector, r - from, isNull(nulls, r) ? null : values.get(r));
         }
       } else {
-        for (int r = 0; r < rows; r++) {
+        for (int r = from; r < to; r++) {
           TRow row = rowSet.getRows().get(r);
-          set(vector, r, value(row.getColVals().get(c)));
+          set(vector, r - from, value(row.getColVals().get(c)));
         }
       }
       vector.setValueCount(rows);
     }
     root.setRowCount(rows);
     return rows;
+  }
+
+  /**
+   * End (exclusive) of the slice of rows from 'from' whose estimated Arrow size stays
+   * within 'maxBytes' (see rowBytes); at least one row, unless 'from' is the end.
+   */
+  static int sliceEnd(TRowSet rowSet, int from, long maxBytes) {
+    int rows = rowCount(rowSet);
+    long bytes = 0;
+    int end = from;
+    while (end < rows) {
+      long row = rowBytes(rowSet, end);
+      if (end > from && bytes + row > maxBytes) break;
+      bytes += row;
+      end++;
+    }
+    return end;
+  }
+
+  /**
+   * Estimated Arrow size of one row in bytes: each cell's value width (text and binary:
+   * their length plus a 4-byte offset) and a validity byte. Text is counted at its UTF-8
+   * length, which is also an upper bound for DECIMAL / TIMESTAMP / DATE sent as text.
+   */
+  static long rowBytes(TRowSet rowSet, int row) {
+    long bytes = 0;
+    if (rowSet.isSetColumns() && !rowSet.getColumns().isEmpty()) {
+      for (TColumn column : rowSet.getColumns()) {
+        bytes += 1 + cellBytes(values(column).get(row));
+      }
+    } else {
+      for (TColumnValue v : rowSet.getRows().get(row).getColVals()) {
+        bytes += 1 + cellBytes(value(v));
+      }
+    }
+    return bytes;
+  }
+
+  private static long cellBytes(Object value) {
+    if (value == null) return 8;
+    if (value instanceof String) return 4 + utf8Length((String) value);
+    if (value instanceof ByteBuffer) return 4 + ((ByteBuffer) value).remaining();
+    if (value instanceof byte[]) return 4 + ((byte[]) value).length;
+    // numbers and booleans; DECIMAL (16 bytes) arrives as text
+    return 8;
+  }
+
+  /** Length of 's' in UTF-8, without encoding it. */
+  static long utf8Length(String s) {
+    long n = 0;
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c < 0x80) {
+        n += 1;
+      } else if (c < 0x800) {
+        n += 2;
+      } else if (Character.isSurrogate(c)) {
+        n += 2; // a pair is 4 bytes
+      } else {
+        n += 3;
+      }
+    }
+    return n;
   }
 
   private static List<?> values(TColumn column) {

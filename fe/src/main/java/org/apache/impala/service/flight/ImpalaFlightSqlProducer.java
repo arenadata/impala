@@ -64,10 +64,13 @@ import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedTransaction;
 import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.OutOfMemoryException;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.hive.service.rpc.thrift.TFetchResultsResp;
 import org.apache.hive.service.rpc.thrift.TOperationHandle;
+import org.apache.hive.service.rpc.thrift.TRowSet;
 import org.apache.impala.shaded.flight.com.google.protobuf.Any;
 import org.apache.impala.shaded.flight.com.google.protobuf.ByteString;
 import org.apache.impala.shaded.flight.com.google.protobuf.InvalidProtocolBufferException;
@@ -108,6 +111,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   private static final Pattern CANCELLED =
       Pattern.compile("^Cancelled\\b", Pattern.MULTILINE);
 
+  /** Rows of a statement's first HS2 fetch (later fetches: sized by row width). */
+  static final int FIRST_FETCH_ROWS = 128;
+
   private final SqlInfoBuilder sqlInfo_;
   private final LoopbackSessions sessions_;
   private final QueryRegistry queries_;
@@ -115,17 +121,23 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   private final ClientStates clients_;
   private final BufferAllocator allocator_;
   private final int fetchRows_;
+  /** Target size of an Arrow batch and of an HS2 fetch (FlightSqlConfig). */
+  private final long batchBytes_;
+  private final long fetchBytes_;
   /** Longest wait for a slow client to take the next batch. */
   private final long clientWaitMs_;
 
   public ImpalaFlightSqlProducer(String impalaVersion, LoopbackSessions sessions,
       QueryRegistry queries, PreparedRegistry prepared, BufferAllocator allocator,
-      int fetchRows, long clientWaitMs, ClientStates clients) {
+      int fetchRows, long batchBytes, long fetchBytes, long clientWaitMs,
+      ClientStates clients) {
     sessions_ = sessions;
     queries_ = queries;
     prepared_ = prepared;
     allocator_ = allocator;
     fetchRows_ = fetchRows;
+    batchBytes_ = batchBytes;
+    fetchBytes_ = fetchBytes;
     clientWaitMs_ = clientWaitMs;
     clients_ = clients;
     sqlInfo_ = new SqlInfoBuilder()
@@ -232,8 +244,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
 
   /**
    * Applies a session change to the client's state. USE runs on a loopback session (so
-   * Impala checks the database), SET is checked by running SELECT 1 with the option; the
-   * state changes only if they succeed.
+   * Impala checks the database), SET is checked by running SET (which lists the options)
+   * with the option; the state changes only if they succeed.
    */
   private void applySessionChange(String user, ClientStates.State state,
       FlightSqlStatements.SessionStatement change) {
@@ -258,7 +270,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         }
         try {
           onSession(user, state, true, session -> {
-            TOperationHandle op = session.execute("select 1",
+            // Impala checks the overlay before running anything; SET lists the options
+            // (no planning, no admission)
+            TOperationHandle op = session.execute("set",
                 Collections.singletonMap(change.name, change.value));
             closeQuietly(session, op);
             sessions_.release(session);
@@ -422,6 +436,10 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       listener.start(root);
       // statements without a result set have no operation: an empty, complete stream
       boolean complete = q.operation == null;
+      // the row width is unknown before the first page: start small, so that wide rows
+      // (MBs each) never come as fetchRows rows at once onto the JVM heap; the next
+      // fetch is sized from the first page (narrow rows: back to fetchRows)
+      int maxRows = Math.min(fetchRows_, FIRST_FETCH_ROWS);
       while (!complete) {
         if (listener.isCancelled()) {
           LOG.info("Flight SQL stream {} of {} cancelled by the client", q.id, q.owner);
@@ -429,36 +447,80 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
           return;
         }
         TFetchResultsResp fetch =
-            q.session.fetch(q.operation, fetchRows_, listener::isCancelled);
-        int rows = HiveRowSetConverter.fill(root, fetch.getResults());
-        if (rows > 0) {
-          BackpressureStrategy.WaitResult wait =
-              backpressure.waitForListener(clientWaitMs_);
-          if (wait != BackpressureStrategy.WaitResult.READY) {
-            LOG.info("Flight SQL stream {} of {} stopped: {}", q.id, q.owner, wait);
-            q.session.cancel(q.operation);
-            if (wait != BackpressureStrategy.WaitResult.CANCELLED
-                && !listener.isCancelled()) {
-              // the result is cut off: an error, never a complete stream
-              listener.error((wait == BackpressureStrategy.WaitResult.TIMEOUT
-                  ? CallStatus.TIMED_OUT.withDescription("The client did not read the "
-                      + "result for " + clientWaitMs_ / 1000 + " s; statement cancelled")
-                  : CallStatus.INTERNAL.withDescription("Result stream stopped (" + wait
-                      + "); statement cancelled")).toRuntimeException());
-            }
-            return;
-          }
-          listener.putNext();
+            q.session.fetch(q.operation, maxRows, listener::isCancelled);
+        TRowSet rowSet = fetch.getResults();
+        int rows = HiveRowSetConverter.rowCount(rowSet);
+        // wide rows: the page goes out as several batches of about batchBytes_
+        long bytes = 0;
+        for (int from = 0; from < rows;) {
+          int to = HiveRowSetConverter.sliceEnd(rowSet, from, batchBytes_);
+          HiveRowSetConverter.fill(root, rowSet, from, to);
+          bytes += bufferBytes(root);
+          if (!send(q, listener, backpressure)) return;
+          from = to;
         }
+        // as many rows as fit in fetchBytes_ next time (wide rows: fewer on the heap)
+        if (rows > 0) maxRows = nextFetchRows(bytes, rows, fetchBytes_, fetchRows_);
         // a fetch can return no rows while more are coming (fetch_rows_timeout_ms)
         complete = !fetch.isHasMoreRows();
       }
       if (!listener.isCancelled()) listener.completed();
+    } catch (OutOfMemoryException e) {
+      // even a batch of a few rows does not fit next to the other streams' batches;
+      // UNAVAILABLE (retry later): Arrow 16 has no RESOURCE_EXHAUSTED
+      if (!listener.isCancelled()) {
+        listener.error(CallStatus.UNAVAILABLE.withDescription(
+            "The result does not fit in the Flight SQL memory limit ("
+                + FlightSqlConfig.MEMORY_LIMIT_FLAG + "): " + e.getMessage())
+            .withCause(e).toRuntimeException());
+      }
     } catch (LoopbackException | RuntimeException e) {
       if (!listener.isCancelled()) listener.error(flightError(e));
     } finally {
       queries_.finish(q);
     }
+  }
+
+  /**
+   * Sends the batch in the listener's root once the client is ready. False if the
+   * stream stopped instead (client gone, too slow, error): the statement is cancelled
+   * and the client, if still there, gets an error, never a complete stream.
+   */
+  private boolean send(QueryRegistry.Query q, ServerStreamListener listener,
+      BackpressureStrategy backpressure) {
+    BackpressureStrategy.WaitResult wait = backpressure.waitForListener(clientWaitMs_);
+    if (wait == BackpressureStrategy.WaitResult.READY) {
+      listener.putNext();
+      return true;
+    }
+    LOG.info("Flight SQL stream {} of {} stopped: {}", q.id, q.owner, wait);
+    q.session.cancel(q.operation);
+    if (wait != BackpressureStrategy.WaitResult.CANCELLED && !listener.isCancelled()) {
+      listener.error((wait == BackpressureStrategy.WaitResult.TIMEOUT
+          ? CallStatus.TIMED_OUT.withDescription("The client did not read the result for "
+              + clientWaitMs_ / 1000 + " s; statement cancelled")
+          : CallStatus.INTERNAL.withDescription("Result stream stopped (" + wait
+              + "); statement cancelled")).toRuntimeException());
+    }
+    return false;
+  }
+
+  /** Bytes of the root's current batch. */
+  private static long bufferBytes(VectorSchemaRoot root) {
+    long bytes = 0;
+    for (FieldVector v : root.getFieldVectors()) {
+      bytes += v.getBufferSize();
+    }
+    return bytes;
+  }
+
+  /**
+   * Rows to ask for next: as many as fit in 'fetchBytes' at the size of the rows just
+   * fetched ('bytes' for 'rows'), between 1 and 'maxRows'.
+   */
+  static int nextFetchRows(long bytes, int rows, long fetchBytes, int maxRows) {
+    long perRow = Math.max(1, bytes / Math.max(1, rows));
+    return (int) Math.max(1, Math.min(maxRows, fetchBytes / perRow));
   }
 
   /**
@@ -915,8 +977,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
 
   /**
    * A loopback session of 'user', in the client's database ('state', or "default"
-   * without one) if 'applyDatabase'. With none left, results kept for unexecuted
-   * prepared queries of the user are stopped, oldest first, to free one. If the
+   * without one) if 'applyDatabase'. With none left, sessions are freed oldest first:
+   * results kept for unexecuted prepared queries, then started statements whose DoGet
+   * has not come for a while (of the user, or of anyone at the total limit). If the
    * client's database cannot be used any more (dropped), the client is back in
    * "default" and this call fails once.
    */
@@ -965,7 +1028,13 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       try {
         return sessions_.borrow(user);
       } catch (LoopbackSessions.TooManySessionsException e) {
-        if (!prepared_.discardOldestCached(user)) throw flightError(e);
+        // a kept prepared result is cheaper to give up (it runs again when executed)
+        // than an unfetched statement, whose client loses the result
+        String owner = e.total ? null : user;
+        if (!prepared_.discardOldestCached(owner)
+            && !queries_.discardOldest(owner, System.currentTimeMillis())) {
+          throw flightError(e);
+        }
       } catch (LoopbackException e) {
         throw flightError(e);
       }

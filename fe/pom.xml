@@ -940,8 +940,8 @@ under the License.
           <trimStackTrace>false</trimStackTrace>
           <reportsDirectory>${surefire.reports.dir}</reportsDirectory>
           <redirectTestOutputToFile>true</redirectTestOutputToFile>
-          <!-- Arrow (Flight SQL tests) reads java.nio.Buffer.address; impalad gets the
-               same flag from impala-env.sh -->
+          <!-- Arrow (Flight SQL tests) reads java.nio.Buffer.address; impalad adds the
+               same flag itself (impalad flag jvm_automatic_add_opens, default true) -->
           <argLine>@{surefireJacocoArg} --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
           <groups>${testcase.groups}</groups>
           <environmentVariables>

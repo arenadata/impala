@@ -117,7 +117,8 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
     try {
       sessions = LoopbackSessions.create(new LoopbackConfig(config));
       allocator = new RootAllocator(config.memoryLimitBytes);
-      queries = new QueryRegistry(sessions, config.ticketTtlMs);
+      queries = new QueryRegistry(sessions, config.ticketTtlMs,
+          config.ticketReclaimMs);
       LoopbackSessions s = sessions;
       // a query started at prepare time holds a session until it is executed
       prepared = new PreparedRegistry(st -> ImpalaFlightSqlProducer.discard(s, st),
@@ -126,7 +127,8 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
                                : Location.forGrpcInsecure(config.bindHost, config.port);
       FlightServer.Builder builder = FlightServer.builder(
           allocator, location, new ImpalaFlightSqlProducer(impalaVersion(), sessions,
-          queries, prepared, allocator, config.fetchRows, config.clientWaitMs,
+          queries, prepared, allocator, config.fetchRows, config.batchBytes,
+          config.fetchBytes, config.clientWaitMs,
           new ClientStates(config.tokenTtlMinutes)))
           .headerAuthenticator(authenticator)
           .middleware(ClientTokenMiddleware.KEY, new ClientTokenMiddleware.Factory());

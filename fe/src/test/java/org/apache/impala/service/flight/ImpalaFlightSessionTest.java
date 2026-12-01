@@ -145,8 +145,8 @@ public class ImpalaFlightSessionTest {
     Client b = new Client("alice");
     a.update("use db2");
     a.update("set mem_limit=1g");
-    // USE ran on the session (Impala checks the database), SET was checked with SELECT 1
-    assertEquals(Arrays.asList("use `db2`", "select 1"), statementsFrom(0));
+    // USE ran on the session (Impala checks the database), SET was checked with SET
+    assertEquals(Arrays.asList("use `db2`", "set"), statementsFrom(0));
     assertEquals(Collections.singletonMap("mem_limit", "1g"), hs2_.overlays.get(1));
 
     int n = hs2_.statements.size();
@@ -223,7 +223,7 @@ public class ImpalaFlightSessionTest {
     FlightSqlClient.PreparedStatement set = a.sql.prepare("set mem_limit=1g", a.bearer);
     set.executeUpdate(a.bearer);
     set.close(a.bearer);
-    assertEquals(Arrays.asList("use `db2`", "select 1"), statementsFrom(0));
+    assertEquals(Arrays.asList("use `db2`", "set"), statementsFrom(0));
     assertEquals("select 1 {mem_limit=1g}", a.query("select 1"));
   }
 
