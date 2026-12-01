@@ -19,6 +19,8 @@ package org.apache.impala.service.flight;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.util.Hashtable;
 import java.util.Locale;
 
@@ -29,6 +31,7 @@ import javax.naming.ldap.LdapContext;
 import javax.naming.ldap.Rdn;
 import javax.naming.ldap.StartTlsRequest;
 import javax.naming.ldap.StartTlsResponse;
+import javax.net.SocketFactory;
 import javax.net.ssl.SSLSocketFactory;
 
 import org.slf4j.Logger;
@@ -43,8 +46,8 @@ import com.google.common.base.Preconditions;
  * {@code uid=#UID,cn=users,cn=accounts,dc=example,dc=com}. No service account is needed.
  *
  * The password must not cross the network in clear text: use StartTLS (--ldap_tls on an
- * ldap:// URI, trusting --ldap_ca_certificate or the JVM truststore) or an ldaps:// URI
- * (JVM truststore), or allow clear text with --ldap_passwords_in_clear_ok (tests,
+ * ldap:// URI) or an ldaps:// URI, both trusting --ldap_ca_certificate or the JVM
+ * truststore, or allow clear text with --ldap_passwords_in_clear_ok (tests,
  * development). These are impalad's LDAP flags, used even when --enable_ldap_auth is
  * off for HS2. Only simple bind with --ldap_bind_pattern is supported.
  */
@@ -57,6 +60,8 @@ public class LdapAuthenticator {
   private final String bindPattern_;
   private final boolean startTls_;
   private final SSLSocketFactory startTlsFactory_;
+  /** ldaps:// with --ldap_ca_certificate: JNDI uses LdapsSocketFactory. */
+  private final boolean ldapsFactory_;
   private final int connectTimeoutMs_;
   private final int readTimeoutMs_;
 
@@ -74,14 +79,14 @@ public class LdapAuthenticator {
         "LDAP passwords would be sent in clear text: use an ldaps:// --ldap_uri, set "
             + "--ldap_tls, or set --ldap_passwords_in_clear_ok");
     String ca = config.ldapCaCertificate;
-    if (ldaps && !ca.isEmpty()) {
-      LOG.warn("Flight SQL uses the JVM truststore for {}, not --ldap_ca_certificate",
-          uri_);
-    }
+    SSLSocketFactory trusting = ca.isEmpty() ? null
+        : TlsUtil.socketFactoryTrusting(new File(ca), "--ldap_ca_certificate", false);
     startTlsFactory_ = !startTls_ ? null
-        : ca.isEmpty() ? (SSLSocketFactory) SSLSocketFactory.getDefault()
-                       : TlsUtil.socketFactoryTrusting(new File(ca),
-                             "--ldap_ca_certificate", false);
+        : trusting != null ? trusting : (SSLSocketFactory) SSLSocketFactory.getDefault();
+    // ldaps://: JNDI opens the TLS connection itself, with a socket factory given by
+    // class name
+    ldapsFactory_ = ldaps && trusting != null;
+    if (ldapsFactory_) LdapsSocketFactory.trust(trusting);
     connectTimeoutMs_ = config.ldapConnectTimeoutMs;
     readTimeoutMs_ = config.ldapReadTimeoutMs;
   }
@@ -113,6 +118,9 @@ public class LdapAuthenticator {
     env.put("com.sun.jndi.ldap.read.timeout", Integer.toString(readTimeoutMs_));
     // no pooled connections: every login is a fresh bind
     env.put("com.sun.jndi.ldap.connect.pool", "false");
+    if (ldapsFactory_) {
+      env.put("java.naming.ldap.factory.socket", LdapsSocketFactory.class.getName());
+    }
     LdapContext ctx = null;
     StartTlsResponse tls = null;
     try {
@@ -151,6 +159,50 @@ public class LdapAuthenticator {
       if (ctx != null) {
         try { ctx.close(); } catch (NamingException e) { /* nothing left to do */ }
       }
+    }
+  }
+
+  /**
+   * The socket factory JNDI uses for ldaps:// (java.naming.ldap.factory.socket takes a
+   * class with a static getDefault()): TLS trusting --ldap_ca_certificate. JNDI still
+   * checks the server's host name. One LDAP configuration per impalad, so the trusted
+   * CA is process-wide.
+   */
+  public static final class LdapsSocketFactory extends SocketFactory {
+    private static volatile SSLSocketFactory delegate_;
+
+    static void trust(SSLSocketFactory factory) { delegate_ = factory; }
+
+    public static SocketFactory getDefault() { return new LdapsSocketFactory(); }
+
+    private static SSLSocketFactory delegate() {
+      SSLSocketFactory d = delegate_;
+      return d != null ? d : (SSLSocketFactory) SSLSocketFactory.getDefault();
+    }
+
+    @Override
+    public Socket createSocket() throws IOException { return delegate().createSocket(); }
+
+    @Override
+    public Socket createSocket(String host, int port) throws IOException {
+      return delegate().createSocket(host, port);
+    }
+
+    @Override
+    public Socket createSocket(String host, int port, InetAddress localHost,
+        int localPort) throws IOException {
+      return delegate().createSocket(host, port, localHost, localPort);
+    }
+
+    @Override
+    public Socket createSocket(InetAddress host, int port) throws IOException {
+      return delegate().createSocket(host, port);
+    }
+
+    @Override
+    public Socket createSocket(InetAddress address, int port, InetAddress localAddress,
+        int localPort) throws IOException {
+      return delegate().createSocket(address, port, localAddress, localPort);
     }
   }
 }

@@ -777,7 +777,9 @@ under the License.
   <properties>
     <buildOutputDirectory>${project.build.directory}/classes</buildOutputDirectory>
     <!-- Set by jacoco:prepare-agent; empty when tests run without it (surefire:test in
-         docker/ci/run-unit-tests.sh), so that it adds nothing to surefire's argLine -->
+         docker/ci/run-unit-tests.sh), so that it adds nothing to surefire's argLine.
+         argLine reads it as @{...}, filled in when the tests start (after
+         prepare-agent), not as ${...}, which Maven fills in when it reads the POM -->
     <surefireJacocoArg></surefireJacocoArg>
   </properties>
 
@@ -940,7 +942,7 @@ under the License.
           <redirectTestOutputToFile>true</redirectTestOutputToFile>
           <!-- Arrow (Flight SQL tests) reads java.nio.Buffer.address; impalad gets the
                same flag from impala-env.sh -->
-          <argLine>${surefireJacocoArg} --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
+          <argLine>@{surefireJacocoArg} --add-opens=java.base/java.nio=ALL-UNNAMED</argLine>
           <groups>${testcase.groups}</groups>
           <environmentVariables>
             <!-- Set LD_LIBRARY_PATH and LD_PRELOAD to pick up libraries required for

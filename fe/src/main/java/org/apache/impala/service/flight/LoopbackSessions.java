@@ -153,6 +153,23 @@ final class LoopbackSessions implements AutoCloseable {
     if (!keep) session.close();
   }
 
+  /**
+   * Closes all idle sessions of 'user' (HS2 expired one, so the others idle as long are
+   * likely gone too); returns how many.
+   */
+  int closeIdle(String user) {
+    List<LoopbackSession> closing = new ArrayList<>();
+    synchronized (this) {
+      Deque<LoopbackSession> idle = idle_.remove(user);
+      if (idle != null) {
+        closing.addAll(idle);
+        for (int i = 0; i < closing.size(); i++) decrement(user);
+      }
+    }
+    closing.forEach(LoopbackSession::close);
+    return closing.size();
+  }
+
   /** Closes sessions idle for longer than the idle timeout; returns how many. */
   @VisibleForTesting
   int reapIdle(long nowMs) {
