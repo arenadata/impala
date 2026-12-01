@@ -45,6 +45,7 @@ import org.apache.arrow.flight.grpc.CredentialCallOption;
 import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.hadoop.security.authentication.util.KerberosName;
 import org.apache.kerby.kerberos.kerb.server.SimpleKdcServer;
 import org.ietf.jgss.GSSContext;
 import org.ietf.jgss.GSSManager;
@@ -211,6 +212,29 @@ public class SpnegoValidatorTest {
         assertEquals(FlightStatusCode.UNAUTHENTICATED, e.status().code());
         assertTrue(e.getMessage(), e.getMessage().contains("Negotiate"));
       }
+    }
+  }
+
+  /**
+   * Principals no auth_to_local rule maps (a trusted realm) get the user name HS2 gives
+   * them: the part before the first '/' or '@'.
+   */
+  @Test
+  public void testShortNameOfOtherRealms() throws Exception {
+    String saved = KerberosName.hasRulesBeenSet() ? KerberosName.getRules() : null;
+    KerberosName.setRules("RULE:[1:$1@$0](.*@EXAMPLE\\.COM)s/@.*//");
+    try {
+      assertEquals("alice", ImpalaFlightAuthenticator.shortName("alice@EXAMPLE.COM"));
+      assertEquals("bob", ImpalaFlightAuthenticator.shortName("bob@AD.CORP"));
+      assertEquals("svc", ImpalaFlightAuthenticator.shortName("svc/host@AD.CORP"));
+      try {
+        ImpalaFlightAuthenticator.shortName("@AD.CORP");
+        fail("a principal without a name was accepted");
+      } catch (FlightLoginException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("No user name"));
+      }
+    } finally {
+      KerberosName.setRules(saved != null ? saved : "DEFAULT");
     }
   }
 }

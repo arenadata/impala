@@ -26,7 +26,7 @@ import org.apache.arrow.flight.auth2.Auth2Constants;
 import org.apache.arrow.flight.auth2.AuthUtilities;
 
 /**
- * Makes the bearer token a call came with available to the producer
+ * Makes the bearer token and user agent a call came with available to the producer
  * ({@code context.getMiddleware(KEY)}): it identifies the Flight SQL client (one token
  * per login, and JDBC and ADBC log in once per connection) for {@link ClientStates}.
  * The token is already validated by the authenticator when the producer runs.
@@ -40,15 +40,23 @@ final class ClientTokenMiddleware implements FlightServerMiddleware {
    */
   final String bearerToken;
 
-  private ClientTokenMiddleware(String bearerToken) { this.bearerToken = bearerToken; }
+  /** The client's gRPC user agent (e.g. grpc-java-netty/1.63.0), or null. */
+  final String userAgent;
+
+  private ClientTokenMiddleware(String bearerToken, String userAgent) {
+    this.bearerToken = bearerToken;
+    this.userAgent = userAgent;
+  }
 
   static final class Factory
       implements FlightServerMiddleware.Factory<ClientTokenMiddleware> {
     @Override
     public ClientTokenMiddleware onCallStarted(CallInfo info, CallHeaders incomingHeaders,
         RequestContext context) {
-      return new ClientTokenMiddleware(AuthUtilities.getValueFromAuthHeader(
-          incomingHeaders, Auth2Constants.BEARER_PREFIX));
+      return new ClientTokenMiddleware(
+          AuthUtilities.getValueFromAuthHeader(
+              incomingHeaders, Auth2Constants.BEARER_PREFIX),
+          incomingHeaders.get("user-agent"));
     }
   }
 

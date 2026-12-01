@@ -17,8 +17,10 @@
 
 package org.apache.impala.service.flight;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.arrow.flight.FlightServer;
@@ -51,7 +53,9 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
 
   /**
    * Starts the endpoint when --flight_sql_port is set. Never throws: impalad keeps
-   * running without the endpoint if it cannot start (the error is logged).
+   * running without the endpoint if it cannot start (the error is logged), also for
+   * errors such as ExceptionInInitializerError from Arrow; only VirtualMachineErrors
+   * (out of memory) are passed on.
    */
   public static synchronized void startIfConfigured(FlightSqlConfig config) {
     if (instance_ != null) return;
@@ -67,7 +71,9 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
         LOG.warn("Flight SQL endpoint has no authentication ({}=none): any client can "
             + "run statements as any user", FlightSqlConfig.AUTH_METHODS_FLAG);
       }
-    } catch (Exception e) {
+    } catch (VirtualMachineError e) {
+      throw e;
+    } catch (Throwable e) {
       LOG.error("Failed to start the Flight SQL endpoint on port " + config.port, e);
     }
   }
@@ -99,6 +105,8 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
         ? requiredFile(config.sslCertificate, "--ssl_server_certificate") : null;
     File privateKey = tls_
         ? requiredFile(config.sslPrivateKey, "--ssl_private_key") : null;
+    // PKCS#1 keys converted, encrypted or unreadable ones rejected before anything starts
+    byte[] keyPkcs8 = tls_ ? TlsUtil.serverKeyPkcs8(privateKey) : null;
     // misconfigured authentication fails here, before anything listens
     CallHeaderAuthenticator authenticator = ImpalaFlightAuthenticator.create(config);
     // everything started is closed again if a later step fails (reaper threads too)
@@ -122,7 +130,11 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
           new ClientStates(config.tokenTtlMinutes)))
           .headerAuthenticator(authenticator)
           .middleware(ClientTokenMiddleware.KEY, new ClientTokenMiddleware.Factory());
-      if (tls_) builder.useTls(certificate, privateKey);
+      if (tls_) {
+        // read when the server is built: in memory, nothing to close
+        builder.useTls(new ByteArrayInputStream(Files.readAllBytes(certificate.toPath())),
+            new ByteArrayInputStream(keyPkcs8));
+      }
       server_ = builder.build().start();
     } catch (IOException | RuntimeException e) {
       closeAll(e, prepared, queries, sessions, allocator);

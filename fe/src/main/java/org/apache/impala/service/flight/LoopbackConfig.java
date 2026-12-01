@@ -38,6 +38,8 @@ final class LoopbackConfig {
   final int port;
   final boolean ssl;
   final String caCertificate;
+  /** caCertificate is a system CA bundle: the JVM truststore is trusted too. */
+  final boolean trustJvmToo;
   /** Kerberos principal with _HOST resolved; empty: no SASL. */
   final String principal;
   final String keytab;
@@ -53,6 +55,7 @@ final class LoopbackConfig {
     port = config.loopbackPort;
     ssl = config.loopbackSsl;
     caCertificate = config.loopbackCaCertificate;
+    trustJvmToo = config.loopbackTrustJvmToo;
     String p = config.loopbackPrincipal;
     principal = p.isEmpty() ? "" : SecurityUtil.getServerPrincipal(p, host);
     keytab = config.loopbackKeytab;

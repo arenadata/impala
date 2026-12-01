@@ -319,19 +319,23 @@ public class ImpalaFlightPreparedTest {
     long window = PreparedRegistry.UPDATE_RESULT_WINDOW_MS;
     StartedStatement started = new StartedStatement(null, null, null);
     assertEquals(PreparedRegistry.Execution.USE_CACHED, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.cached(started, now), true, now));
+        PreparedRegistry.Pending.cached(started, now), true, false, now));
     assertEquals(PreparedRegistry.Execution.RUN,
-        PreparedRegistry.nextExecution(PreparedRegistry.Pending.NONE, false, now));
+        PreparedRegistry.nextExecution(PreparedRegistry.Pending.NONE, false, true, now));
     // ran when it was prepared: never again for its first execution
     assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.ranAtPrepare(2, now - 10 * window), false, now));
-    // right after an update: its result request does not run it again
+        PreparedRegistry.Pending.ranAtPrepare(2, now - 10 * window), false, false, now));
+    // right after an update, from a Java client (the JDBC driver's result request): not
+    // run again
     assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now - window), false, now));
-    // long after the update, or a query: runs again
+        PreparedRegistry.Pending.updateRan(now - window), false, true, now));
+    // the same from another client (ADBC executing the update again): runs
     assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now - window - 1), false, now));
+        PreparedRegistry.Pending.updateRan(now), false, false, now));
+    // after the window, or a query: runs again
     assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now), true, now));
+        PreparedRegistry.Pending.updateRan(now - window - 1), false, true, now));
+    assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
+        PreparedRegistry.Pending.updateRan(now), true, true, now));
   }
 }
