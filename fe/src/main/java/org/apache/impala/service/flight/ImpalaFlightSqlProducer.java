@@ -228,32 +228,34 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   private void applySessionChange(String user, ClientStates.State state,
       FlightSqlStatements.SessionStatement change) {
     switch (change.kind) {
-      case USE: {
-        LoopbackSession session = borrow(user, state);
+      case USE:
         try {
-          session.useDatabase(change.name);
-          state.setDatabase(session.database());
+          // not in the client's current database first: it may be the one gone
+          onSession(user, state, false, session -> {
+            session.useDatabase(change.name);
+            state.setDatabase(session.database());
+            sessions_.release(session);
+            return null;
+          });
         } catch (LoopbackException e) {
           throw clientError(e);
-        } finally {
-          sessions_.release(session);
         }
         break;
-      }
       case SET:
         if (change.value.isEmpty()) {
           state.removeOption(change.name);
           break;
         }
-        LoopbackSession session = borrow(user, state);
-        TOperationHandle op = null;
         try {
-          op = session.execute("select 1",
-              Collections.singletonMap(change.name, change.value));
+          onSession(user, state, true, session -> {
+            TOperationHandle op = session.execute("select 1",
+                Collections.singletonMap(change.name, change.value));
+            closeQuietly(session, op);
+            sessions_.release(session);
+            return null;
+          });
         } catch (LoopbackException e) {
           throw clientError(e);
-        } finally {
-          abandon(session, op);
         }
         state.setOption(change.name, change.value);
         break;
@@ -289,27 +291,26 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       applySessionChange(user, state, change);
       return StartedStatement.finished(EMPTY_SCHEMA, -1);
     }
-    LoopbackSession session = borrow(user, state);
-    TOperationHandle op = null;
     try {
-      op = session.execute(sql, options(state));
-      StartedStatement started;
-      if (op.isHasResultSet()) {
-        started = new StartedStatement(session, op,
-            HiveRowSetConverter.arrowSchema(session.resultSchema(op)));
-      } else {
-        session.waitForCompletion(op, cancelled);
-        long rows = session.closeOperation(op);
-        sessions_.release(session);
-        started = StartedStatement.finished(EMPTY_SCHEMA, rows);
-      }
-      session = null; // handed over (or released)
-      op = null;
-      return started;
+      return onSession(user, state, true, session -> {
+        TOperationHandle op = session.execute(sql, options(state));
+        try {
+          if (op.isHasResultSet()) {
+            // handed over with the session
+            return new StartedStatement(session, op,
+                HiveRowSetConverter.arrowSchema(session.resultSchema(op)));
+          }
+          session.waitForCompletion(op, cancelled);
+          long rows = session.closeOperation(op);
+          sessions_.release(session);
+          return StartedStatement.finished(EMPTY_SCHEMA, rows);
+        } catch (LoopbackException | RuntimeException e) {
+          closeQuietly(session, op);
+          throw e;
+        }
+      });
     } catch (LoopbackException | RuntimeException e) {
       throw flightError(e);
-    } finally {
-      abandon(session, op);
     }
   }
 
@@ -329,18 +330,18 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       applySessionChange(user, state, change);
       return -1;
     }
-    LoopbackSession session = null;
-    TOperationHandle op = null;
-    try {
-      session = borrow(user, state);
-      op = session.execute(sql, options(state));
-      session.waitForCompletion(op, cancelled);
+    return onSession(user, state, true, session -> {
+      TOperationHandle op = session.execute(sql, options(state));
+      try {
+        session.waitForCompletion(op, cancelled);
+      } catch (LoopbackException | RuntimeException e) {
+        closeQuietly(session, op);
+        throw e;
+      }
       long rows = session.closeOperation(op);
-      op = null;
+      sessions_.release(session);
       return rows;
-    } finally {
-      abandon(session, op);
-    }
+    });
   }
 
   /** Cancels and closes an unused started statement and releases its session. */
@@ -371,19 +372,23 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     if (!FlightSqlStatements.isQuery(command.getQuery())) {
       return new SchemaResult(EMPTY_SCHEMA);
     }
-    LoopbackSession session = borrow(context.peerIdentity(), state);
-    TOperationHandle op = null;
     try {
-      op = session.execute(command.getQuery(), options(state));
-      Schema schema = op.isHasResultSet()
-          ? HiveRowSetConverter.arrowSchema(session.resultSchema(op))
-          : EMPTY_SCHEMA;
-      session.cancel(op);
-      return new SchemaResult(schema);
+      return new SchemaResult(onSession(context.peerIdentity(), state, true, session -> {
+        TOperationHandle op = session.execute(command.getQuery(), options(state));
+        Schema schema;
+        try {
+          schema = op.isHasResultSet()
+              ? HiveRowSetConverter.arrowSchema(session.resultSchema(op))
+              : EMPTY_SCHEMA;
+          session.cancel(op);
+        } finally {
+          closeQuietly(session, op);
+        }
+        sessions_.release(session);
+        return schema;
+      }));
     } catch (LoopbackException | RuntimeException e) {
       throw flightError(e);
-    } finally {
-      abandon(session, op);
     }
   }
 
@@ -505,13 +510,15 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       ClientStates.State state = clientState(context);
       // USE / SET / UNSET run when executed; rejected now if they cannot run at all
       sessionStatement(sql, state);
+      // before the query starts: a USE / SET after this makes its result stale
+      long stateVersion = state == null ? -1 : state.version();
       StartedStatement cached = FlightSqlStatements.isQuery(sql)
           ? start(user, state, sql, context::isCancelled) : null;
       // a statement without a result set has already run: it is an update from now on,
       // and its next execution reports that run instead of running it again
       boolean isQuery = cached != null && !cached.isFinished();
       Schema schema = cached != null ? cached.schema : EMPTY_SCHEMA;
-      String id = prepared_.register(user, sql, isQuery, schema, cached);
+      String id = prepared_.register(user, sql, isQuery, schema, cached, stateVersion);
       ActionCreatePreparedStatementResult result =
           ActionCreatePreparedStatementResult.newBuilder()
               .setPreparedStatementHandle(ByteString.copyFromUtf8(id))
@@ -553,9 +560,17 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     StartedStatement started;
     long now = System.currentTimeMillis();
     switch (PreparedRegistry.nextExecution(pending, p.isQuery, now)) {
-      case USE_CACHED:
-        started = pending.cached;
+      case USE_CACHED: {
+        ClientStates.State state = clientState(context);
+        if (state != null && state.version() != p.stateVersion) {
+          // USE / SET since the prepare: that result ran with the old state
+          discard(sessions_, pending.cached);
+          started = start(p.owner, state, p.sql, context::isCancelled);
+        } else {
+          started = pending.cached;
+        }
         break;
+      }
       case EMPTY_RESULT:
         // an update that just ran through DoPut: empty result, not run again
         started = new StartedStatement(null, null, EMPTY_SCHEMA);
@@ -663,15 +678,21 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       List<Map<String, Object>> result = Collections.emptyList();
       Map<String, byte[]> tableSchemas = Collections.emptyMap();
       if (rows != null) {
-        LoopbackSession session = borrow(context.peerIdentity(), clientState(context));
-        try {
-          result = rows.collect(session, child);
-          if (columns != null && !result.isEmpty()) {
-            tableSchemas = FlightMetadata.tableSchemas(columns.collect(session, child));
-          }
-        } finally {
-          sessions_.release(session);
-        }
+        Object[] collected = onSession(context.peerIdentity(), clientState(context), true,
+            session -> {
+              List<Map<String, Object>> r = rows.collect(session, child);
+              Map<String, byte[]> t = columns != null && !r.isEmpty()
+                  ? FlightMetadata.tableSchemas(columns.collect(session, child))
+                  : Collections.<String, byte[]>emptyMap();
+              sessions_.release(session);
+              return new Object[] {r, t};
+            });
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> r = (List<Map<String, Object>>) collected[0];
+        @SuppressWarnings("unchecked")
+        Map<String, byte[]> t = (Map<String, byte[]>) collected[1];
+        result = r;
+        tableSchemas = t;
       }
       try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, child)) {
         listener.start(root);
@@ -848,49 +869,92 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
 
   // ------------------------------------------------------------------------ helpers
 
+  /** Work on a borrowed loopback session; it gives the session back when it succeeds. */
+  @FunctionalInterface
+  private interface SessionWork<T> {
+    T run(LoopbackSession session) throws LoopbackException;
+  }
+
+  /**
+   * Runs 'work' on a session of 'user' (in the client's database unless
+   * 'applyDatabase' is false). HS2 expires idle sessions (--idle_session_timeout): an
+   * expired pooled session is dropped and the work repeated once on a new session, as
+   * nothing ran on it. 'work' releases (or hands over) the session when it succeeds; if
+   * it fails, the session is released here.
+   */
+  private <T> T onSession(String user, ClientStates.State state, boolean applyDatabase,
+      SessionWork<T> work) throws LoopbackException {
+    for (int attempt = 0; ; attempt++) {
+      LoopbackSession session = borrow(user, state, applyDatabase);
+      try {
+        return work.run(session);
+      } catch (LoopbackSession.SessionExpiredException e) {
+        sessions_.release(session);
+        if (attempt > 0) throw e;
+        LOG.info("HS2 loopback session of {} expired, using a new one", user);
+      } catch (LoopbackException | RuntimeException e) {
+        sessions_.release(session);
+        throw e;
+      }
+    }
+  }
+
   /**
    * A loopback session of 'user', in the client's database ('state', or "default"
-   * without one). With none left, results kept for unexecuted prepared queries of the
-   * user are stopped, oldest first, to free one.
+   * without one) if 'applyDatabase'. With none left, results kept for unexecuted
+   * prepared queries of the user are stopped, oldest first, to free one. If the
+   * client's database cannot be used any more (dropped), the client is back in
+   * "default" and this call fails once.
    */
-  private LoopbackSession borrow(String user, ClientStates.State state) {
-    LoopbackSession session;
+  private LoopbackSession borrow(String user, ClientStates.State state,
+      boolean applyDatabase) {
+    for (int attempt = 0; ; attempt++) {
+      LoopbackSession session = fromPool(user);
+      if (!applyDatabase) return session;
+      String database = state == null ? null : state.database();
+      try {
+        session.ensureDatabase(
+            database == null ? LoopbackSession.DEFAULT_DATABASE : database);
+        return session;
+      } catch (LoopbackSession.SessionExpiredException e) {
+        sessions_.release(session);
+        if (attempt > 0) throw flightError(e);
+      } catch (LoopbackException e) {
+        sessions_.release(session);
+        if (database == null || e.isBroken()) throw flightError(e);
+        state.clearDatabase(database);
+        throw CallStatus.INVALID_ARGUMENT.withDescription("The current database "
+            + database + " cannot be used any more, so the session is back in default: "
+            + e.getMessage()).withCause(e).toRuntimeException();
+      }
+    }
+  }
+
+  private LoopbackSession fromPool(String user) {
     while (true) {
       try {
-        session = sessions_.borrow(user);
-        break;
+        return sessions_.borrow(user);
       } catch (LoopbackSessions.TooManySessionsException e) {
         if (!prepared_.discardOldestCached(user)) throw flightError(e);
       } catch (LoopbackException e) {
         throw flightError(e);
       }
     }
-    String database = state == null ? null : state.database();
+  }
+
+  /** Closes 'op' (null: nothing); the session stays borrowed. */
+  private static void closeQuietly(LoopbackSession session, TOperationHandle op) {
+    if (op == null) return;
     try {
-      session.ensureDatabase(
-          database == null ? LoopbackSession.DEFAULT_DATABASE : database);
-      return session;
+      session.closeOperation(op);
     } catch (LoopbackException e) {
-      sessions_.release(session);
-      throw flightError(e);
+      LOG.debug("Closing a Flight SQL statement failed: {}", e.getMessage());
     }
   }
 
   /** The client's query options for a statement's confOverlay (none without state). */
   private static Map<String, String> options(ClientStates.State state) {
     return state == null ? Collections.<String, String>emptyMap() : state.options();
-  }
-
-  /** Closes a statement left behind by an error and gives the session back. */
-  private void abandon(LoopbackSession session, TOperationHandle op) {
-    if (session == null) return;
-    try {
-      if (op != null) session.closeOperation(op);
-    } catch (LoopbackException e) {
-      LOG.debug("Closing an abandoned Flight SQL statement failed: {}", e.getMessage());
-    } finally {
-      sessions_.release(session);
-    }
   }
 
   private static Ticket ticket(String id) {

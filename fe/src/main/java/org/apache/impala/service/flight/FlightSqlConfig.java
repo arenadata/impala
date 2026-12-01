@@ -112,6 +112,8 @@ public final class FlightSqlConfig {
   /** Kerberos principal (_HOST resolved); empty: no SASL. */
   String loopbackPrincipal = "";
   String loopbackKeytab = "";
+  /** HS2 requires LDAP (SASL PLAIN) logins: the loopback then needs Kerberos. */
+  boolean loopbackHs2Ldap = false;
   /** impala.doas.user; null: with Kerberos only, else the session user name. */
   Boolean loopbackDoAs = null;
   int loopbackConnectTimeoutMs = 10000;
@@ -153,6 +155,7 @@ public final class FlightSqlConfig {
     String ca = Strings.nullToEmpty(cfg.ssl_client_ca_certificate).trim();
     c.loopbackCaCertificate = ca.isEmpty() ? firstReadable(SYSTEM_CA_BUNDLES) : ca;
     c.loopbackPrincipal = principal;
+    c.loopbackHs2Ldap = cfg.enable_ldap_auth;
     c.loopbackKeytab = keytab;
     return c;
   }

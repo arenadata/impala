@@ -45,9 +45,22 @@ final class ClientStates {
     // null: the HS2 default ("default")
     private String database_;
     private final Map<String, String> options_ = new LinkedHashMap<>();
+    // incremented by every change: a result started before a change is stale
+    private long version_;
+
+    synchronized long version() { return version_; }
 
     synchronized String database() { return database_; }
-    synchronized void setDatabase(String database) { database_ = database; }
+
+    synchronized void setDatabase(String database) {
+      database_ = database;
+      version_++;
+    }
+
+    /** Back to "default" if the current database is still 'database'. */
+    synchronized void clearDatabase(String database) {
+      if (database != null && database.equals(database_)) setDatabase(null);
+    }
 
     /** A copy of the query options (lower-case names). */
     synchronized Map<String, String> options() {
@@ -56,13 +69,18 @@ final class ClientStates {
 
     synchronized void setOption(String key, String value) {
       options_.put(key.toLowerCase(Locale.ROOT), value);
+      version_++;
     }
 
     synchronized void removeOption(String key) {
       options_.remove(key.toLowerCase(Locale.ROOT));
+      version_++;
     }
 
-    synchronized void clearOptions() { options_.clear(); }
+    synchronized void clearOptions() {
+      options_.clear();
+      version_++;
+    }
   }
 
   private final Cache<String, State> states_;

@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +40,7 @@ import org.apache.hive.service.rpc.thrift.TExecuteStatementReq;
 import org.apache.hive.service.rpc.thrift.TExecuteStatementResp;
 import org.apache.hive.service.rpc.thrift.TFetchResultsReq;
 import org.apache.hive.service.rpc.thrift.TFetchResultsResp;
+import org.apache.hive.service.rpc.thrift.TGetOperationStatusReq;
 import org.apache.hive.service.rpc.thrift.TGetOperationStatusResp;
 import org.apache.hive.service.rpc.thrift.TGetResultSetMetadataReq;
 import org.apache.hive.service.rpc.thrift.TGetResultSetMetadataResp;
@@ -82,6 +84,8 @@ final class FakeHs2 implements AutoCloseable {
     List<TRowSet> pages = new ArrayList<>();
     String executeError;
     String fetchError;
+    /** Error of a statement that fails while running (GetOperationStatus). */
+    String operationError;
     Map<String, Long> dmlRows; // CloseImpalaOperation result for DML
     /** FetchResults calls answered STILL_EXECUTING before the first page. */
     int stillExecutingFetches;
@@ -112,6 +116,8 @@ final class FakeHs2 implements AutoCloseable {
   final List<String> statements = new CopyOnWriteArrayList<>();
   /** The confOverlay (query options) of each statement, in the order of 'statements'. */
   final List<Map<String, String>> overlays = new CopyOnWriteArrayList<>();
+  /** Sessions (1-based, in the order opened) HS2 has expired. */
+  private final Set<Integer> expired_ = ConcurrentHashMap.newKeySet();
   /** A query option name ExecuteStatement rejects in a confOverlay, like Impala. */
   volatile String invalidOption;
   final AtomicInteger closedSessions = new AtomicInteger();
@@ -144,6 +150,11 @@ final class FakeHs2 implements AutoCloseable {
     t.setDaemon(true);
     t.start();
     while (!server_.isServing()) Thread.sleep(10);
+  }
+
+  /** Expires all sessions opened so far, as Impala's --idle_session_timeout does. */
+  void expireSessions() {
+    for (int n = 1; n <= opened.size(); n++) expired_.add(n);
   }
 
   Script on(String sql) {
@@ -252,6 +263,11 @@ final class FakeHs2 implements AutoCloseable {
       case "ExecuteStatement": {
         TExecuteStatementReq req = (TExecuteStatementReq) args[0];
         String sql = req.getStatement();
+        if (expired_.contains(-req.getSessionHandle().getSessionId().bufferForGuid()
+            .getInt(0))) {
+          return new TExecuteStatementResp(error(
+              "Client session expired due to more than 1s of inactivity"));
+        }
         statements.add(sql);
         Map<String, String> overlay = req.isSetConfOverlay()
             ? req.getConfOverlay() : Collections.<String, String>emptyMap();
@@ -308,8 +324,15 @@ final class FakeHs2 implements AutoCloseable {
         return fetch;
       }
       case "GetOperationStatus": {
+        Operation op =
+            operation(((TGetOperationStatusReq) args[0]).getOperationHandle());
         TGetOperationStatusResp resp = new TGetOperationStatusResp(ok());
-        resp.setOperationState(TOperationState.FINISHED_STATE);
+        if (op != null && op.script.operationError != null) {
+          resp.setOperationState(TOperationState.ERROR_STATE);
+          resp.setErrorMessage(op.script.operationError);
+        } else {
+          resp.setOperationState(TOperationState.FINISHED_STATE);
+        }
         return resp;
       }
       case "CancelOperation":
