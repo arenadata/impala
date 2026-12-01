@@ -35,8 +35,8 @@ import com.google.common.base.Strings;
  *   <li>{@value #PORT_FLAG}: listening port; 0 (default) disables the endpoint</li>
  *   <li>{@value #AUTH_METHODS_FLAG}: {@code kerberos}, {@code ldap} or both; empty
  *   (default) means as HS2: kerberos with --principal, ldap with --enable_ldap_auth.
- *   Both need TLS (LDAP unless --ldap_passwords_in_clear_ok); {@code none} is
- *   refused</li>
+ *   LDAP needs TLS unless --ldap_passwords_in_clear_ok; Kerberos without TLS and
+ *   {@code none} (no authentication) start with a warning: test clusters only</li>
  *   <li>{@value #MEMORY_LIMIT_FLAG}: limit of the Arrow allocator</li>
  *   <li>TLS: --ssl_server_certificate and --ssl_private_key (TLS on when set)</li>
  *   <li>Kerberos: {@code HTTP/_HOST@<realm of --principal>} from --keytab_file</li>
@@ -99,7 +99,7 @@ public final class FlightSqlConfig {
   long preparedIdleMs = 7_200_000L;
 
   // authentication
-  /** Comma-separated kerberos, ldap; or none alone (tests only). */
+  /** Comma-separated kerberos, ldap; or none alone (test clusters only). */
   String authMethods = "";
   /** Bearer token lifetime after its last use. */
   int tokenTtlMinutes = 120;
@@ -114,13 +114,6 @@ public final class FlightSqlConfig {
   /** CA of the LDAP server for StartTLS; empty: the JVM truststore. */
   String ldapCaCertificate = "";
   boolean ldapAllowCleartext = false;
-  /**
-   * Kerberos logins without TLS (the bearer token would travel in clear text and could be
-   * replayed): tests only; impalad requires TLS for Kerberos.
-   */
-  boolean kerberosWithoutTls = true;
-  /** Authentication method "none": tests only; impalad refuses it. */
-  boolean allowNoAuthentication = true;
   int ldapConnectTimeoutMs = 5000;
   int ldapReadTimeoutMs = 10000;
 
@@ -176,8 +169,6 @@ public final class FlightSqlConfig {
     c.ldapTls = cfg.ldap_tls;
     c.ldapCaCertificate = Strings.nullToEmpty(cfg.ldap_ca_certificate).trim();
     c.ldapAllowCleartext = cfg.ldap_passwords_in_clear_ok;
-    c.kerberosWithoutTls = false;
-    c.allowNoAuthentication = false;
     c.loopbackHost = cfg.hostname;
     c.loopbackPort = cfg.hs2_port;
     c.loopbackSsl = !c.sslCertificate.isEmpty();

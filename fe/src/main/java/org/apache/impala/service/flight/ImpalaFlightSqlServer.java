@@ -68,8 +68,14 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
           config.bindHost, instance_.getPort(), instance_.tls_ ? "TLS" : "plaintext",
           config.authMethods);
       if (config.authMethods.trim().equalsIgnoreCase("none")) {
-        LOG.warn("Flight SQL endpoint has no authentication ({}=none): any client can "
-            + "run statements as any user", FlightSqlConfig.AUTH_METHODS_FLAG);
+        LOG.warn("Flight SQL endpoint has NO AUTHENTICATION ({}=none): any client can "
+            + "run statements as any user, impala included. Test clusters only.",
+            FlightSqlConfig.AUTH_METHODS_FLAG);
+      } else if (!instance_.tls_) {
+        LOG.warn("Flight SQL endpoint without TLS: logins and the bearer tokens issued "
+            + "after them travel in clear text and can be replayed by anyone who sees "
+            + "them. Test clusters only; set --ssl_server_certificate and "
+            + "--ssl_private_key otherwise.");
       }
     } catch (VirtualMachineError e) {
       throw e;
