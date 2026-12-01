@@ -56,7 +56,8 @@ import com.google.common.base.Splitter;
  * </ul>
  * --flight_sql_auth_methods (default: those of HS2) lists the enabled methods:
  * {@code kerberos}, {@code ldap}, or {@code none} alone (no authentication: user from
- * the {@code x-user-name} header or "anonymous"; development only). With no method the
+ * the {@code x-user-name} header or "anonymous"; tests only, impalad refuses it).
+ * Kerberos needs TLS in impalad (the bearer token). With no method the
  * endpoint does not
  * start. Every failure is reported as UNAUTHENTICATED.
  */
@@ -89,6 +90,16 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   @VisibleForTesting
   ImpalaFlightAuthenticator(FlightSqlConfig config) throws IOException {
     methods_ = parseMethods(config.authMethods);
+    // anyone could run statements as anyone: only in tests (FlightSqlConfig directly)
+    Preconditions.checkArgument(!methods_.contains(Method.NONE)
+        || config.allowNoAuthentication,
+        "%s=none is not supported: Flight SQL needs kerberos or ldap", METHODS);
+    // the bearer token issued after a login could be replayed if seen
+    Preconditions.checkArgument(!methods_.contains(Method.KERBEROS) || config.tls()
+        || config.kerberosWithoutTls,
+        "Kerberos logins to Flight SQL need TLS (the bearer token issued after the login "
+            + "must not travel in clear text): set --ssl_server_certificate and "
+            + "--ssl_private_key");
     // as HS2: passwords only over TLS unless --ldap_passwords_in_clear_ok
     Preconditions.checkArgument(!methods_.contains(Method.LDAP) || config.tls()
         || config.ldapAllowCleartext,
@@ -108,19 +119,17 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
       + "has neither --principal nor --enable_ldap_auth, and " + METHODS + " is not set";
 
   static Set<Method> parseMethods(String value) {
-    Preconditions.checkArgument(!value.isEmpty(),
-        NO_METHOD);
+    Preconditions.checkArgument(!value.isEmpty(), NO_METHOD);
     Set<Method> methods = EnumSet.noneOf(Method.class);
     for (String m : Splitter.on(',').trimResults().omitEmptyStrings().split(value)) {
       try {
         methods.add(Method.valueOf(m.toUpperCase(Locale.ROOT)));
       } catch (IllegalArgumentException e) {
         throw new IllegalArgumentException(
-            METHODS + ": unknown method '" + m + "' (kerberos, ldap or none)");
+            METHODS + ": unknown method '" + m + "' (kerberos or ldap)");
       }
     }
-    Preconditions.checkArgument(!methods.isEmpty(),
-        NO_METHOD);
+    Preconditions.checkArgument(!methods.isEmpty(), NO_METHOD);
     Preconditions.checkArgument(!methods.contains(Method.NONE) || methods.size() == 1,
         "%s: none cannot be combined with other methods", METHODS);
     return methods;
@@ -178,9 +187,9 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   }
 
   /**
-   * The user name of a Kerberos principal: by impalad's auth_to_local rules, else (no
-   * rule applies, e.g. a trusted realm with --load_auth_to_local_rules) as HS2 maps it:
-   * the part before the first '/' or '@' (GetShortUsernameFromKerberosPrincipal).
+   * The user name of a Kerberos principal by impalad's auth_to_local rules, as HS2's
+   * authorization maps it (User.getShortName). A principal no rule maps (e.g. a trusted
+   * realm the rules leave out) cannot log in, as it could not use HS2 either.
    */
   @VisibleForTesting
   static String shortName(String principal) throws FlightLoginException {
@@ -188,13 +197,8 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
     try {
       name = new User(principal).getShortName();
     } catch (InternalException | RuntimeException e) {
-      int end = principal.length();
-      for (char c : new char[] {'/', '@'}) {
-        int i = principal.indexOf(c);
-        if (i >= 0 && i < end) end = i;
-      }
-      name = principal.substring(0, end);
-      LOG.debug("No auth_to_local rule for {}, using its first component", principal);
+      throw new FlightLoginException("No auth_to_local rule maps principal " + principal,
+          e);
     }
     if (name == null || name.isEmpty()) {
       throw new FlightLoginException("No user name for principal " + principal);

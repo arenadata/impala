@@ -34,7 +34,9 @@ import com.google.common.base.Strings;
  * <ul>
  *   <li>{@value #PORT_FLAG}: listening port; 0 (default) disables the endpoint</li>
  *   <li>{@value #AUTH_METHODS_FLAG}: {@code kerberos}, {@code ldap} or both; empty
- *   (default) means as HS2: kerberos with --principal, ldap with --enable_ldap_auth</li>
+ *   (default) means as HS2: kerberos with --principal, ldap with --enable_ldap_auth.
+ *   Both need TLS (LDAP unless --ldap_passwords_in_clear_ok); {@code none} is
+ *   refused</li>
  *   <li>{@value #MEMORY_LIMIT_FLAG}: limit of the Arrow allocator</li>
  *   <li>TLS: --ssl_server_certificate and --ssl_private_key (TLS on when set)</li>
  *   <li>Kerberos: {@code HTTP/_HOST@<realm of --principal>} from --keytab_file</li>
@@ -70,12 +72,24 @@ public final class FlightSqlConfig {
   String sslCertificate = "";
   String sslPrivateKey = "";
   long memoryLimitBytes = 256L << 20;
-  /** Rows per HS2 fetch and Arrow batch. */
+  /** Most rows per HS2 fetch and Arrow batch. */
   int fetchRows = 10000;
+  /**
+   * Target size of an Arrow batch: a fetched page is sent as several batches when its
+   * rows are wide, so a batch never needs much of the memory limit.
+   */
+  long batchBytes = 8L << 20;
+  /** Target size of an HS2 fetch: wide rows are fetched fewer at a time. */
+  long fetchBytes = 32L << 20;
   /** Longest wait for a slow client to take the next batch; then the query stops. */
   long clientWaitMs = 300_000L;
   /** How long a started statement waits for its DoGet. */
   long ticketTtlMs = 300_000L;
+  /**
+   * When a loopback session limit is hit, a started statement not fetched for this long
+   * is given up to free its session (before the ticket TTL).
+   */
+  long ticketReclaimMs = 30_000L;
   /**
    * How long a query started at prepare time keeps its result (and loopback session)
    * for the first execution; clients execute right after preparing.
@@ -85,7 +99,7 @@ public final class FlightSqlConfig {
   long preparedIdleMs = 7_200_000L;
 
   // authentication
-  /** Comma-separated kerberos, ldap; or none alone (tests, development). */
+  /** Comma-separated kerberos, ldap; or none alone (tests only). */
   String authMethods = "";
   /** Bearer token lifetime after its last use. */
   int tokenTtlMinutes = 120;
@@ -100,6 +114,13 @@ public final class FlightSqlConfig {
   /** CA of the LDAP server for StartTLS; empty: the JVM truststore. */
   String ldapCaCertificate = "";
   boolean ldapAllowCleartext = false;
+  /**
+   * Kerberos logins without TLS (the bearer token would travel in clear text and could be
+   * replayed): tests only; impalad requires TLS for Kerberos.
+   */
+  boolean kerberosWithoutTls = true;
+  /** Authentication method "none": tests only; impalad refuses it. */
+  boolean allowNoAuthentication = true;
   int ldapConnectTimeoutMs = 5000;
   int ldapReadTimeoutMs = 10000;
 
@@ -119,11 +140,15 @@ public final class FlightSqlConfig {
   /** impala.doas.user; null: with Kerberos only, else the session user name. */
   Boolean loopbackDoAs = null;
   int loopbackConnectTimeoutMs = 10000;
-  // statements block in FetchResults until rows are ready; Impala returns
-  // STILL_EXECUTING after fetch_rows_timeout_ms (10 s), so 5 min is generous
+  // FetchResults blocks until rows are ready, at most fetch_rows_timeout_ms (sent as at
+  // most 10 s with every statement), so 5 min is generous
   int loopbackSocketTimeoutMs = 300000;
-  long loopbackIdleTimeoutMs = 600_000L;
+  /** ExecuteStatement returns after planning, which can take long (cold metadata). */
+  int loopbackExecuteTimeoutMs = 3_600_000;
+  long loopbackIdleTimeoutMs = 300_000L;
   int loopbackMaxSessionsPerUser = 8;
+  /** HS2 sessions of the endpoint over all users. */
+  int loopbackMaxSessions = 64;
 
   /** Settings for tests; plaintext, no authentication methods set. */
   public FlightSqlConfig() {}
@@ -151,6 +176,8 @@ public final class FlightSqlConfig {
     c.ldapTls = cfg.ldap_tls;
     c.ldapCaCertificate = Strings.nullToEmpty(cfg.ldap_ca_certificate).trim();
     c.ldapAllowCleartext = cfg.ldap_passwords_in_clear_ok;
+    c.kerberosWithoutTls = false;
+    c.allowNoAuthentication = false;
     c.loopbackHost = cfg.hostname;
     c.loopbackPort = cfg.hs2_port;
     c.loopbackSsl = !c.sslCertificate.isEmpty();

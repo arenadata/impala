@@ -135,6 +135,75 @@ public class HiveRowSetConverterTest {
     return s.getFields().get(field).getMetadata().get("ARROW:FLIGHT:SQL:" + key);
   }
 
+  /** An empty batch reads nothing, even one with fewer columns than the schema. */
+  @Test
+  public void testEmptyBatch() {
+    Schema s = HiveRowSetConverter.arrowSchema(schema(
+        column("a", TTypeId.INT_TYPE), column("b", TTypeId.STRING_TYPE)));
+    try (BufferAllocator allocator = new RootAllocator();
+         VectorSchemaRoot root = VectorSchemaRoot.create(s, allocator)) {
+      TRowSet rows = new TRowSet(0, java.util.Collections.emptyList());
+      rows.setColumns(java.util.Collections.singletonList(FakeHs2.ints()));
+      assertEquals(0, HiveRowSetConverter.fill(root, rows));
+      assertEquals(0, root.getRowCount());
+    }
+  }
+
+  private static String repeat(char c, int n) {
+    char[] chars = new char[n];
+    Arrays.fill(chars, c);
+    return new String(chars);
+  }
+
+  /** Slices stay within the byte target, with at least one row each. */
+  @Test
+  public void testSliceEnd() {
+    TRowSet rows = new TRowSet(0, Collections.emptyList());
+    String wide = repeat('x', 1000);
+    rows.setColumns(Arrays.asList(FakeHs2.ints(1, 2, 3, 4),
+        strings("a", wide, wide, "b")));
+    // narrow rows: all in one slice
+    assertEquals(4, HiveRowSetConverter.sliceEnd(rows, 0, 1 << 20));
+    // ~1 KB rows with a 1500-byte target: at most one wide row per slice
+    assertEquals(2, HiveRowSetConverter.sliceEnd(rows, 0, 1500));
+    // a wide row and the narrow one after it
+    assertEquals(4, HiveRowSetConverter.sliceEnd(rows, 2, 1500));
+    // a row over the target still makes a slice of its own
+    assertEquals(2, HiveRowSetConverter.sliceEnd(rows, 1, 10));
+    assertEquals(4, HiveRowSetConverter.sliceEnd(rows, 4, 10));
+    // text is counted in UTF-8: Cyrillic is two bytes a character
+    assertEquals(4, HiveRowSetConverter.utf8Length("abcd"));
+    assertEquals(8, HiveRowSetConverter.utf8Length("дата"));
+    String emoji = new String(Character.toChars(0x1F600));
+    assertEquals(4, HiveRowSetConverter.utf8Length(emoji));
+  }
+
+  /** fill(from, to) writes only that range, from row 0 of the root. */
+  @Test
+  public void testFillRange() {
+    Schema s = HiveRowSetConverter.arrowSchema(schema(
+        column("a", TTypeId.INT_TYPE), column("b", TTypeId.STRING_TYPE)));
+    TRowSet rows = new TRowSet(0, Collections.emptyList());
+    rows.setColumns(Arrays.asList(FakeHs2.ints(1, 2, 3), strings("x", null, "z")));
+    try (BufferAllocator allocator = new RootAllocator();
+         VectorSchemaRoot root = VectorSchemaRoot.create(s, allocator)) {
+      assertEquals(2, HiveRowSetConverter.fill(root, rows, 1, 3));
+      assertEquals(2, root.getRowCount());
+      assertEquals(2, root.getVector("a").getObject(0));
+      assertNull(root.getVector("b").getObject(0));
+      assertEquals(3, root.getVector("a").getObject(1));
+      assertEquals("z", root.getVector("b").getObject(1).toString());
+      assertEquals(0, HiveRowSetConverter.fill(root, rows, 3, 3));
+      assertEquals(0, root.getRowCount());
+      try {
+        HiveRowSetConverter.fill(root, rows, 2, 4);
+        fail("a range past the rows was accepted");
+      } catch (IllegalArgumentException e) {
+        // expected
+      }
+    }
+  }
+
   @Test
   public void testColumnarValues() {
     TTableSchema hs2 = schema(column("b", TTypeId.BOOLEAN_TYPE),

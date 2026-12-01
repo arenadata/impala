@@ -114,12 +114,19 @@ final class FakeHs2 implements AutoCloseable {
 
   final List<TOpenSessionReq> opened = new CopyOnWriteArrayList<>();
   final List<String> statements = new CopyOnWriteArrayList<>();
-  /** The confOverlay (query options) of each statement, in the order of 'statements'. */
+  /**
+   * The confOverlay (query options) of each statement, in the order of 'statements',
+   * without fetch_rows_timeout_ms (the loopback sends it with every statement).
+   */
   final List<Map<String, String>> overlays = new CopyOnWriteArrayList<>();
+  /** fetch_rows_timeout_ms of each statement (null: not sent). */
+  final List<String> fetchTimeouts = new CopyOnWriteArrayList<>();
   /** Sessions (1-based, in the order opened) HS2 has expired. */
   private final Set<Integer> expired_ = ConcurrentHashMap.newKeySet();
   /** A query option name ExecuteStatement rejects in a confOverlay, like Impala. */
   volatile String invalidOption;
+  /** maxRows of each FetchResults call (pages are served whole, whatever it is). */
+  final List<Integer> fetchSizes = new CopyOnWriteArrayList<>();
   final AtomicInteger closedSessions = new AtomicInteger();
   final AtomicInteger closedOperations = new AtomicInteger();
   final AtomicInteger cancelledOperations = new AtomicInteger();
@@ -270,7 +277,10 @@ final class FakeHs2 implements AutoCloseable {
         }
         statements.add(sql);
         Map<String, String> overlay = req.isSetConfOverlay()
-            ? req.getConfOverlay() : Collections.<String, String>emptyMap();
+            ? new java.util.HashMap<>(req.getConfOverlay())
+            : new java.util.HashMap<String, String>();
+        String fetchTimeout = overlay.remove(LoopbackSession.FETCH_ROWS_TIMEOUT);
+        fetchTimeouts.add(fetchTimeout == null ? "null" : fetchTimeout);
         overlays.add(overlay);
         if (invalidOption != null && overlay.containsKey(invalidOption)) {
           return new TExecuteStatementResp(
@@ -298,6 +308,7 @@ final class FakeHs2 implements AutoCloseable {
       }
       case "FetchResults": {
         Operation op = operation(((TFetchResultsReq) args[0]).getOperationHandle());
+        fetchSizes.add((int) ((TFetchResultsReq) args[0]).getMaxRows());
         if (op.script.fetchDelayMs > 0) {
           try {
             Thread.sleep(op.script.fetchDelayMs);

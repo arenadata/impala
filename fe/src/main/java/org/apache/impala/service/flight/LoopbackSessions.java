@@ -40,7 +40,10 @@ import com.google.common.annotations.VisibleForTesting;
 /**
  * Pool of HS2 loopback sessions per Flight user. A call borrows a session exclusively
  * and releases it; idle sessions are reused by the same user's later calls and closed
- * after the idle timeout. At most maxSessionsPerUser sessions (idle or in use) per user.
+ * after the idle timeout. At most maxSessionsPerUser sessions (idle or in use) per user,
+ * and maxSessions in all: at that limit an idle session of another user is closed to
+ * make room. With Kerberos, HS2 counts all of them as sessions of impalad's principal
+ * (--max_hs2_sessions_per_user applies to that user).
  */
 final class LoopbackSessions implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(LoopbackSessions.class);
@@ -50,14 +53,22 @@ final class LoopbackSessions implements AutoCloseable {
     LoopbackSession open(String user) throws LoopbackException;
   }
 
-  /** Over the per-user session limit (reported as UNAVAILABLE). */
+  /** Over the per-user or total session limit (reported as UNAVAILABLE). */
   static final class TooManySessionsException extends LoopbackException {
-    TooManySessionsException(String message) { super(message); }
+    /** True: the limit over all users was hit; false: the user's own limit. */
+    final boolean total;
+    TooManySessionsException(String message, boolean total) {
+      super(message);
+      this.total = total;
+    }
   }
 
   private final Opener opener_;
   private final long idleTimeoutMs_;
   private final int maxPerUser_;
+  private final int maxTotal_;
+  // guarded by this: sessions open (idle or in use) over all users
+  private int total_;
   // guarded by this
   private final Map<String, Deque<LoopbackSession>> idle_ = new HashMap<>();
   private final Map<String, Integer> open_ = new HashMap<>();
@@ -89,14 +100,20 @@ final class LoopbackSessions implements AutoCloseable {
     SSLSocketFactory socketFactory = tls;
     return new LoopbackSessions(
         user -> LoopbackSession.open(config, login, socketFactory, user),
-        config.idleTimeoutMs, config.maxSessionsPerUser);
+        config.idleTimeoutMs, config.maxSessionsPerUser, config.maxSessions);
   }
 
   @VisibleForTesting
   LoopbackSessions(Opener opener, long idleTimeoutMs, int maxPerUser) {
+    this(opener, idleTimeoutMs, maxPerUser, Integer.MAX_VALUE);
+  }
+
+  @VisibleForTesting
+  LoopbackSessions(Opener opener, long idleTimeoutMs, int maxPerUser, int maxTotal) {
     opener_ = opener;
     idleTimeoutMs_ = idleTimeoutMs;
     maxPerUser_ = maxPerUser;
+    maxTotal_ = maxTotal;
     reaper_ = Executors.newSingleThreadScheduledExecutor(r -> {
       Thread t = new Thread(r, "flight-sql-loopback-reaper");
       t.setDaemon(true);
@@ -123,9 +140,18 @@ final class LoopbackSessions implements AutoCloseable {
         int n = open_.getOrDefault(user, 0);
         if (n >= maxPerUser_) {
           throw new TooManySessionsException("Too many concurrent Flight SQL calls of "
-              + user + " (limit " + maxPerUser_ + ")");
+              + user + " (limit " + maxPerUser_ + ")", false);
+        }
+        if (total_ >= maxTotal_) {
+          LoopbackSession evicted = evictOldestIdle();
+          if (evicted == null) {
+            throw new TooManySessionsException("Too many concurrent Flight SQL calls "
+                + "(limit " + maxTotal_ + " HS2 sessions)", true);
+          }
+          broken.add(evicted); // closed below, outside the lock
         }
         open_.put(user, n + 1);
+        total_++;
       }
     } finally {
       broken.forEach(LoopbackSession::close);
@@ -209,7 +235,31 @@ final class LoopbackSessions implements AutoCloseable {
   private void decrement(String user) {
     int n = open_.getOrDefault(user, 0) - 1;
     if (n > 0) open_.put(user, n); else open_.remove(user);
+    total_--;
   }
+
+  /** Removes the idle session unused longest (any user) and returns it, or null. */
+  private LoopbackSession evictOldestIdle() {
+    String owner = null;
+    LoopbackSession oldest = null;
+    for (Map.Entry<String, Deque<LoopbackSession>> e : idle_.entrySet()) {
+      for (LoopbackSession s : e.getValue()) {
+        if (oldest == null || s.lastUsedMs() < oldest.lastUsedMs()) {
+          oldest = s;
+          owner = e.getKey();
+        }
+      }
+    }
+    if (oldest == null) return null;
+    Deque<LoopbackSession> idle = idle_.get(owner);
+    idle.remove(oldest);
+    if (idle.isEmpty()) idle_.remove(owner);
+    decrement(owner);
+    return oldest;
+  }
+
+  @VisibleForTesting
+  synchronized int totalSessions() { return total_; }
 
   @Override
   public void close() {

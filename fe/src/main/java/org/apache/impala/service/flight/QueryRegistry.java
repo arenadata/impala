@@ -37,7 +37,8 @@ import com.google.common.annotations.VisibleForTesting;
  * Statements started by GetFlightInfo and waiting for their DoGet, by random ticket id.
  * A statement holds its loopback session until it is fetched, cancelled or expires
  * (not fetched within the ticket TTL); then the operation is closed and the session goes
- * back to the pool.
+ * back to the pool. When a session limit is hit, a statement not fetched for longer than
+ * the reclaim time can be given up earlier ({@link #discardOldest}).
  */
 final class QueryRegistry implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(QueryRegistry.class);
@@ -50,6 +51,8 @@ final class QueryRegistry implements AutoCloseable {
     final TOperationHandle operation;
     final Schema schema;
     final long createdMs = System.currentTimeMillis();
+    /** Creation order (createdMs can be equal for statements started together). */
+    final long seq = SEQ.incrementAndGet();
 
     Query(String id, String owner, LoopbackSession session, TOperationHandle operation,
         Schema schema) {
@@ -61,14 +64,19 @@ final class QueryRegistry implements AutoCloseable {
     }
   }
 
+  private static final java.util.concurrent.atomic.AtomicLong SEQ =
+      new java.util.concurrent.atomic.AtomicLong();
+
   private final Map<String, Query> queries_ = new ConcurrentHashMap<>();
   private final LoopbackSessions sessions_;
   private final long ttlMs_;
+  private final long reclaimMs_;
   private final ScheduledExecutorService reaper_;
 
-  QueryRegistry(LoopbackSessions sessions, long ttlMs) {
+  QueryRegistry(LoopbackSessions sessions, long ttlMs, long reclaimMs) {
     sessions_ = sessions;
     ttlMs_ = ttlMs;
+    reclaimMs_ = reclaimMs;
     reaper_ = Executors.newSingleThreadScheduledExecutor(r -> {
       Thread t = new Thread(r, "flight-sql-ticket-reaper");
       t.setDaemon(true);
@@ -109,6 +117,35 @@ final class QueryRegistry implements AutoCloseable {
     }
   }
 
+  /**
+   * Gives up the oldest statement of 'owner' (null: of any user) that holds a loopback
+   * session and has not been fetched for at least the reclaim time: the query is
+   * cancelled and its session goes back to the pool. False if there is none.
+   */
+  boolean discardOldest(String owner, long nowMs) {
+    while (true) {
+      Query oldest = null;
+      for (Query q : queries_.values()) {
+        if (q.session == null || (owner != null && !q.owner.equals(owner))) continue;
+        if (nowMs - q.createdMs < reclaimMs_) continue;
+        if (oldest == null || q.seq < oldest.seq) oldest = q;
+      }
+      if (oldest == null) return false;
+      // taken by its DoGet meanwhile: look again
+      if (!queries_.remove(oldest.id, oldest)) continue;
+      LOG.info("No loopback session left{}, giving up a Flight SQL statement of {} not "
+          + "fetched for {} s", owner == null ? "" : " for " + owner, oldest.owner,
+          (nowMs - oldest.createdMs) / 1000);
+      cancelAndFinish(oldest);
+      return true;
+    }
+  }
+
+  private void cancelAndFinish(Query q) {
+    if (q.session != null && q.operation != null) q.session.cancel(q.operation);
+    finish(q);
+  }
+
   /** Finishes statements not fetched within the TTL; returns how many. */
   @VisibleForTesting
   int expire(long nowMs) {
@@ -119,8 +156,7 @@ final class QueryRegistry implements AutoCloseable {
     for (Query q : expired) {
       LOG.info("Flight SQL statement of {} not fetched within {} s, closing it", q.owner,
           ttlMs_ / 1000);
-      if (q.session != null && q.operation != null) q.session.cancel(q.operation);
-      finish(q);
+      cancelAndFinish(q);
     }
     return expired.size();
   }

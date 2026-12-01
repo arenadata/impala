@@ -92,6 +92,8 @@ final class LoopbackSession implements AutoCloseable {
 
   static final String DOAS_KEY = "impala.doas.user";
   static final String IDLE_SESSION_TIMEOUT = "idle_session_timeout";
+  static final String FETCH_ROWS_TIMEOUT = "fetch_rows_timeout_ms";
+  static final long MAX_FETCH_ROWS_TIMEOUT_MS = 10_000;
   /** Error of a statement stopped because its Flight SQL call was cancelled. */
   static final String CANCELLED_BY_CLIENT =
       "Cancelled: the Flight SQL call was cancelled";
@@ -101,6 +103,10 @@ final class LoopbackSession implements AutoCloseable {
 
   final String user;
   private final TTransport transport_;
+  /** The connection's socket, for per-call read timeouts. */
+  private final Socket socket_;
+  private final int socketTimeoutMs_;
+  private final int executeTimeoutMs_;
   private final ImpalaHiveServer2Service.Client client_;
   private final TSessionHandle session_;
   private volatile boolean broken_;
@@ -108,10 +114,14 @@ final class LoopbackSession implements AutoCloseable {
   private String database_ = DEFAULT_DATABASE;
   private volatile long lastUsedMs_ = System.currentTimeMillis();
 
-  private LoopbackSession(String user, TTransport transport,
-      ImpalaHiveServer2Service.Client client, TSessionHandle session) {
+  private LoopbackSession(String user, TTransport transport, Socket socket,
+      LoopbackConfig config, ImpalaHiveServer2Service.Client client,
+      TSessionHandle session) {
     this.user = user;
     transport_ = transport;
+    socket_ = socket;
+    socketTimeoutMs_ = config.socketTimeoutMs;
+    executeTimeoutMs_ = config.executeTimeoutMs;
     client_ = client;
     session_ = session;
   }
@@ -124,7 +134,8 @@ final class LoopbackSession implements AutoCloseable {
       SSLSocketFactory tls, String user) throws LoopbackException {
     TTransport transport = null;
     try {
-      transport = connect(config, login, tls);
+      Socket[] socket = new Socket[1];
+      transport = connect(config, login, tls, socket);
       ImpalaHiveServer2Service.Client client =
           new ImpalaHiveServer2Service.Client(new TBinaryProtocol(transport));
       TOpenSessionReq req =
@@ -140,7 +151,8 @@ final class LoopbackSession implements AutoCloseable {
       TOpenSessionResp resp = client.OpenSession(req);
       check(resp.getStatus());
       LOG.debug("HS2 loopback session opened for {}", user);
-      return new LoopbackSession(user, transport, client, resp.getSessionHandle());
+      return new LoopbackSession(user, transport, socket[0], config, client,
+          resp.getSessionHandle());
     } catch (LoopbackException e) {
       closeQuietly(transport);
       throw e;
@@ -151,8 +163,9 @@ final class LoopbackSession implements AutoCloseable {
     }
   }
 
+  /** Connects; the socket is returned in 'socketOut'. */
   private static TTransport connect(LoopbackConfig config, LoopbackLogin login,
-      SSLSocketFactory tls) throws Exception {
+      SSLSocketFactory tls, Socket[] socketOut) throws Exception {
     InetSocketAddress address = new InetSocketAddress(config.host, config.port);
     Socket socket;
     if (tls != null) {
@@ -170,6 +183,7 @@ final class LoopbackSession implements AutoCloseable {
       socket.connect(address, config.connectTimeoutMs);
     }
     socket.setSoTimeout(config.socketTimeoutMs);
+    socketOut[0] = socket;
     TTransport plain = new TSocket(socket);
     if (!config.kerberos()) return plain;
     Map<String, String> props = new HashMap<>();
@@ -201,8 +215,15 @@ final class LoopbackSession implements AutoCloseable {
       throws LoopbackException {
     try {
       TExecuteStatementReq req = new TExecuteStatementReq(session_, sql);
-      if (!options.isEmpty()) req.setConfOverlay(new HashMap<>(options));
-      TExecuteStatementResp exec = client_.ExecuteStatement(req);
+      req.setConfOverlay(withFetchTimeout(options));
+      TExecuteStatementResp exec;
+      // Impala plans the statement before answering: allow far more than for a fetch
+      socket_.setSoTimeout(executeTimeoutMs_);
+      try {
+        exec = client_.ExecuteStatement(req);
+      } finally {
+        socket_.setSoTimeout(socketTimeoutMs_);
+      }
       check(exec.getStatus());
       return exec.getOperationHandle();
     } catch (SessionExpiredException e) {
@@ -210,6 +231,10 @@ final class LoopbackSession implements AutoCloseable {
       throw e;
     } catch (TException e) {
       throw broken(e);
+    } catch (java.io.IOException e) {
+      // setting the socket timeout failed: the connection is gone
+      broken_ = true;
+      throw new LoopbackException("HS2 loopback call failed: " + e, true, e);
     } finally {
       touch();
     }
@@ -302,6 +327,25 @@ final class LoopbackSession implements AutoCloseable {
     } finally {
       touch();
     }
+  }
+
+  /**
+   * 'options' with fetch_rows_timeout_ms at most MAX_FETCH_ROWS_TIMEOUT_MS: a fetch then
+   * answers within the socket timeout (no rows yet: STILL_EXECUTING or an empty batch,
+   * and fetch() asks again), whatever the client or --default_query_options set.
+   */
+  static Map<String, String> withFetchTimeout(Map<String, String> options) {
+    Map<String, String> out = new HashMap<>(options);
+    long ms;
+    try {
+      ms = Long.parseLong(out.getOrDefault(FETCH_ROWS_TIMEOUT, "0").trim());
+    } catch (NumberFormatException e) {
+      return out; // Impala reports the bad value
+    }
+    if (ms <= 0 || ms > MAX_FETCH_ROWS_TIMEOUT_MS) {
+      out.put(FETCH_ROWS_TIMEOUT, Long.toString(MAX_FETCH_ROWS_TIMEOUT_MS));
+    }
+    return out;
   }
 
   /** The session's current database (lower case). */

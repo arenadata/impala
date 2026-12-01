@@ -83,6 +83,60 @@ public class LoopbackSessionsTest {
     }
   }
 
+  /**
+   * At the total limit an idle session of another user makes room; with none idle the
+   * call is refused.
+   */
+  @Test
+  public void testTotalLimit() throws Exception {
+    FlightSqlConfig conf = conf("doas");
+    conf.loopbackMaxSessions = 2;
+    try (LoopbackSessions sessions = LoopbackSessions.create(new LoopbackConfig(conf))) {
+      LoopbackSession a = sessions.borrow("alice");
+      LoopbackSession b = sessions.borrow("bob");
+      try {
+        sessions.borrow("carol");
+        fail("over the total limit");
+      } catch (LoopbackSessions.TooManySessionsException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("limit 2 HS2 sessions"));
+      }
+      sessions.release(a);
+      // alice's idle session is closed for carol
+      LoopbackSession c = sessions.borrow("carol");
+      assertEquals(2, sessions.totalSessions());
+      assertEquals(0, sessions.openSessions("alice"));
+      assertEquals(1, hs2_.closedSessions.get());
+      sessions.release(b);
+      sessions.release(c);
+    }
+  }
+
+  /** Loopback sessions carry their own HS2 idle timeout, above the pool's. */
+  @Test
+  public void testSessionIdleTimeoutOutlivesThePool() throws Exception {
+    try (LoopbackSessions sessions = sessions("doas")) {
+      sessions.release(sessions.borrow("alice"));
+      assertEquals(String.valueOf(300 + 60), hs2_.opened.get(0).getConfiguration()
+          .get(LoopbackSession.IDLE_SESSION_TIMEOUT));
+    }
+  }
+
+  /** Every statement fetches with at most 10 s per call, whatever the client set. */
+  @Test
+  public void testFetchTimeoutIsCapped() {
+    java.util.Map<String, String> none = java.util.Collections.emptyMap();
+    assertEquals("10000", LoopbackSession.withFetchTimeout(none)
+        .get(LoopbackSession.FETCH_ROWS_TIMEOUT));
+    for (String v : new String[] {"0", "-1", "600000"}) {
+      assertEquals("10000", LoopbackSession.withFetchTimeout(java.util.Collections
+          .singletonMap(LoopbackSession.FETCH_ROWS_TIMEOUT, v))
+          .get(LoopbackSession.FETCH_ROWS_TIMEOUT));
+    }
+    assertEquals("5000", LoopbackSession.withFetchTimeout(java.util.Collections
+        .singletonMap(LoopbackSession.FETCH_ROWS_TIMEOUT, "5000"))
+        .get(LoopbackSession.FETCH_ROWS_TIMEOUT));
+  }
+
   @Test
   public void testSessionsAreReusedPerUser() throws Exception {
     try (LoopbackSessions sessions = sessions("doas")) {

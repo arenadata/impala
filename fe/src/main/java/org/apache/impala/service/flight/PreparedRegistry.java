@@ -219,15 +219,15 @@ final class PreparedRegistry implements AutoCloseable {
   }
 
   /**
-   * Discards the oldest result kept for an unexecuted prepared query of 'owner', which
-   * frees its loopback session; false if there is none.
+   * Discards the oldest result kept for an unexecuted prepared query of 'owner' (null: of
+   * any user), which frees its loopback session; false if there is none.
    */
   boolean discardOldestCached(String owner) {
     while (true) {
       Prepared oldest = null;
       long oldestMs = Long.MAX_VALUE;
       for (Prepared p : prepared_.values()) {
-        if (!p.owner.equals(owner)) continue;
+        if (owner != null && !p.owner.equals(owner)) continue;
         long since = p.cachedSinceMs();
         if (since < oldestMs) {
           oldest = p;

@@ -240,6 +240,9 @@ public class ImpalaFlightSqlServerTest {
     cfg.enable_ldap_auth = true;
     assertEquals("ldap", FlightSqlConfig.fromBackend(cfg).authMethods);
     assertTrue(FlightSqlConfig.fromBackend(cfg).loopbackHs2Ldap);
+    // impalad: no "none", Kerberos only with TLS
+    assertTrue(!FlightSqlConfig.fromBackend(cfg).allowNoAuthentication);
+    assertTrue(!FlightSqlConfig.fromBackend(cfg).kerberosWithoutTls);
   }
 
   /** The system CA bundle is looked up (Debian or RHEL paths), else the JVM's. */
@@ -390,6 +393,18 @@ public class ImpalaFlightSqlServerTest {
         return new java.security.cert.X509Certificate[0];
       }
     };
+  }
+
+  /** impalad refuses "none" and Kerberos without TLS (tests may use both). */
+  @Test
+  public void testImpaladAuthenticationRules() throws Exception {
+    FlightSqlConfig none = plaintextOnLoopback();
+    none.allowNoAuthentication = false;
+    assertStartRejected(none, "none is not supported");
+    FlightSqlConfig kerberos = plaintextOnLoopback();
+    kerberos.authMethods = "kerberos";
+    kerberos.kerberosWithoutTls = false;
+    assertStartRejected(kerberos, "need TLS");
   }
 
   /** A start that fails after the registries were created stops their threads. */

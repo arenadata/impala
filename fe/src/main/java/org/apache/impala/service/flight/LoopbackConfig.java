@@ -45,6 +45,8 @@ final class LoopbackConfig {
   final String keytab;
   final int connectTimeoutMs;
   final int socketTimeoutMs;
+  /** Read timeout of ExecuteStatement, which returns only once Impala has planned. */
+  final int executeTimeoutMs;
   final long idleTimeoutMs;
   /**
    * HS2 idle_session_timeout of loopback sessions (seconds): above idleTimeoutMs, so the
@@ -53,6 +55,8 @@ final class LoopbackConfig {
    */
   final long hs2IdleTimeoutS;
   final int maxSessionsPerUser;
+  /** Sessions of all users together. */
+  final int maxSessions;
   /** True: impala.doas.user; false: the Flight user is sent as the session user name. */
   final boolean doAs;
 
@@ -67,9 +71,11 @@ final class LoopbackConfig {
     keytab = config.loopbackKeytab;
     connectTimeoutMs = config.loopbackConnectTimeoutMs;
     socketTimeoutMs = config.loopbackSocketTimeoutMs;
+    executeTimeoutMs = config.loopbackExecuteTimeoutMs;
     idleTimeoutMs = config.loopbackIdleTimeoutMs;
     hs2IdleTimeoutS = idleTimeoutMs / 1000 + 60;
     maxSessionsPerUser = config.loopbackMaxSessionsPerUser;
+    maxSessions = config.loopbackMaxSessions;
     doAs = config.loopbackDoAs != null ? config.loopbackDoAs : kerberos();
     Preconditions.checkArgument(port > 0, "--hs2_port must be set for Flight SQL");
     // HS2 with LDAP wants SASL PLAIN with the user's password, which the loopback does
