@@ -70,9 +70,13 @@ final class LoopbackSessions implements AutoCloseable {
     SSLSocketFactory tls = null;
     String trust = "";
     if (config.ssl && !config.caCertificate.isEmpty()) {
+      // a system CA bundle together with the JVM truststore (a private CA may be only
+      // in one of them); a CA from --ssl_client_ca_certificate alone
       tls = TlsUtil.socketFactoryTrusting(new File(config.caCertificate),
-          "HS2 loopback CA (--ssl_client_ca_certificate or the system CA bundle)");
-      trust = " trusting " + config.caCertificate;
+          "HS2 loopback CA (--ssl_client_ca_certificate or the system CA bundle)",
+          config.trustJvmToo);
+      trust = " trusting " + config.caCertificate
+          + (config.trustJvmToo ? " and the JVM truststore" : "");
     } else if (config.ssl) {
       // no CA file found: the JVM's default truststore
       tls = (SSLSocketFactory) SSLSocketFactory.getDefault();

@@ -17,6 +17,7 @@
 
 package org.apache.impala.service.flight;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -214,6 +215,7 @@ public class ImpalaFlightSqlServerTest {
     assertTrue(c.loopbackSsl);
     assertEquals(FlightSqlConfig.firstReadable(FlightSqlConfig.SYSTEM_CA_BUNDLES),
         c.loopbackCaCertificate);
+    assertTrue(c.loopbackTrustJvmToo);
     assertEquals("impala/_HOST@EXAMPLE.COM", c.loopbackPrincipal);
     assertEquals("/etc/impala.keytab", c.loopbackKeytab);
     assertNull(c.loopbackDoAs);
@@ -223,6 +225,8 @@ public class ImpalaFlightSqlServerTest {
     c = FlightSqlConfig.fromBackend(cfg);
     assertEquals("kerberos,ldap", c.authMethods);
     assertEquals("/etc/ca.pem", c.loopbackCaCertificate);
+    // an explicit CA alone
+    assertTrue(!c.loopbackTrustJvmToo);
 
     // no TLS, no Kerberos: plaintext loopback, nothing to log in with by default
     cfg.flight_sql_auth_methods = "";
@@ -268,6 +272,124 @@ public class ImpalaFlightSqlServerTest {
     FlightSqlConfig conf = plaintextOnLoopback();
     conf.loopbackHs2Ldap = true;
     assertStartRejected(conf, "--principal");
+  }
+
+  /**
+   * The server key as the TLS engine needs it: PKCS#8 as is, PKCS#1 (BEGIN RSA PRIVATE
+   * KEY) converted, encrypted and EC (SEC1) keys rejected with a hint.
+   */
+  @Test
+  public void testServerKeyFormats() throws Exception {
+    File dir = java.nio.file.Files.createTempDirectory("flight-tls").toFile();
+    try {
+      File cert = new File(dir, "server.pem");
+      File pkcs8 = new File(dir, "server.key");
+      FlightSqlTestServer.selfSignedCertificate(cert, pkcs8);
+      byte[] der = pemBody(new String(java.nio.file.Files.readAllBytes(pkcs8.toPath()),
+          java.nio.charset.StandardCharsets.US_ASCII), "PRIVATE KEY");
+      File pkcs1 = new File(dir, "server-rsa.key");
+      writePem(pkcs1, "RSA PRIVATE KEY", innerOctetString(der));
+      // converted: the same key
+      assertArrayEquals(der, pemBody(new String(TlsUtil.serverKeyPkcs8(pkcs1),
+          java.nio.charset.StandardCharsets.US_ASCII), "PRIVATE KEY"));
+      // and the endpoint starts with TLS on it
+      FlightSqlConfig conf = plaintextOnLoopback();
+      conf.sslCertificate = cert.getPath();
+      conf.sslPrivateKey = pkcs1.getPath();
+      try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf)) {
+        assertTrue(server.getPort() > 0);
+      }
+
+      File encrypted = new File(dir, "encrypted.key");
+      writePem(encrypted, "ENCRYPTED PRIVATE KEY", der);
+      File ec = new File(dir, "ec.key");
+      writePem(ec, "EC PRIVATE KEY", der);
+      File garbage = new File(dir, "garbage.key");
+      writePem(garbage, "PRIVATE KEY", new byte[] {1, 2, 3});
+      for (File f : new File[] {encrypted, ec, garbage}) {
+        try {
+          TlsUtil.serverKeyPkcs8(f);
+          fail("accepted " + f);
+        } catch (IllegalArgumentException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("openssl pkcs8"));
+        }
+      }
+      conf.sslPrivateKey = encrypted.getPath();
+      assertStartRejected(conf, "is encrypted");
+    } finally {
+      for (File f : dir.listFiles()) f.delete();
+      dir.delete();
+    }
+  }
+
+  private static byte[] pemBody(String pem, String type) {
+    String begin = "-----BEGIN " + type + "-----";
+    int start = pem.indexOf(begin) + begin.length();
+    return java.util.Base64.getMimeDecoder().decode(
+        pem.substring(start, pem.indexOf("-----END " + type + "-----")));
+  }
+
+  private static void writePem(File f, String type, byte[] der) throws Exception {
+    java.nio.file.Files.write(f.toPath(), ("-----BEGIN " + type + "-----\n"
+        + java.util.Base64.getMimeEncoder().encodeToString(der) + "\n-----END " + type
+        + "-----\n").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+  }
+
+  /** The OCTET STRING at the end of a PKCS#8 PrivateKeyInfo: the PKCS#1 key. */
+  private static byte[] innerOctetString(byte[] pkcs8) {
+    int i = 1;
+    i += (pkcs8[i] & 0x80) != 0 ? 1 + (pkcs8[i] & 0x7f) : 1; // outer SEQUENCE length
+    i += 3; // INTEGER version 0
+    i += 2 + pkcs8[i + 1]; // AlgorithmIdentifier SEQUENCE (short form)
+    if (pkcs8[i] != 0x04) throw new AssertionError("no OCTET STRING at " + i);
+    i++;
+    int len = pkcs8[i] & 0xff;
+    if ((len & 0x80) != 0) {
+      int bytes = len & 0x7f;
+      len = 0;
+      for (int k = 0; k < bytes; k++) len = (len << 8) | (pkcs8[++i] & 0xff);
+    }
+    i++;
+    return java.util.Arrays.copyOfRange(pkcs8, i, i + len);
+  }
+
+  /** A certificate is trusted if any of the trust managers trusts it. */
+  @Test
+  public void testTrustingAny() throws Exception {
+    javax.net.ssl.X509TrustManager no = trustManager(false);
+    javax.net.ssl.X509TrustManager yes = trustManager(true);
+    TlsUtil.trustingAny(no, yes).checkServerTrusted(
+        new java.security.cert.X509Certificate[0], "RSA");
+    TlsUtil.trustingAny(yes, no).checkServerTrusted(
+        new java.security.cert.X509Certificate[0], "RSA");
+    try {
+      TlsUtil.trustingAny(no, no).checkServerTrusted(
+          new java.security.cert.X509Certificate[0], "RSA");
+      fail("trusted by none");
+    } catch (java.security.cert.CertificateException e) {
+      assertEquals(1, e.getSuppressed().length);
+    }
+  }
+
+  private static javax.net.ssl.X509TrustManager trustManager(boolean trusts) {
+    return new javax.net.ssl.X509TrustManager() {
+      @Override
+      public void checkClientTrusted(java.security.cert.X509Certificate[] chain,
+          String authType) throws java.security.cert.CertificateException {
+        checkServerTrusted(chain, authType);
+      }
+
+      @Override
+      public void checkServerTrusted(java.security.cert.X509Certificate[] chain,
+          String authType) throws java.security.cert.CertificateException {
+        if (!trusts) throw new java.security.cert.CertificateException("not trusted");
+      }
+
+      @Override
+      public java.security.cert.X509Certificate[] getAcceptedIssuers() {
+        return new java.security.cert.X509Certificate[0];
+      }
+    };
   }
 
   /** A start that fails after the registries were created stops their threads. */

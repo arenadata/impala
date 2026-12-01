@@ -193,6 +193,16 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         context::isCancelled), descriptor);
   }
 
+  /**
+   * True if the caller is a gRPC Java client, such as the Arrow Flight SQL JDBC driver
+   * (ADBC is grpc-go, pyarrow grpc-c++).
+   */
+  private static boolean isJavaClient(CallContext context) {
+    ClientTokenMiddleware call = context.getMiddleware(ClientTokenMiddleware.KEY);
+    return call != null && call.userAgent != null
+        && call.userAgent.startsWith("grpc-java");
+  }
+
   /** The session state of the calling client; null if it has none (no bearer token). */
   private ClientStates.State clientState(CallContext context) {
     ClientTokenMiddleware token = context.getMiddleware(ClientTokenMiddleware.KEY);
@@ -559,7 +569,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     PreparedRegistry.Pending pending = p.takePending();
     StartedStatement started;
     long now = System.currentTimeMillis();
-    switch (PreparedRegistry.nextExecution(pending, p.isQuery, now)) {
+    switch (PreparedRegistry.nextExecution(pending, p.isQuery, isJavaClient(context),
+        now)) {
       case USE_CACHED: {
         ClientStates.State state = clientState(context);
         if (state != null && state.version() != p.stateVersion) {
@@ -572,7 +583,10 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         break;
       }
       case EMPTY_RESULT:
-        // an update that just ran through DoPut: empty result, not run again
+        // the JDBC driver's result request for an update that just ran through DoPut
+        // (or a statement that ran when it was prepared): empty result, not run again
+        LOG.info("Flight SQL prepared statement of {} not run again: it ran {} ms ago "
+            + "({})", p.owner, now - pending.atMs, pending.kind);
         started = new StartedStatement(null, null, EMPTY_SCHEMA);
         break;
       default:
@@ -921,10 +935,15 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         if (attempt > 0) throw flightError(e);
       } catch (LoopbackException e) {
         sessions_.release(session);
-        if (database == null || e.isBroken()) throw flightError(e);
+        if (database == null || e.isBroken()
+            || !e.getMessage().contains("Database does not exist")) {
+          // e.g. a catalog or authorization error: the database stays the client's, as
+          // falling back would run unqualified names against other tables
+          throw flightError(e);
+        }
         state.clearDatabase(database);
         throw CallStatus.INVALID_ARGUMENT.withDescription("The current database "
-            + database + " cannot be used any more, so the session is back in default: "
+            + database + " does not exist any more, so the session is back in default: "
             + e.getMessage()).withCause(e).toRuntimeException();
       }
     }

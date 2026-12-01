@@ -81,7 +81,7 @@ public class LdapAuthenticator {
     startTlsFactory_ = !startTls_ ? null
         : ca.isEmpty() ? (SSLSocketFactory) SSLSocketFactory.getDefault()
                        : TlsUtil.socketFactoryTrusting(new File(ca),
-                             "--ldap_ca_certificate");
+                             "--ldap_ca_certificate", false);
     connectTimeoutMs_ = config.ldapConnectTimeoutMs;
     readTimeoutMs_ = config.ldapReadTimeoutMs;
   }

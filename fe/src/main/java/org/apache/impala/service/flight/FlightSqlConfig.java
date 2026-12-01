@@ -43,7 +43,7 @@ import com.google.common.base.Strings;
  *   off)</li>
  *   <li>HS2 loopback: impalad's host, --hs2_port, --principal and --keytab_file; TLS as
  *   HS2, trusting --ssl_client_ca_certificate, else the system CA bundle (Debian or RHEL
- *   paths), else the JVM truststore</li>
+ *   paths) and the JVM truststore</li>
  * </ul>
  * The other fields are fixed in impalad; tests change them directly.
  */
@@ -109,6 +109,8 @@ public final class FlightSqlConfig {
   boolean loopbackSsl = false;
   /** PEM CA (bundle) for HS2 TLS; empty: the JVM truststore. */
   String loopbackCaCertificate = "";
+  /** Trust the JVM truststore too (loopbackCaCertificate is a system CA bundle). */
+  boolean loopbackTrustJvmToo = false;
   /** Kerberos principal (_HOST resolved); empty: no SASL. */
   String loopbackPrincipal = "";
   String loopbackKeytab = "";
@@ -154,6 +156,7 @@ public final class FlightSqlConfig {
     c.loopbackSsl = !c.sslCertificate.isEmpty();
     String ca = Strings.nullToEmpty(cfg.ssl_client_ca_certificate).trim();
     c.loopbackCaCertificate = ca.isEmpty() ? firstReadable(SYSTEM_CA_BUNDLES) : ca;
+    c.loopbackTrustJvmToo = ca.isEmpty();
     c.loopbackPrincipal = principal;
     c.loopbackHs2Ldap = cfg.enable_ldap_auth;
     c.loopbackKeytab = keytab;

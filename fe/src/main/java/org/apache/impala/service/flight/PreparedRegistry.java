@@ -143,14 +143,17 @@ final class PreparedRegistry implements AutoCloseable {
   enum Execution { USE_CACHED, EMPTY_RESULT, RUN }
 
   /**
-   * The Arrow Flight SQL JDBC driver (DBeaver) runs an update with DoPut and then also
-   * asks for its result with GetFlightInfo, right away. That request must not run the
-   * statement again (DDL would fail, DML would be applied twice): within this window
-   * after the update it gets an empty result; a later execution runs it again.
+   * The Arrow Flight SQL JDBC driver (DBeaver; 19.x) runs an update with DoPut and then
+   * also asks for its result with GetFlightInfo, right away, in the same execute(). That
+   * request must not run the statement again (DDL would fail, DML would be applied
+   * twice). The protocol does not mark it, so only a GetFlightInfo from a gRPC Java
+   * client within this window after the update gets an empty result; any other
+   * execution runs the statement (ADBC executing an update twice inserts twice).
    */
-  static final long UPDATE_RESULT_WINDOW_MS = 60_000;
+  static final long UPDATE_RESULT_WINDOW_MS = 2_000;
 
-  static Execution nextExecution(Pending pending, boolean isQuery, long nowMs) {
+  static Execution nextExecution(Pending pending, boolean isQuery, boolean javaClient,
+      long nowMs) {
     switch (pending.kind) {
       case CACHED:
         return Execution.USE_CACHED;
@@ -158,7 +161,7 @@ final class PreparedRegistry implements AutoCloseable {
         // it already ran: its (empty) result, not a second run
         return Execution.EMPTY_RESULT;
       case UPDATE_RAN:
-        return !isQuery && nowMs - pending.atMs <= UPDATE_RESULT_WINDOW_MS
+        return !isQuery && javaClient && nowMs - pending.atMs <= UPDATE_RESULT_WINDOW_MS
             ? Execution.EMPTY_RESULT : Execution.RUN;
       default:
         return Execution.RUN;

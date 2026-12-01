@@ -174,12 +174,32 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   }
 
   private String kerberos(String token) throws FlightLoginException {
-    String principal = spnego_.validate(token);
+    return shortName(spnego_.validate(token));
+  }
+
+  /**
+   * The user name of a Kerberos principal: by impalad's auth_to_local rules, else (no
+   * rule applies, e.g. a trusted realm with --load_auth_to_local_rules) as HS2 maps it:
+   * the part before the first '/' or '@' (GetShortUsernameFromKerberosPrincipal).
+   */
+  @VisibleForTesting
+  static String shortName(String principal) throws FlightLoginException {
+    String name;
     try {
-      return new User(principal).getShortName();
-    } catch (InternalException e) {
-      throw new FlightLoginException("No user name for principal " + principal, e);
+      name = new User(principal).getShortName();
+    } catch (InternalException | RuntimeException e) {
+      int end = principal.length();
+      for (char c : new char[] {'/', '@'}) {
+        int i = principal.indexOf(c);
+        if (i >= 0 && i < end) end = i;
+      }
+      name = principal.substring(0, end);
+      LOG.debug("No auth_to_local rule for {}, using its first component", principal);
     }
+    if (name == null || name.isEmpty()) {
+      throw new FlightLoginException("No user name for principal " + principal);
+    }
+    return name;
   }
 
   private String accepted() {

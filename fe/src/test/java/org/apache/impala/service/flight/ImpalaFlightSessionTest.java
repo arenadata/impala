@@ -334,4 +334,26 @@ public class ImpalaFlightSessionTest {
     assertEquals(n, hs2_.statements.size());
     fresh.close(a.bearer);
   }
+
+  /**
+   * Other errors switching to the current database (catalog, authorization) fail the
+   * call but keep the database: falling back to default would run unqualified names
+   * against other tables.
+   */
+  @Test
+  public void testOtherDatabaseErrorsKeepTheDatabase() throws Exception {
+    Client a = new Client("alice");
+    Client b = new Client("alice");
+    a.update("use db1");
+    b.query("select 1"); // the shared session is back in default
+    FakeHs2.Script use = hs2_.on("use `db1`");
+    use.executeError = "AuthorizationException: User 'alice' does not have privileges";
+    assertCode(FlightStatusCode.UNAUTHORIZED, "does not have privileges",
+        () -> a.update("select 2"));
+    // the error goes away: a is still in db1
+    use.executeError = null;
+    int n = hs2_.statements.size();
+    assertEquals("select 3 {}", a.query("select 3"));
+    assertEquals(Arrays.asList("use `db1`", "select 3"), statementsFrom(n));
+  }
 }
