@@ -56,8 +56,9 @@ import com.google.common.base.Splitter;
  * </ul>
  * --flight_sql_auth_methods (default: those of HS2) lists the enabled methods:
  * {@code kerberos}, {@code ldap}, or {@code none} alone (no authentication: user from
- * the {@code x-user-name} header or "anonymous"; tests only, impalad refuses it).
- * Kerberos needs TLS in impalad (the bearer token). With no method the
+ * the {@code x-user-name} header or "anonymous"; test clusters only, a warning is
+ * logged). Without TLS the bearer token travels in clear text (a warning is logged;
+ * LDAP needs --ldap_passwords_in_clear_ok). With no method the
  * endpoint does not
  * start. Every failure is reported as UNAUTHENTICATED.
  */
@@ -90,16 +91,8 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   @VisibleForTesting
   ImpalaFlightAuthenticator(FlightSqlConfig config) throws IOException {
     methods_ = parseMethods(config.authMethods);
-    // anyone could run statements as anyone: only in tests (FlightSqlConfig directly)
-    Preconditions.checkArgument(!methods_.contains(Method.NONE)
-        || config.allowNoAuthentication,
-        "%s=none is not supported: Flight SQL needs kerberos or ldap", METHODS);
-    // the bearer token issued after a login could be replayed if seen
-    Preconditions.checkArgument(!methods_.contains(Method.KERBEROS) || config.tls()
-        || config.kerberosWithoutTls,
-        "Kerberos logins to Flight SQL need TLS (the bearer token issued after the login "
-            + "must not travel in clear text): set --ssl_server_certificate and "
-            + "--ssl_private_key");
+    // none and Kerberos without TLS are allowed (test clusters); startIfConfigured logs
+    // a warning for each
     // as HS2: passwords only over TLS unless --ldap_passwords_in_clear_ok
     Preconditions.checkArgument(!methods_.contains(Method.LDAP) || config.tls()
         || config.ldapAllowCleartext,
@@ -126,7 +119,7 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
         methods.add(Method.valueOf(m.toUpperCase(Locale.ROOT)));
       } catch (IllegalArgumentException e) {
         throw new IllegalArgumentException(
-            METHODS + ": unknown method '" + m + "' (kerberos or ldap)");
+            METHODS + ": unknown method '" + m + "' (kerberos, ldap or none)");
       }
     }
     Preconditions.checkArgument(!methods.isEmpty(), NO_METHOD);
