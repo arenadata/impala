@@ -46,6 +46,12 @@ final class LoopbackConfig {
   final int connectTimeoutMs;
   final int socketTimeoutMs;
   final long idleTimeoutMs;
+  /**
+   * HS2 idle_session_timeout of loopback sessions (seconds): above idleTimeoutMs, so the
+   * pool closes an idle session before HS2 expires it, whatever impalad's
+   * --idle_session_timeout is (that still applies to other clients).
+   */
+  final long hs2IdleTimeoutS;
   final int maxSessionsPerUser;
   /** True: impala.doas.user; false: the Flight user is sent as the session user name. */
   final boolean doAs;
@@ -62,6 +68,7 @@ final class LoopbackConfig {
     connectTimeoutMs = config.loopbackConnectTimeoutMs;
     socketTimeoutMs = config.loopbackSocketTimeoutMs;
     idleTimeoutMs = config.loopbackIdleTimeoutMs;
+    hs2IdleTimeoutS = idleTimeoutMs / 1000 + 60;
     maxSessionsPerUser = config.loopbackMaxSessionsPerUser;
     doAs = config.loopbackDoAs != null ? config.loopbackDoAs : kerberos();
     Preconditions.checkArgument(port > 0, "--hs2_port must be set for Flight SQL");

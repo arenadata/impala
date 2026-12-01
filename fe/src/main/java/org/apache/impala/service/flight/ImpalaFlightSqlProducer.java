@@ -905,7 +905,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       } catch (LoopbackSession.SessionExpiredException e) {
         sessions_.release(session);
         if (attempt > 0) throw e;
-        LOG.info("HS2 loopback session of {} expired, using a new one", user);
+        dropIdleAfterExpiry(user);
       } catch (LoopbackException | RuntimeException e) {
         sessions_.release(session);
         throw e;
@@ -933,6 +933,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       } catch (LoopbackSession.SessionExpiredException e) {
         sessions_.release(session);
         if (attempt > 0) throw flightError(e);
+        dropIdleAfterExpiry(user);
       } catch (LoopbackException e) {
         sessions_.release(session);
         if (database == null || e.isBroken()
@@ -947,6 +948,16 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
             + e.getMessage()).withCause(e).toRuntimeException();
       }
     }
+  }
+
+  /**
+   * HS2 expired a pooled session of 'user': the user's other idle sessions are as old,
+   * so they are closed too and the retry gets a new session.
+   */
+  private void dropIdleAfterExpiry(String user) {
+    int closed = sessions_.closeIdle(user);
+    LOG.info("HS2 loopback session of {} expired; closed {} more idle, using a new one",
+        user, closed);
   }
 
   private LoopbackSession fromPool(String user) {

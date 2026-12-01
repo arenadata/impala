@@ -91,6 +91,7 @@ final class LoopbackSession implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(LoopbackSession.class);
 
   static final String DOAS_KEY = "impala.doas.user";
+  static final String IDLE_SESSION_TIMEOUT = "idle_session_timeout";
   /** Error of a statement stopped because its Flight SQL call was cancelled. */
   static final String CANCELLED_BY_CLIENT =
       "Cancelled: the Flight SQL call was cancelled";
@@ -129,6 +130,7 @@ final class LoopbackSession implements AutoCloseable {
       TOpenSessionReq req =
           new TOpenSessionReq(TProtocolVersion.HIVE_CLI_SERVICE_PROTOCOL_V6);
       Map<String, String> sessionConf = new HashMap<>();
+      sessionConf.put(IDLE_SESSION_TIMEOUT, Long.toString(config.hs2IdleTimeoutS));
       if (config.doAs) {
         sessionConf.put(DOAS_KEY, user);
       } else {

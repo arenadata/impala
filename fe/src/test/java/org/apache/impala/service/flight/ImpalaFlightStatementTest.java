@@ -389,6 +389,36 @@ public class ImpalaFlightStatementTest {
         sql_.cancelFlightInfo(new CancelFlightInfoRequest(info), ALICE).getStatus());
   }
 
+  /**
+   * Loopback sessions carry their own HS2 idle timeout, above the pool's, so the pool
+   * closes them first.
+   */
+  @Test
+  public void testLoopbackSessionsOutliveThePool() throws Exception {
+    rows(sql_.execute("select user(), effective_user()", ALICE), ALICE, null);
+    assertEquals("660", hs2_.opened.get(0).getConfiguration()
+        .get(LoopbackSession.IDLE_SESSION_TIMEOUT));
+  }
+
+  /**
+   * After an idle period HS2 may have expired all pooled sessions of a user: the retry
+   * runs on a new session, not on the next expired one.
+   */
+  @Test
+  public void testAllExpiredIdleSessionsAreReplaced() throws Exception {
+    // three idle sessions: three prepared queries hold one each, then give them back
+    List<FlightSqlClient.PreparedStatement> held = new ArrayList<>();
+    for (int i = 0; i < 3; i++) {
+      held.add(sql_.prepare("select user(), effective_user()", ALICE));
+    }
+    for (FlightSqlClient.PreparedStatement p : held) p.close(ALICE);
+    assertEquals(3, hs2_.opened.size());
+    hs2_.expireSessions();
+    assertEquals(Collections.singletonList("impala/host@REALM:alice"),
+        rows(sql_.execute("select user(), effective_user()", ALICE), ALICE, null));
+    assertEquals(4, hs2_.opened.size());
+  }
+
   @Test
   public void testUnfetchedStatementsExpire() throws Exception {
     try (LoopbackSessions sessions =
