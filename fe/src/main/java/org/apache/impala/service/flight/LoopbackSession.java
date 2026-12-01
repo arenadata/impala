@@ -203,6 +203,9 @@ final class LoopbackSession implements AutoCloseable {
       TExecuteStatementResp exec = client_.ExecuteStatement(req);
       check(exec.getStatus());
       return exec.getOperationHandle();
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     } finally {
@@ -217,6 +220,9 @@ final class LoopbackSession implements AutoCloseable {
           client_.GetResultSetMetadata(new TGetResultSetMetadataReq(op));
       check(resp.getStatus());
       return resp.getSchema();
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     }
@@ -245,6 +251,9 @@ final class LoopbackSession implements AutoCloseable {
         }
         stopIfCancelled(op, cancelled);
       }
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     } finally {
@@ -283,6 +292,9 @@ final class LoopbackSession implements AutoCloseable {
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new LoopbackException("Interrupted while waiting for the statement");
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     } finally {
@@ -293,10 +305,26 @@ final class LoopbackSession implements AutoCloseable {
   /** The session's current database (lower case). */
   String database() { return database_; }
 
-  /** Makes 'database' current (USE; Impala checks it exists and may be used). */
+  /**
+   * Makes 'database' current (USE; Impala checks it exists and may be used). The name
+   * cannot contain a backtick (it is quoted with backticks).
+   */
   void useDatabase(String database) throws LoopbackException {
+    if (database.indexOf('`') >= 0) {
+      throw new LoopbackException("Database name with a backtick: " + database);
+    }
     TOperationHandle op = execute("use `" + database + "`");
-    waitForCompletion(op);
+    try {
+      waitForCompletion(op);
+    } catch (LoopbackException e) {
+      // a failed USE must not leave its operation open on the pooled session
+      try {
+        closeOperation(op);
+      } catch (LoopbackException c) {
+        e.addSuppressed(c);
+      }
+      throw e;
+    }
     closeOperation(op);
     database_ = database.toLowerCase(Locale.ROOT);
   }
@@ -412,6 +440,9 @@ final class LoopbackSession implements AutoCloseable {
     TOperationHandle op;
     try {
       op = call.start(client_, session_);
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     }
@@ -468,6 +499,9 @@ final class LoopbackSession implements AutoCloseable {
       long rows = 0;
       for (long n : resp.getDml_result().getRows_modified().values()) rows += n;
       return rows;
+    } catch (SessionExpiredException e) {
+      broken_ = true;
+      throw e;
     } catch (TException e) {
       throw broken(e);
     } finally {
@@ -480,6 +514,19 @@ final class LoopbackSession implements AutoCloseable {
     return new LoopbackException("HS2 loopback call failed: " + e, true, e);
   }
 
+  /**
+   * HS2 no longer knows the session (Impala's --idle_session_timeout expired it): the
+   * session is broken; nothing ran, so the call can be repeated on a new one.
+   */
+  static final class SessionExpiredException extends LoopbackException {
+    SessionExpiredException(String message) { super(message, true, null); }
+  }
+
+  static boolean isExpiredSession(String message) {
+    return message.startsWith("Invalid session id")
+        || message.contains("Client session expired");
+  }
+
   static void check(TStatus status) throws LoopbackException {
     TStatusCode code = status.getStatusCode();
     if (code == TStatusCode.SUCCESS_STATUS
@@ -487,6 +534,7 @@ final class LoopbackSession implements AutoCloseable {
       return;
     }
     String message = status.isSetErrorMessage() ? status.getErrorMessage() : code.name();
+    if (isExpiredSession(message)) throw new SessionExpiredException(message);
     throw new LoopbackException(message);
   }
 

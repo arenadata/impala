@@ -239,4 +239,99 @@ public class ImpalaFlightSessionTest {
     Map<String, String> bob = hs2_.opened.get(1).getConfiguration();
     assertEquals("bob", bob.get(LoopbackSession.DOAS_KEY));
   }
+
+  private void drain(FlightInfo info, CallOption bearer, FlightSqlClient sql)
+      throws Exception {
+    try (FlightStream stream =
+             sql.getStream(info.getEndpoints().get(0).getTicket(), bearer)) {
+      while (stream.next()) {
+        // drain
+      }
+    }
+  }
+
+  /**
+   * A dropped current database: USE still switches away from it, and a client whose
+   * database is gone gets one error and is back in default (not locked out).
+   */
+  @Test
+  public void testDroppedDatabase() throws Exception {
+    Client a = new Client("alice");
+    Client b = new Client("alice");
+    a.update("use db1");
+    b.update("use db1");
+    hs2_.on("use `db1`").executeError = "AnalysisException: Database does not exist: db1";
+    int n = hs2_.statements.size();
+    a.update("use db2");
+    assertEquals(Collections.singletonList("use `db2`"), statementsFrom(n));
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "back in default",
+        () -> b.update("select 1"));
+    assertEquals("select 2 {}", b.query("select 2"));
+    assertEquals("select 3 {}", a.query("select 3"));
+  }
+
+  /** A pooled session HS2 has expired is replaced; the statement runs on a new one. */
+  @Test
+  public void testExpiredSessionIsReplaced() throws Exception {
+    Client a = new Client("alice");
+    a.update("use db2");
+    a.query("select 1");
+    hs2_.expireSessions();
+    int n = hs2_.statements.size();
+    assertEquals("select 2 {}", a.query("select 2"));
+    assertEquals(2, hs2_.opened.size());
+    // the new session was brought to the client's database first
+    assertEquals(Arrays.asList("use `db2`", "select 2"), statementsFrom(n));
+    // the expired one was dropped from the pool: no third session for the next call
+    a.query("select 3");
+    assertEquals(2, hs2_.opened.size());
+  }
+
+  @Test
+  public void testBacktickInDatabaseNameIsRejected() {
+    Client a = new Client("alice");
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "Cannot read this USE",
+        () -> a.update("use `a\\`b`"));
+    assertTrue(hs2_.statements.isEmpty());
+  }
+
+  /** A USE that fails while running closes its operation and keeps the state. */
+  @Test
+  public void testFailedUseClosesItsOperation() throws Exception {
+    hs2_.on("use `broken`").operationError = "boom";
+    Client a = new Client("alice");
+    int closed = hs2_.closedOperations.get();
+    assertCode(FlightStatusCode.INVALID_ARGUMENT, "boom", () -> a.update("use broken"));
+    assertEquals(closed + 1, hs2_.closedOperations.get());
+    int n = hs2_.statements.size();
+    assertEquals("select 1 {}", a.query("select 1"));
+    assertEquals(n + 1, hs2_.statements.size());
+  }
+
+  @Test
+  public void testSetValueIsKeptAsWritten() throws Exception {
+    Client a = new Client("alice");
+    a.update("set query_name=my report");
+    assertEquals("select 1 {query_name=my report}", a.query("select 1"));
+  }
+
+  /** A prepared query's kept result is stale after USE / SET: it runs again. */
+  @Test
+  public void testPreparedQueryRunsAgainAfterAStateChange() throws Exception {
+    Client a = new Client("alice");
+    FlightSqlClient.PreparedStatement stale = a.sql.prepare("select 5", a.bearer);
+    assertEquals(1, hs2_.statements.size());
+    // a state change without HS2 (the one session holds the prepared result)
+    a.update("unset all");
+    drain(stale.execute(a.bearer), a.bearer, a.sql);
+    assertEquals(Arrays.asList("select 5", "select 5"), statementsFrom(0));
+    assertEquals(1, hs2_.cancelledOperations.get());
+    stale.close(a.bearer);
+    // no change since the prepare: the kept result is used
+    FlightSqlClient.PreparedStatement fresh = a.sql.prepare("select 6", a.bearer);
+    int n = hs2_.statements.size();
+    drain(fresh.execute(a.bearer), a.bearer, a.sql);
+    assertEquals(n, hs2_.statements.size());
+    fresh.close(a.bearer);
+  }
 }

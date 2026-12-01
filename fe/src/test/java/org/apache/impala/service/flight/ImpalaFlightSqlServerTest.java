@@ -235,6 +235,7 @@ public class ImpalaFlightSqlServerTest {
     assertTrue(!c.tls() && !c.loopbackSsl);
     cfg.enable_ldap_auth = true;
     assertEquals("ldap", FlightSqlConfig.fromBackend(cfg).authMethods);
+    assertTrue(FlightSqlConfig.fromBackend(cfg).loopbackHs2Ldap);
   }
 
   /** The system CA bundle is looked up (Debian or RHEL paths), else the JVM's. */
@@ -256,6 +257,17 @@ public class ImpalaFlightSqlServerTest {
     try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf)) {
       assertTrue(server.getPort() > 0);
     }
+  }
+
+  /**
+   * HS2 with LDAP only: the loopback cannot log in (no password), so the endpoint does
+   * not start rather than failing every statement.
+   */
+  @Test
+  public void testLdapOnlyHs2NeedsAPrincipal() throws Exception {
+    FlightSqlConfig conf = plaintextOnLoopback();
+    conf.loopbackHs2Ldap = true;
+    assertStartRejected(conf, "--principal");
   }
 
   /** A start that fails after the registries were created stops their threads. */

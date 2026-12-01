@@ -80,12 +80,17 @@ final class FlightSqlStatements {
     /** Text in ', " or ` quotes (unquoted, escapes resolved). */
     final boolean quoted;
     final int depth;
+    /** Offsets of the token in the statement (end exclusive). */
+    final int start;
+    final int end;
 
-    Token(String text, boolean word, boolean quoted, int depth) {
+    Token(String text, boolean word, boolean quoted, int depth, int start, int end) {
       this.text = text;
       this.word = word;
       this.quoted = quoted;
       this.depth = depth;
+      this.start = start;
+      this.end = end;
     }
 
     String lower() { return text.toLowerCase(Locale.ROOT); }
@@ -124,7 +129,7 @@ final class FlightSqlStatements {
           text.append(sql.charAt(j++));
         }
         if (j >= n) return Collections.emptyList();
-        out.add(new Token(text.toString(), false, true, depth));
+        out.add(new Token(text.toString(), false, true, depth, i, j + 1));
         i = j + 1;
       } else if (Character.isLetterOrDigit(c) || c == '_') {
         int start = i;
@@ -132,10 +137,10 @@ final class FlightSqlStatements {
             || sql.charAt(i) == '_' || sql.charAt(i) == '.')) {
           i++;
         }
-        out.add(new Token(sql.substring(start, i), true, false, depth));
+        out.add(new Token(sql.substring(start, i), true, false, depth, start, i));
       } else {
         if (c == ')') depth--;
-        out.add(new Token(String.valueOf(c), false, false, depth));
+        out.add(new Token(String.valueOf(c), false, false, depth, i, i + 1));
         if (c == '(') depth++;
         i++;
       }
@@ -184,7 +189,8 @@ final class FlightSqlStatements {
     switch (keyword) {
       case "use":
         if (rest.size() != 1 || !(rest.get(0).word || rest.get(0).quoted)
-            || rest.get(0).text.isEmpty() || rest.get(0).text.contains(".")) {
+            || rest.get(0).text.isEmpty() || rest.get(0).text.contains(".")
+            || rest.get(0).text.indexOf('`') >= 0) {
           throw syntax(keyword, sql);
         }
         return new SessionStatement(SessionStatement.Kind.USE,
@@ -207,12 +213,11 @@ final class FlightSqlStatements {
         if (value.size() == 1 && value.get(0).quoted) {
           text = value.get(0).text;
         } else {
-          StringBuilder sb = new StringBuilder();
           for (Token t : value) {
             if (t.quoted) throw syntax(keyword, sql);
-            sb.append(t.text);
           }
-          text = sb.toString();
+          // as written (Impala checks it when the option is applied)
+          text = sql.substring(value.get(0).start, value.get(value.size() - 1).end);
         }
         return new SessionStatement(
             SessionStatement.Kind.SET, rest.get(0).lower(), text.trim());

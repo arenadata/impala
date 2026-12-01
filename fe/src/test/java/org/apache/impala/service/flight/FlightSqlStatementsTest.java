@@ -56,6 +56,7 @@ public class FlightSqlStatementsTest {
     assertSession("SET", "num_nodes", "-1", "set num_nodes=-1");
     assertSession("SET", "explain_level", "", "set explain_level=''");
     assertSession("SET", "request_pool", "root.a-b", "set request_pool=\"root.a-b\"");
+    assertSession("SET", "query_name", "my report", "set query_name=my report;");
     assertSession("UNSET", "mem_limit", null, "unset mem_limit");
     assertSession("UNSET_ALL", null, null, "UNSET ALL");
     // SET and SET ALL list the options: queries, not session changes
@@ -67,7 +68,7 @@ public class FlightSqlStatementsTest {
     assertFalse(FlightSqlStatements.isQuery("set mem_limit=1g"));
     // statements it cannot read are rejected, never run
     for (String q : new String[] {"use", "use a b", "use db.t", "set mem_limit",
-        "set mem_limit 1g", "unset", "unset a b", "(use db)"}) {
+        "set mem_limit 1g", "unset", "unset a b", "(use db)", "use `a\\`b`"}) {
       try {
         FlightSqlStatements.sessionStatement(q);
         fail("not rejected: " + q);

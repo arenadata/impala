@@ -51,12 +51,18 @@ final class PreparedRegistry implements AutoCloseable {
     final String sql;
     final boolean isQuery;
     final Schema schema;
+    /**
+     * The client's session state version when the statement was prepared (-1: no
+     * state); a kept result is stale if the state changed since.
+     */
+    final long stateVersion;
     private Pending pending_;
     private volatile long lastUseMs_ = System.currentTimeMillis();
 
     Prepared(String id, String owner, String sql, boolean isQuery, Schema schema,
-        StartedStatement cached) {
+        StartedStatement cached, long stateVersion) {
       this.id = id;
+      this.stateVersion = stateVersion;
       this.owner = owner;
       this.sql = sql;
       this.isQuery = isQuery;
@@ -182,8 +188,14 @@ final class PreparedRegistry implements AutoCloseable {
 
   String register(String owner, String sql, boolean isQuery, Schema schema,
       StartedStatement cached) {
+    return register(owner, sql, isQuery, schema, cached, -1);
+  }
+
+  String register(String owner, String sql, boolean isQuery, Schema schema,
+      StartedStatement cached, long stateVersion) {
     String id = UUID.randomUUID().toString();
-    prepared_.put(id, new Prepared(id, owner, sql, isQuery, schema, cached));
+    prepared_.put(id,
+        new Prepared(id, owner, sql, isQuery, schema, cached, stateVersion));
     return id;
   }
 

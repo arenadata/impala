@@ -62,6 +62,11 @@ final class LoopbackConfig {
     maxSessionsPerUser = config.loopbackMaxSessionsPerUser;
     doAs = config.loopbackDoAs != null ? config.loopbackDoAs : kerberos();
     Preconditions.checkArgument(port > 0, "--hs2_port must be set for Flight SQL");
+    // HS2 with LDAP wants SASL PLAIN with the user's password, which the loopback does
+    // not have; with --principal it logs in with Kerberos (HS2 accepts both)
+    Preconditions.checkArgument(!config.loopbackHs2Ldap || kerberos(),
+        "Flight SQL needs --principal and --keytab_file when HS2 uses LDAP "
+            + "(--enable_ldap_auth): its HS2 loopback logs in with Kerberos");
     Preconditions.checkArgument(maxSessionsPerUser > 0,
         "loopback sessions per user must be positive");
   }
