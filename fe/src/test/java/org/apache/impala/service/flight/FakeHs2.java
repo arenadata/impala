@@ -70,11 +70,13 @@ import org.apache.thrift.TException;
 import org.apache.thrift.server.TServer;
 import org.apache.thrift.server.TThreadPoolServer;
 import org.apache.thrift.transport.TServerSocket;
+import org.apache.thrift.transport.TTransportFactory;
 
 /**
- * Fake coordinator HS2 (ImpalaHiveServer2Service) for the Flight SQL tests: plain socket,
- * no SASL. Statements are scripted with on(); unknown statements return one string row
- * (user(), effective user) like "select user(), effective_user()" on Impala.
+ * Fake coordinator HS2 (ImpalaHiveServer2Service) for the Flight SQL tests: plain socket
+ * and no SASL unless given (LoopbackTransportTest). Statements are scripted with on();
+ * unknown statements return one string row (user(), effective user) like
+ * "select user(), effective_user()" on Impala.
  */
 final class FakeHs2 implements AutoCloseable {
 
@@ -144,15 +146,22 @@ final class FakeHs2 implements AutoCloseable {
   private final TServer server_;
   final int port;
 
-  FakeHs2() throws Exception {
+  FakeHs2() throws Exception { this(new TServerSocket(0), null); }
+
+  /**
+   * Serves on 'socket' (e.g. a TLS server socket) with 'transports' (e.g. SASL; null:
+   * plain).
+   */
+  FakeHs2(TServerSocket socket, TTransportFactory transports) throws Exception {
     ImpalaHiveServer2Service.Iface iface = (ImpalaHiveServer2Service.Iface)
         Proxy.newProxyInstance(getClass().getClassLoader(),
             new Class<?>[] {ImpalaHiveServer2Service.Iface.class},
             (proxy, method, args) -> call(method.getName(), args));
-    TServerSocket socket = new TServerSocket(0);
     port = socket.getServerSocket().getLocalPort();
-    server_ = new TThreadPoolServer(new TThreadPoolServer.Args(socket)
-        .processor(new ImpalaHiveServer2Service.Processor<>(iface)).minWorkerThreads(2));
+    TThreadPoolServer.Args serverArgs = new TThreadPoolServer.Args(socket)
+        .processor(new ImpalaHiveServer2Service.Processor<>(iface)).minWorkerThreads(2);
+    if (transports != null) serverArgs.transportFactory(transports);
+    server_ = new TThreadPoolServer(serverArgs);
     Thread t = new Thread(server_::serve, "fake-hs2");
     t.setDaemon(true);
     t.start();

@@ -261,7 +261,7 @@ public class ImpalaFlightStatementTest {
          BufferAllocator allocator = new RootAllocator()) {
       ImpalaFlightSqlProducer producer = new ImpalaFlightSqlProducer("test", sessions,
           queries, prepared, allocator, 2, 8L << 20, 32L << 20, 200,
-          new ClientStates(60));
+          new ClientStates(60, 1000));
       LoopbackSession session = sessions.borrow("alice");
       TOperationHandle op = session.execute("select id, name from t");
       String id = queries.register("alice", session, op,
@@ -596,6 +596,114 @@ public class ImpalaFlightStatementTest {
         }
       }
     }
+  }
+
+  /**
+   * CancelFlightInfo while the DoGet streams the statement: the stream stops with
+   * CANCELLED and the query is cancelled; another user cannot cancel it.
+   */
+  @Test
+  public void testCancelFlightInfoStopsAStreamingQuery() throws Exception {
+    FakeHs2.Script slow = hs2_.on("select slow").schema(column("x", TTypeId.STRING_TYPE))
+        .page(strings("never"));
+    slow.stillExecutingFetches = Integer.MAX_VALUE;
+    slow.fetchDelayMs = 20;
+    FlightInfo info = sql_.execute("select slow", ALICE);
+    FlightStream stream = sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE);
+    try {
+      // the DoGet is fetching
+      waitFor(() -> hs2_.fetchSizes.size() > 1);
+      assertEquals(CancelStatus.NOT_CANCELLABLE,
+          sql_.cancelFlightInfo(new CancelFlightInfoRequest(info), BOB).getStatus());
+      assertEquals(CancelStatus.CANCELLING,
+          sql_.cancelFlightInfo(new CancelFlightInfoRequest(info), ALICE).getStatus());
+      assertCode(FlightStatusCode.CANCELLED, null, () -> {
+        while (stream.next()) {}
+      });
+    } finally {
+      closeQuietly(stream);
+    }
+    waitFor(() -> hs2_.cancelledOperations.get() == 1);
+    waitFor(() -> hs2_.closedOperations.get() == 1);
+    // finished: nothing left to cancel
+    assertEquals(CancelStatus.NOT_CANCELLABLE,
+        sql_.cancelFlightInfo(new CancelFlightInfoRequest(info), ALICE).getStatus());
+  }
+
+  /**
+   * PollFlightInfo is final at once: the statement runs once, the answer has no
+   * descriptor to poll again and progress 1.0, and its ticket returns the rows.
+   */
+  @Test
+  public void testPollFlightInfoIsCompleteAtOnce() throws Exception {
+    try (org.apache.arrow.flight.FlightClient client =
+             org.apache.arrow.flight.FlightClient.builder(allocator_,
+                 org.apache.arrow.flight.Location.forGrpcInsecure(
+                     "127.0.0.1", server_.getPort())).build()) {
+      byte[] command = org.apache.impala.shaded.flight.com.google.protobuf.Any.pack(
+          org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery.newBuilder()
+              .setQuery("select user(), effective_user()").build()).toByteArray();
+      org.apache.arrow.flight.PollInfo poll = client.pollInfo(
+          org.apache.arrow.flight.FlightDescriptor.command(command), ALICE);
+      assertFalse(poll.getFlightDescriptor().isPresent());
+      assertEquals(Double.valueOf(1.0), poll.getProgress().orElse(null));
+      assertEquals(1, hs2_.statements.size());
+      List<String> rows = rows(poll.getFlightInfo(), ALICE, null);
+      assertEquals(Collections.singletonList("impala/host@REALM:alice"), rows);
+      assertEquals(1, hs2_.statements.size());
+    }
+  }
+
+  /** SqlInfo ids without a value are left out (they made SqlInfoBuilder fail). */
+  @Test
+  public void testUnknownSqlInfoIdsAreLeftOut() throws Exception {
+    int unknown = 999_999;
+    assertEquals(1, sqlInfoRows(new int[] {
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.FLIGHT_SQL_SERVER_NAME_VALUE,
+        unknown}));
+    assertEquals(0, sqlInfoRows(new int[] {unknown}));
+    // all ids: none fails
+    assertTrue(sqlInfoRows(new int[0]) > 10);
+  }
+
+  private int sqlInfoRows(int[] ids) throws Exception {
+    FlightInfo info = sql_.getSqlInfo(ids, ALICE);
+    int rows = 0;
+    try (FlightStream stream =
+             sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+      while (stream.next()) rows += stream.getRoot().getRowCount();
+    }
+    return rows;
+  }
+
+  /** Metadata comes in batches as it is fetched, not as one batch of everything. */
+  @Test
+  public void testMetadataIsStreamedInBatches() throws Exception {
+    FakeHs2.Script types = hs2_.onMetadata("GetTableTypes")
+        .schema(column("TABLE_TYPE", TTypeId.STRING_TYPE));
+    int pages = 3;
+    int perPage = 1000;
+    for (int p = 0; p < pages; p++) {
+      String[] values = new String[perPage];
+      for (int i = 0; i < perPage; i++) values[i] = "type" + (p * perPage + i);
+      types.page(strings(values));
+    }
+    FlightInfo info = sql_.getTableTypes(ALICE);
+    List<Integer> batches = new ArrayList<>();
+    try (FlightStream stream =
+             sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+      while (stream.next()) batches.add(stream.getRoot().getRowCount());
+    }
+    int batch = ImpalaFlightSqlProducer.METADATA_BATCH_ROWS;
+    assertEquals(Arrays.asList(batch, batch, pages * perPage - 2 * batch), batches);
+  }
+
+  /** Client session states are bounded like the bearer tokens. */
+  @Test
+  public void testClientStatesAreBounded() {
+    ClientStates states = new ClientStates(60, 2);
+    for (int i = 0; i < 10; i++) states.get("token-" + i).setDatabase("db" + i);
+    assertTrue(String.valueOf(states.size()), states.size() <= 2);
   }
 
   private FlightSqlConfig loopbackConf() {

@@ -29,7 +29,7 @@ import com.google.common.base.Strings;
 /**
  * Settings of the Arrow Flight SQL endpoint.
  *
- * In impalad they come from gflags ({@link #fromBackend}): three of the endpoint's own,
+ * In impalad they come from gflags ({@link #fromBackend}): five of the endpoint's own,
  * the rest from the flags HS2 already uses:
  * <ul>
  *   <li>{@value #PORT_FLAG}: listening port; 0 (default) disables the endpoint</li>
@@ -38,6 +38,10 @@ import com.google.common.base.Strings;
  *   LDAP needs TLS unless --ldap_passwords_in_clear_ok; Kerberos without TLS and
  *   {@code none} (no authentication) start with a warning: test clusters only</li>
  *   <li>{@value #MEMORY_LIMIT_FLAG}: limit of the Arrow allocator</li>
+ *   <li>{@value #TOKEN_TTL_FLAG}: minutes a bearer token (and its client's USE / SET
+ *   state) stays valid after its last use (default 120)</li>
+ *   <li>{@value #MAX_TOKENS_FLAG}: most tokens (and client states) kept; past that the
+ *   least recently used are dropped (default 100000)</li>
  *   <li>TLS: --ssl_server_certificate and --ssl_private_key (TLS on when set)</li>
  *   <li>Kerberos: {@code HTTP/_HOST@<realm of --principal>} from --keytab_file</li>
  *   <li>LDAP: --ldap_uri, --ldap_bind_pattern, --ldap_tls, --ldap_ca_certificate,
@@ -45,7 +49,8 @@ import com.google.common.base.Strings;
  *   off)</li>
  *   <li>HS2 loopback: impalad's host, --hs2_port, --principal and --keytab_file; TLS as
  *   HS2, trusting --ssl_client_ca_certificate, else the system CA bundle (Debian or RHEL
- *   paths) and the JVM truststore</li>
+ *   paths) and the JVM truststore; and --ssl_server_certificate (it may be
+ *   self-signed)</li>
  * </ul>
  * The other fields are fixed in impalad; tests change them directly.
  */
@@ -53,6 +58,8 @@ public final class FlightSqlConfig {
   public static final String PORT_FLAG = "--flight_sql_port";
   public static final String AUTH_METHODS_FLAG = "--flight_sql_auth_methods";
   public static final String MEMORY_LIMIT_FLAG = "--flight_sql_memory_limit_bytes";
+  public static final String TOKEN_TTL_FLAG = "--flight_sql_token_ttl_minutes";
+  public static final String MAX_TOKENS_FLAG = "--flight_sql_max_tokens";
 
   /** System CA bundles: Debian / Ubuntu, RHEL family (incl. Alt), SUSE. */
   static final List<String> SYSTEM_CA_BUNDLES = Arrays.asList(
@@ -101,8 +108,14 @@ public final class FlightSqlConfig {
   // authentication
   /** Comma-separated kerberos, ldap; or none alone (test clusters only). */
   String authMethods = "";
-  /** Bearer token lifetime after its last use. */
+  /** Bearer token (and client state) lifetime after its last use. */
   int tokenTtlMinutes = 120;
+  /**
+   * Bearer tokens (and client states) kept. Arrow issues a new token for every call that
+   * logs in instead of sending its token, so without a limit a client doing that grows
+   * the heap until the tokens expire.
+   */
+  long maxTokens = 100_000;
   /** HTTP principal (_HOST resolved) and keytab for SPNEGO. */
   String spnegoPrincipal = "";
   String spnegoKeytab = "";
@@ -152,6 +165,8 @@ public final class FlightSqlConfig {
     c.hostname = cfg.hostname;
     c.port = cfg.flight_sql_port;
     c.memoryLimitBytes = cfg.flight_sql_memory_limit_bytes;
+    c.tokenTtlMinutes = cfg.flight_sql_token_ttl_minutes;
+    c.maxTokens = cfg.flight_sql_max_tokens;
     String principal = Strings.nullToEmpty(cfg.principal).trim();
     String keytab = Strings.nullToEmpty(cfg.keytab_file).trim();
     c.authMethods = authMethods(

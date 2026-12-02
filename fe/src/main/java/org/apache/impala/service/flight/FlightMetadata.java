@@ -312,29 +312,50 @@ final class FlightMetadata {
    * metadata.
    */
   static Map<String, byte[]> tableSchemas(List<Map<String, Object>> columnRows) {
-    Map<String, List<Map<String, Object>>> byTable = new LinkedHashMap<>();
-    for (Map<String, Object> row : columnRows) {
-      byTable.computeIfAbsent(tableKey(row), k -> new ArrayList<>()).add(row);
-    }
-    Map<String, byte[]> out = new HashMap<>();
-    for (Map.Entry<String, List<Map<String, Object>>> e : byTable.entrySet()) {
-      List<Map<String, Object>> columns = e.getValue();
-      columns.sort(Comparator.comparingLong(c -> {
-        Long pos = toLong(c.get("ordinal_position"));
-        return pos == null ? Long.MAX_VALUE : pos;
-      }));
-      List<Field> fields = new ArrayList<>();
-      for (Map<String, Object> c : columns) {
-        Long nullable = toLong(c.get("nullable"));
-        boolean isNullable = nullable == null
-            || nullable != java.sql.DatabaseMetaData.columnNoNulls;
-        fields.add(new Field(Objects.toString(c.get("column_name"), ""),
-            new FieldType(isNullable, columnType(c), null,
-                columnMetadata(c)),
-            Collections.emptyList()));
+    TableSchemas schemas = new TableSchemas();
+    for (Map<String, Object> row : columnRows) schemas.add(row);
+    return schemas.build();
+  }
+
+  /**
+   * Builds {@link #tableSchemas} from GetColumns rows added one at a time; keeps an Arrow
+   * field per column, not the row.
+   */
+  static final class TableSchemas {
+    private static final class Column {
+      final long position;
+      final Field field;
+
+      Column(long position, Field field) {
+        this.position = position;
+        this.field = field;
       }
-      out.put(e.getKey(), new Schema(fields).serializeAsMessage());
     }
-    return out;
+
+    private final Map<String, List<Column>> byTable_ = new LinkedHashMap<>();
+
+    void add(Map<String, Object> c) {
+      Long pos = toLong(c.get("ordinal_position"));
+      Long nullable = toLong(c.get("nullable"));
+      boolean isNullable = nullable == null
+          || nullable != java.sql.DatabaseMetaData.columnNoNulls;
+      Field field = new Field(Objects.toString(c.get("column_name"), ""),
+          new FieldType(isNullable, columnType(c), null, columnMetadata(c)),
+          Collections.emptyList());
+      byTable_.computeIfAbsent(tableKey(c), k -> new ArrayList<>())
+          .add(new Column(pos == null ? Long.MAX_VALUE : pos, field));
+    }
+
+    Map<String, byte[]> build() {
+      Map<String, byte[]> out = new HashMap<>();
+      for (Map.Entry<String, List<Column>> e : byTable_.entrySet()) {
+        List<Column> columns = e.getValue();
+        columns.sort(Comparator.comparingLong(c -> c.position));
+        List<Field> fields = new ArrayList<>();
+        for (Column c : columns) fields.add(c.field);
+        out.put(e.getKey(), new Schema(fields).serializeAsMessage());
+      }
+      return out;
+    }
   }
 }

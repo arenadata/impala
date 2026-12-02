@@ -81,8 +81,8 @@ public class LdapAuthenticator {
     String ca = config.ldapCaCertificate;
     SSLSocketFactory trusting = ca.isEmpty() ? null
         : TlsUtil.socketFactoryTrusting(new File(ca), "--ldap_ca_certificate", false);
-    startTlsFactory_ = !startTls_ ? null
-        : trusting != null ? trusting : (SSLSocketFactory) SSLSocketFactory.getDefault();
+    startTlsFactory_ = !startTls_ ? null : new ClosingStartTlsFactory(
+        trusting != null ? trusting : (SSLSocketFactory) SSLSocketFactory.getDefault());
     // ldaps://: JNDI opens the TLS connection itself, with a socket factory given by
     // class name
     ldapsFactory_ = ldaps && trusting != null;
@@ -122,7 +122,6 @@ public class LdapAuthenticator {
       env.put("java.naming.ldap.factory.socket", LdapsSocketFactory.class.getName());
     }
     LdapContext ctx = null;
-    StartTlsResponse tls = null;
     try {
       if (!startTls_) {
         env.put(Context.SECURITY_AUTHENTICATION, "simple");
@@ -133,7 +132,8 @@ public class LdapAuthenticator {
         // connect without binding, upgrade to TLS, then bind on the TLS connection
         env.put(Context.SECURITY_AUTHENTICATION, "none");
         ctx = new InitialLdapContext(env, null);
-        tls = (StartTlsResponse) ctx.extendedOperation(new StartTlsRequest());
+        StartTlsResponse tls =
+            (StartTlsResponse) ctx.extendedOperation(new StartTlsRequest());
         tls.negotiate(startTlsFactory_);
         ctx.addToEnvironment(Context.SECURITY_AUTHENTICATION, "simple");
         ctx.addToEnvironment(Context.SECURITY_PRINCIPAL, dn);
@@ -153,12 +153,61 @@ public class LdapAuthenticator {
       LOG.warn("LDAP login of {} at {} failed: {}", user, uri_, e.toString());
       throw new FlightLoginException("LDAP server error", e);
     } finally {
-      if (tls != null) {
-        try { tls.close(); } catch (IOException e) { /* connection closed below */ }
-      }
+      // not tls.close(): the context closes the TLS socket, and with it the connection
+      // (ClosingStartTlsFactory)
       if (ctx != null) {
         try { ctx.close(); } catch (NamingException e) { /* nothing left to do */ }
       }
+    }
+  }
+
+  /**
+   * StartTLS socket factory that layers TLS with autoClose: JNDI asks for a layer
+   * without it, and closing such a layer waits for the server's close_notify behind the
+   * lock of JNDI's reader thread, which is blocked reading the same socket: a login
+   * whose bind failed then never returned (seen against ApacheDS). With autoClose the
+   * TCP connection is closed with the TLS socket, as every login closes it anyway.
+   */
+  @VisibleForTesting
+  static final class ClosingStartTlsFactory extends SSLSocketFactory {
+    private final SSLSocketFactory delegate_;
+
+    ClosingStartTlsFactory(SSLSocketFactory delegate) { delegate_ = delegate; }
+
+    @Override
+    public Socket createSocket(Socket s, String host, int port, boolean autoClose)
+        throws IOException {
+      return delegate_.createSocket(s, host, port, true);
+    }
+
+    @Override
+    public String[] getDefaultCipherSuites() { return delegate_.getDefaultCipherSuites(); }
+
+    @Override
+    public String[] getSupportedCipherSuites() {
+      return delegate_.getSupportedCipherSuites();
+    }
+
+    @Override
+    public Socket createSocket(String host, int port) throws IOException {
+      return delegate_.createSocket(host, port);
+    }
+
+    @Override
+    public Socket createSocket(String host, int port, InetAddress localHost,
+        int localPort) throws IOException {
+      return delegate_.createSocket(host, port, localHost, localPort);
+    }
+
+    @Override
+    public Socket createSocket(InetAddress host, int port) throws IOException {
+      return delegate_.createSocket(host, port);
+    }
+
+    @Override
+    public Socket createSocket(InetAddress address, int port, InetAddress localAddress,
+        int localPort) throws IOException {
+      return delegate_.createSocket(address, port, localAddress, localPort);
     }
   }
 

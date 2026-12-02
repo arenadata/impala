@@ -477,12 +477,30 @@ final class LoopbackSession implements AutoCloseable {
     return pattern == null || pattern.isEmpty() ? "%" : pattern;
   }
 
+  /** Receives metadata rows one at a time. */
+  @FunctionalInterface
+  interface RowSink {
+    void accept(Map<String, Object> row) throws LoopbackException;
+  }
+
   /**
    * Runs a metadata request and returns all rows as lower-case column name -> value
-   * (strings as String). Metadata results are small, so they are collected.
+   * (strings as String).
    */
   List<Map<String, Object>> metadata(MetadataCall call, BufferAllocator allocator,
       int fetchRows) throws LoopbackException {
+    List<Map<String, Object>> rows = new ArrayList<>();
+    metadata(call, allocator, fetchRows, NEVER, rows::add);
+    return rows;
+  }
+
+  /**
+   * Runs a metadata request and hands its rows (lower-case column name -> value, strings
+   * as String) to 'sink' page by page, so that only one page is held here. Stops with
+   * an error when 'cancelled' says the caller is gone (checked before every page).
+   */
+  void metadata(MetadataCall call, BufferAllocator allocator, int fetchRows,
+      BooleanSupplier cancelled, RowSink sink) throws LoopbackException {
     TOperationHandle op;
     try {
       op = call.start(client_, session_);
@@ -494,10 +512,10 @@ final class LoopbackSession implements AutoCloseable {
     }
     try {
       Schema schema = HiveRowSetConverter.arrowSchema(resultSchema(op));
-      List<Map<String, Object>> rows = new ArrayList<>();
       try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
         while (true) {
-          TFetchResultsResp fetch = fetch(op, fetchRows);
+          stopIfCancelled(op, cancelled);
+          TFetchResultsResp fetch = fetch(op, fetchRows, cancelled);
           int n = HiveRowSetConverter.fill(root, fetch.getResults());
           for (int r = 0; r < n; r++) {
             Map<String, Object> row = new HashMap<>();
@@ -506,10 +524,10 @@ final class LoopbackSession implements AutoCloseable {
               row.put(vector.getName().toLowerCase(Locale.ROOT),
                   value instanceof Text ? value.toString() : value);
             }
-            rows.add(row);
+            sink.accept(row);
           }
           // no rows yet with more coming: fetch again
-          if (!fetch.isHasMoreRows()) return rows;
+          if (!fetch.isHasMoreRows()) return;
         }
       }
     } finally {

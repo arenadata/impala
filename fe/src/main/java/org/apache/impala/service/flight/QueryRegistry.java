@@ -34,11 +34,13 @@ import org.slf4j.LoggerFactory;
 import com.google.common.annotations.VisibleForTesting;
 
 /**
- * Statements started by GetFlightInfo and waiting for their DoGet, by random ticket id.
- * A statement holds its loopback session until it is fetched, cancelled or expires
- * (not fetched within the ticket TTL); then the operation is closed and the session goes
- * back to the pool. When a session limit is hit, a statement not fetched for longer than
- * the reclaim time can be given up earlier ({@link #discardOldest}).
+ * Statements started by GetFlightInfo, by random ticket id, until their DoGet ends. A
+ * statement holds its loopback session until it is fetched, cancelled or expires (not
+ * fetched within the ticket TTL); then the operation is closed and the session goes back
+ * to the pool. When a session limit is hit, a statement not fetched for longer than the
+ * reclaim time can be given up earlier ({@link #discardOldest}). A statement whose DoGet
+ * is running stays registered (taken), so that CancelFlightInfo can stop it
+ * ({@link #cancel}).
  */
 final class QueryRegistry implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(QueryRegistry.class);
@@ -53,6 +55,15 @@ final class QueryRegistry implements AutoCloseable {
     final long createdMs = System.currentTimeMillis();
     /** Creation order (createdMs can be equal for statements started together). */
     final long seq = SEQ.incrementAndGet();
+    /** Set by whoever uses the session: DoGet, cancel, expiry or reclaim (only one). */
+    private final java.util.concurrent.atomic.AtomicBoolean taken_ =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    /** CancelFlightInfo during the DoGet: the stream stops at its next check. */
+    private volatile boolean cancelRequested_;
+
+    private boolean claim() { return taken_.compareAndSet(false, true); }
+    boolean isTaken() { return taken_.get(); }
+    boolean isCancelRequested() { return cancelRequested_; }
 
     Query(String id, String owner, LoopbackSession session, TOperationHandle operation,
         Schema schema) {
@@ -96,17 +107,42 @@ final class QueryRegistry implements AutoCloseable {
   }
 
   /**
-   * Removes and returns the statement for 'id' if it belongs to 'owner'; null otherwise
-   * (unknown, expired, already fetched, or someone else's - not distinguished).
+   * Takes the statement for 'id' for its DoGet if it belongs to 'owner'; null otherwise
+   * (unknown, expired, already taken, or someone else's - not distinguished). It stays
+   * registered until {@link #finish}.
    */
   Query take(String id, String owner) {
     Query q = queries_.get(id);
-    if (q == null || !q.owner.equals(owner)) return null;
-    return queries_.remove(id, q) ? q : null;
+    if (q == null || !q.owner.equals(owner) || !q.claim()) return null;
+    return q;
   }
 
-  /** Closes the operation of a taken statement and gives its session back. */
+  /** What {@link #cancel} did. */
+  enum CancelResult { NOT_FOUND, CANCELLED, CANCELLING }
+
+  /**
+   * Cancels the statement for 'id' of 'owner': one not fetched yet is cancelled and
+   * closed (CANCELLED); one being streamed is marked, and its DoGet cancels it at its
+   * next check (CANCELLING: it uses the session, which takes one call at a time).
+   */
+  CancelResult cancel(String id, String owner) {
+    Query q = queries_.get(id);
+    if (q == null || !q.owner.equals(owner)) return CancelResult.NOT_FOUND;
+    if (q.claim()) {
+      queries_.remove(id, q);
+      cancelAndFinish(q);
+      return CancelResult.CANCELLED;
+    }
+    if (!queries_.containsKey(id)) return CancelResult.NOT_FOUND;
+    q.cancelRequested_ = true;
+    return CancelResult.CANCELLING;
+  }
+
+  /**
+   * Unregisters a taken statement, closes its operation and gives its session back.
+   */
   void finish(Query q) {
+    queries_.remove(q.id, q);
     if (q.session == null) return;
     try {
       if (q.operation != null) q.session.closeOperation(q.operation);
@@ -127,12 +163,13 @@ final class QueryRegistry implements AutoCloseable {
       Query oldest = null;
       for (Query q : queries_.values()) {
         if (q.session == null || (owner != null && !q.owner.equals(owner))) continue;
-        if (nowMs - q.createdMs < reclaimMs_) continue;
+        if (q.isTaken() || nowMs - q.createdMs < reclaimMs_) continue;
         if (oldest == null || q.seq < oldest.seq) oldest = q;
       }
       if (oldest == null) return false;
       // taken by its DoGet meanwhile: look again
-      if (!queries_.remove(oldest.id, oldest)) continue;
+      if (!oldest.claim()) continue;
+      queries_.remove(oldest.id, oldest);
       LOG.info("No loopback session left{}, giving up a Flight SQL statement of {} not "
           + "fetched for {} s", owner == null ? "" : " for " + owner, oldest.owner,
           (nowMs - oldest.createdMs) / 1000);
@@ -151,7 +188,11 @@ final class QueryRegistry implements AutoCloseable {
   int expire(long nowMs) {
     List<Query> expired = new ArrayList<>();
     for (Query q : queries_.values()) {
-      if (nowMs - q.createdMs >= ttlMs_ && queries_.remove(q.id, q)) expired.add(q);
+      // a statement being streamed is not expired
+      if (nowMs - q.createdMs >= ttlMs_ && q.claim()) {
+        queries_.remove(q.id, q);
+        expired.add(q);
+      }
     }
     for (Query q : expired) {
       LOG.info("Flight SQL statement of {} not fetched within {} s, closing it", q.owner,
@@ -169,6 +210,9 @@ final class QueryRegistry implements AutoCloseable {
     reaper_.shutdownNow();
     List<Query> all = new ArrayList<>(queries_.values());
     queries_.clear();
-    all.forEach(this::finish);
+    // statements being streamed are finished by their DoGet
+    for (Query q : all) {
+      if (q.claim()) finish(q);
+    }
   }
 }

@@ -159,6 +159,12 @@ DEFINE_string(flight_sql_auth_methods, "", "Comma-separated login methods of the
     "--enable_ldap_auth is set.");
 DEFINE_int64(flight_sql_memory_limit_bytes, 256L << 20, "Memory limit of the Arrow "
     "Flight SQL endpoint for result batches being sent to clients.");
+DEFINE_int32(flight_sql_token_ttl_minutes, 120, "Minutes a bearer token of the Arrow "
+    "Flight SQL endpoint (and the USE / SET state of its client) stays valid after its "
+    "last use. Must be positive.");
+DEFINE_int64(flight_sql_max_tokens, 100000, "Most bearer tokens (and client states) the "
+    "Arrow Flight SQL endpoint keeps; past that the least recently used are dropped and "
+    "their clients have to log in again. Must be positive.");
 DEFINE_int32(external_fe_port, 0, "port on which External Frontend requests are served. "
     "If 0 or less, the External Frontend server is not started. Careful consideration "
     "must be taken when enabling due to the fact that this port is currently always "

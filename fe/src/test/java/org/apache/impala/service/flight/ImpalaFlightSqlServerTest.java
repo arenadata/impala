@@ -177,7 +177,7 @@ public class ImpalaFlightSqlServerTest {
     assertStartRejected(conf, LdapAuthenticator.UID);
   }
 
-  /** impalad's flags: the three Flight flags plus the HS2 TLS, Kerberos, LDAP ones. */
+  /** impalad's flags: the five Flight flags plus the HS2 TLS, Kerberos, LDAP ones. */
   @Test
   public void testConfigFromBackendFlags() {
     TBackendGflags cfg = new TBackendGflags();
@@ -185,6 +185,8 @@ public class ImpalaFlightSqlServerTest {
     cfg.flight_sql_port = 21060;
     cfg.flight_sql_auth_methods = "";
     cfg.flight_sql_memory_limit_bytes = 1L << 30;
+    cfg.flight_sql_token_ttl_minutes = 30;
+    cfg.flight_sql_max_tokens = 500;
     cfg.principal = "impala/_HOST@EXAMPLE.COM";
     cfg.keytab_file = "/etc/impala.keytab";
     cfg.hs2_port = 21050;
@@ -200,6 +202,8 @@ public class ImpalaFlightSqlServerTest {
     FlightSqlConfig c = FlightSqlConfig.fromBackend(cfg);
     assertEquals(21060, c.port);
     assertEquals(1L << 30, c.memoryLimitBytes);
+    assertEquals(30, c.tokenTtlMinutes);
+    assertEquals(500, c.maxTokens);
     // as HS2: Kerberos only, LDAP is off for HS2
     assertEquals("kerberos", c.authMethods);
     assertTrue(c.tls());
@@ -240,6 +244,32 @@ public class ImpalaFlightSqlServerTest {
     cfg.enable_ldap_auth = true;
     assertEquals("ldap", FlightSqlConfig.fromBackend(cfg).authMethods);
     assertTrue(FlightSqlConfig.fromBackend(cfg).loopbackHs2Ldap);
+  }
+
+  /** A token lifetime or limit that is not positive stops the endpoint, naming the flag. */
+  @Test
+  public void testTokenSettingsMustBePositive() throws Exception {
+    for (int bad : new int[] {0, -1}) {
+      FlightSqlConfig conf = new FlightSqlConfig();
+      conf.authMethods = "none";
+      conf.tokenTtlMinutes = bad;
+      assertStartFails(conf, FlightSqlConfig.TOKEN_TTL_FLAG);
+      conf = new FlightSqlConfig();
+      conf.authMethods = "none";
+      conf.maxTokens = bad;
+      assertStartFails(conf, FlightSqlConfig.MAX_TOKENS_FLAG);
+    }
+  }
+
+  private static void assertStartFails(FlightSqlConfig conf, String messagePart)
+      throws Exception {
+    conf.bindHost = "127.0.0.1";
+    conf.loopbackSsl = false;
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf)) {
+      org.junit.Assert.fail("started with " + messagePart + " not positive");
+    } catch (IllegalArgumentException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains(messagePart));
+    }
   }
 
   /** The system CA bundle is looked up (Debian or RHEL paths), else the JVM's. */

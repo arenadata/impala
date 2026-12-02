@@ -156,6 +156,32 @@ public class ImpalaFlightLdapAuthTest {
         authorization("Negotiate YWJj"));
   }
 
+  /** Past --flight_sql_max_tokens the least recently used token is dropped. */
+  @Test
+  public void testTokenLimit() throws Exception {
+    FlightSqlConfig conf = ldapConf(
+        "ldap://localhost:" + serverRule.getLdapServer().getPort());
+    conf.maxTokens = 2;
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf);
+         FlightClient client = FlightClient.builder(allocator_,
+             Location.forGrpcInsecure("127.0.0.1", server.getPort())).build();
+         FlightSqlClient sql = new FlightSqlClient(client)) {
+      CredentialCallOption first = client.authenticateBasicToken(USER, PASSWORD).get();
+      CredentialCallOption second = client.authenticateBasicToken(USER, PASSWORD).get();
+      assertEquals("Impala", serverName(sql, first));
+      // the third login: 'second' is now the least recently used token
+      CredentialCallOption third = client.authenticateBasicToken(USER, PASSWORD).get();
+      assertEquals("Impala", serverName(sql, first));
+      assertEquals("Impala", serverName(sql, third));
+      try {
+        serverName(sql, second);
+        fail("expected UNAUTHENTICATED for a dropped token");
+      } catch (FlightRuntimeException e) {
+        assertEquals(FlightStatusCode.UNAUTHENTICATED, e.status().code());
+      }
+    }
+  }
+
   @Test
   public void testDirectoryDown() throws Exception {
     try (ImpalaFlightSqlServer server =

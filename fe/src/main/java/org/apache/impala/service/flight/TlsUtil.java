@@ -35,6 +35,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 
 import javax.net.ssl.SSLContext;
@@ -56,23 +57,36 @@ final class TlsUtil {
    */
   static SSLSocketFactory socketFactoryTrusting(File pem, String key, boolean alsoJvm)
       throws IOException {
-    Preconditions.checkArgument(pem.canRead(), "%s: cannot read %s", key, pem);
-    try (InputStream in = new FileInputStream(pem)) {
+    return socketFactoryTrusting(Collections.singletonList(pem), key, alsoJvm);
+  }
+
+  /** As above, trusting the certificates of all 'pems'. */
+  static SSLSocketFactory socketFactoryTrusting(List<File> pems, String key,
+      boolean alsoJvm) throws IOException {
+    try {
       KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
       trust.load(null, null);
       int i = 0;
-      for (Certificate cert : CertificateFactory.getInstance("X.509")
-          .generateCertificates(in)) {
-        trust.setCertificateEntry("ca-" + i++, cert);
+      for (File pem : pems) {
+        Preconditions.checkArgument(pem.canRead(), "%s: cannot read %s", key, pem);
+        int before = i;
+        try (InputStream in = new FileInputStream(pem)) {
+          for (Certificate cert : CertificateFactory.getInstance("X.509")
+              .generateCertificates(in)) {
+            trust.setCertificateEntry("ca-" + i++, cert);
+          }
+        } catch (GeneralSecurityException e) {
+          throw new IOException("Cannot load " + pem + " (" + key + ")", e);
+        }
+        Preconditions.checkArgument(i > before, "%s: no certificate in %s", key, pem);
       }
-      Preconditions.checkArgument(i > 0, "%s: no certificate in %s", key, pem);
       X509TrustManager bundle = trustManager(trust);
       X509TrustManager tm = alsoJvm ? trustingAny(bundle, trustManager(null)) : bundle;
       SSLContext ssl = SSLContext.getInstance("TLS");
       ssl.init(null, new TrustManager[] {tm}, null);
       return ssl.getSocketFactory();
     } catch (GeneralSecurityException e) {
-      throw new IOException("Cannot load " + pem + " (" + key + ")", e);
+      throw new IOException("Cannot set up TLS trusting " + pems + " (" + key + ")", e);
     }
   }
 

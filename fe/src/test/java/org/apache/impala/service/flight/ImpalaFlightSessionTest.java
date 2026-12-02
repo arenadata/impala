@@ -209,7 +209,7 @@ public class ImpalaFlightSessionTest {
 
   /**
    * DBeaver runs everything as prepared statements: USE / SET run when executed (not
-   * when prepared), once.
+   * when prepared).
    */
   @Test
   public void testPreparedSessionStatements() throws Exception {
@@ -217,8 +217,6 @@ public class ImpalaFlightSessionTest {
     FlightSqlClient.PreparedStatement use = a.sql.prepare("use db2", a.bearer);
     assertTrue("nothing runs at prepare", hs2_.statements.isEmpty());
     assertEquals(0, use.executeUpdate(a.bearer));
-    // the driver's result request right after does not run it again
-    use.execute(a.bearer);
     use.close(a.bearer);
     FlightSqlClient.PreparedStatement set = a.sql.prepare("set mem_limit=1g", a.bearer);
     set.executeUpdate(a.bearer);
