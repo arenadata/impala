@@ -85,9 +85,10 @@ final class ClientStates {
 
   private final Cache<String, State> states_;
 
-  ClientStates(long ttlMinutes) {
+  /** At most 'maxClients' states (as many as bearer tokens): least recently used go. */
+  ClientStates(long ttlMinutes, long maxClients) {
     states_ = CacheBuilder.newBuilder()
-        .expireAfterAccess(ttlMinutes, TimeUnit.MINUTES).build();
+        .expireAfterAccess(ttlMinutes, TimeUnit.MINUTES).maximumSize(maxClients).build();
   }
 
   /** The state of the client with 'bearerToken'; null without a token (no state). */

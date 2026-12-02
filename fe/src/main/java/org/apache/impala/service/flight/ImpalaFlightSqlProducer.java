@@ -19,8 +19,10 @@ package org.apache.impala.service.flight;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
@@ -34,6 +36,7 @@ import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
+import org.apache.arrow.flight.PollInfo;
 import org.apache.arrow.flight.PutResult;
 import org.apache.arrow.flight.Result;
 import org.apache.arrow.flight.SchemaResult;
@@ -77,6 +80,8 @@ import org.apache.impala.shaded.flight.com.google.protobuf.InvalidProtocolBuffer
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.google.common.annotations.VisibleForTesting;
+
 /**
  * Flight SQL producer of the coordinator endpoint: GetSqlInfo, statements (queries via
  * GetFlightInfo + DoGet, updates via DoPut), cancel, and metadata (catalogs, schemas,
@@ -115,6 +120,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   static final int FIRST_FETCH_ROWS = 128;
 
   private final SqlInfoBuilder sqlInfo_;
+  /** Ids sqlInfo_ has values for (null: unknown, not filtered). */
+  private final Set<Integer> sqlInfoIds_;
   private final LoopbackSessions sessions_;
   private final QueryRegistry queries_;
   private final PreparedRegistry prepared_;
@@ -171,6 +178,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         .withSqlSupportsNonNullableColumns(true)
         .withSqlTransactionsSupported(false)
         .withSqlKeywords(IMPALA_KEYWORDS);
+    sqlInfoIds_ = sqlInfoIds(sqlInfo_);
   }
 
   // ------------------------------------------------------------------------ SqlInfo
@@ -188,7 +196,54 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   @Override
   public void getStreamSqlInfo(CommandGetSqlInfo command, CallContext context,
       ServerStreamListener listener) {
-    sqlInfo_.send(command.getInfoList(), listener);
+    // SqlInfoBuilder fails with an NPE on ids it has no value for: those are left out,
+    // as the protocol allows; an empty list asks for all
+    List<Integer> ids = command.getInfoList();
+    if (!ids.isEmpty() && sqlInfoIds_ != null) {
+      List<Integer> known = new ArrayList<>();
+      for (Integer id : ids) {
+        if (sqlInfoIds_.contains(id)) known.add(id);
+      }
+      if (known.isEmpty()) {
+        try (BufferAllocator child =
+                 allocator_.newChildAllocator("flight-sql-info", 0, Long.MAX_VALUE);
+             VectorSchemaRoot root =
+                 VectorSchemaRoot.create(Schemas.GET_SQL_INFO_SCHEMA, child)) {
+          listener.start(root);
+          listener.completed();
+        }
+        return;
+      }
+      ids = known;
+    }
+    sqlInfo_.send(ids, listener);
+  }
+
+  /** The SqlInfo ids 'builder' has values for; null if Arrow's class changed. */
+  @VisibleForTesting
+  @SuppressWarnings("unchecked")
+  static Set<Integer> sqlInfoIds(SqlInfoBuilder builder) {
+    try {
+      java.lang.reflect.Field providers =
+          SqlInfoBuilder.class.getDeclaredField("providers");
+      providers.setAccessible(true);
+      return new HashSet<>(((Map<Integer, ?>) providers.get(builder)).keySet());
+    } catch (ReflectiveOperationException | RuntimeException e) {
+      LOG.warn("Cannot read the SqlInfo ids of Arrow's SqlInfoBuilder ({}): requests for "
+          + "ids without a value fail", e.toString());
+      return null;
+    }
+  }
+
+  /**
+   * PollFlightInfo (e.g. ADBC incremental execution): GetFlightInfo returns as soon as
+   * the statement is planned, so the first poll is already final. The statement runs
+   * once, as with GetFlightInfo, and the answer has no descriptor to poll again
+   * ("complete") and progress 1.0. (Arrow's default does the same without progress.)
+   */
+  @Override
+  public PollInfo pollFlightInfo(CallContext context, FlightDescriptor descriptor) {
+    return new PollInfo(getFlightInfo(context, descriptor), null, 1.0, null);
   }
 
   // --------------------------------------------------------------------- statements
@@ -203,16 +258,6 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     String user = context.peerIdentity();
     return register(user, start(user, clientState(context), command.getQuery(),
         context::isCancelled), descriptor);
-  }
-
-  /**
-   * True if the caller is a gRPC Java client, such as the Arrow Flight SQL JDBC driver
-   * (ADBC is grpc-go, pyarrow grpc-c++).
-   */
-  private static boolean isJavaClient(CallContext context) {
-    ClientTokenMiddleware call = context.getMiddleware(ClientTokenMiddleware.KEY);
-    return call != null && call.userAgent != null
-        && call.userAgent.startsWith("grpc-java");
   }
 
   /** The session state of the calling client; null if it has none (no bearer token). */
@@ -440,14 +485,20 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       // (MBs each) never come as fetchRows rows at once onto the JVM heap; the next
       // fetch is sized from the first page (narrow rows: back to fetchRows)
       int maxRows = Math.min(fetchRows_, FIRST_FETCH_ROWS);
+      // the client went away, or cancelled the statement with CancelFlightInfo
+      BooleanSupplier stop = () -> listener.isCancelled() || q.isCancelRequested();
       while (!complete) {
-        if (listener.isCancelled()) {
+        if (stop.getAsBoolean()) {
           LOG.info("Flight SQL stream {} of {} cancelled by the client", q.id, q.owner);
           q.session.cancel(q.operation);
+          if (!listener.isCancelled()) {
+            listener.error(CallStatus.CANCELLED
+                .withDescription("Statement cancelled (CancelFlightInfo)")
+                .toRuntimeException());
+          }
           return;
         }
-        TFetchResultsResp fetch =
-            q.session.fetch(q.operation, maxRows, listener::isCancelled);
+        TFetchResultsResp fetch = q.session.fetch(q.operation, maxRows, stop);
         TRowSet rowSet = fetch.getResults();
         int rows = HiveRowSetConverter.rowCount(rowSet);
         // wide rows: the page goes out as several batches of about batchBytes_
@@ -541,23 +592,30 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     };
   }
 
-  /** Cancels a statement whose ticket has not been fetched yet. */
+  /**
+   * Cancels a statement: one not fetched yet right away (CANCELLED), one being streamed
+   * by its DoGet at its next check, within fetch_rows_timeout_ms (CANCELLING; the stream
+   * ends with CANCELLED).
+   */
   @Override
   public void cancelFlightInfo(CancelFlightInfoRequest request, CallContext context,
       StreamListener<CancelStatus> listener) {
     try {
-      QueryRegistry.Query q = null;
+      QueryRegistry.CancelResult result = QueryRegistry.CancelResult.NOT_FOUND;
       for (FlightEndpoint endpoint : request.getInfo().getEndpoints()) {
         String id = ticketId(endpoint.getTicket());
-        if (id != null) q = queries_.take(id, context.peerIdentity());
-        if (q != null) break;
+        if (id != null) result = queries_.cancel(id, context.peerIdentity());
+        if (result != QueryRegistry.CancelResult.NOT_FOUND) break;
       }
-      if (q == null) {
-        listener.onNext(CancelStatus.NOT_CANCELLABLE);
-      } else {
-        if (q.session != null && q.operation != null) q.session.cancel(q.operation);
-        queries_.finish(q);
-        listener.onNext(CancelStatus.CANCELLED);
+      switch (result) {
+        case CANCELLED:
+          listener.onNext(CancelStatus.CANCELLED);
+          break;
+        case CANCELLING:
+          listener.onNext(CancelStatus.CANCELLING);
+          break;
+        default:
+          listener.onNext(CancelStatus.NOT_CANCELLABLE);
       }
       listener.onCompleted();
     } catch (RuntimeException e) {
@@ -631,8 +689,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     PreparedRegistry.Pending pending = p.takePending();
     StartedStatement started;
     long now = System.currentTimeMillis();
-    switch (PreparedRegistry.nextExecution(pending, p.isQuery, isJavaClient(context),
-        now)) {
+    switch (PreparedRegistry.nextExecution(pending)) {
       case USE_CACHED: {
         ClientStates.State state = clientState(context);
         if (state != null && state.version() != p.stateVersion) {
@@ -645,8 +702,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         break;
       }
       case EMPTY_RESULT:
-        // the JDBC driver's result request for an update that just ran through DoPut
-        // (or a statement that ran when it was prepared): empty result, not run again
+        // a statement that ran when it was prepared: empty result, not run again
         LOG.info("Flight SQL prepared statement of {} not run again: it ran {} ms ago "
             + "({})", p.owner, now - pending.atMs, pending.kind);
         started = new StartedStatement(null, null, EMPTY_SCHEMA);
@@ -685,7 +741,6 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
           discard(sessions_, pending.cached);
           rows = runUpdate(p.owner, clientState(context), p.sql, context::isCancelled);
         }
-        p.setPending(PreparedRegistry.Pending.updateRan(System.currentTimeMillis()));
         sendUpdateCount(ackStream, rows);
       } catch (LoopbackException | RuntimeException e) {
         ackStream.onError(flightError(e));
@@ -721,15 +776,16 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
 
   // ----------------------------------------------------------------------- metadata
 
-  /** Collects metadata rows on the caller's loopback session. */
+  /** Runs a metadata request on the caller's loopback session, row by row. */
   @FunctionalInterface
   private interface Collector {
-    List<Map<String, Object>> collect(LoopbackSession session, BufferAllocator allocator)
-        throws LoopbackException;
+    void collect(LoopbackSession session, BufferAllocator allocator,
+        BooleanSupplier cancelled, LoopbackSession.RowSink sink) throws LoopbackException;
   }
 
   private static Collector hs2(LoopbackSession.MetadataCall call, int fetchRows) {
-    return (session, allocator) -> session.metadata(call, allocator, fetchRows);
+    return (session, allocator, cancelled, sink) ->
+        session.metadata(call, allocator, fetchRows, cancelled, sink);
   }
 
   /** Impala has no catalogs: only no catalog or "" matches. */
@@ -743,41 +799,91 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         new FlightEndpoint(new Ticket(descriptor.getCommand()))), -1, -1);
   }
 
+  /** Rows of a metadata batch (catalogs are usually far smaller than one batch). */
+  static final int METADATA_BATCH_ROWS = 1024;
+
   /**
-   * Runs 'rows' (and 'columns' for table schemas, may be null) as the caller and sends
-   * the result as one batch of 'schema'. 'rows' null: empty result without HS2.
+   * Runs 'rows' (and first 'columns' for table schemas, may be null) as the caller and
+   * streams the result in batches of METADATA_BATCH_ROWS rows of 'schema', as they come
+   * from HS2; stops when the client cancels. 'rows' null: empty result without HS2.
    */
   private void streamMetadata(CallContext context, ServerStreamListener listener,
       Schema schema, FlightMetadata.Sources sources, Collector rows, Collector columns) {
+    BackpressureStrategy backpressure =
+        new BackpressureStrategy.CallbackBackpressureStrategy();
+    backpressure.register(listener);
     try (BufferAllocator child =
-             allocator_.newChildAllocator("flight-sql-metadata", 0, Long.MAX_VALUE)) {
-      List<Map<String, Object>> result = Collections.emptyList();
-      Map<String, byte[]> tableSchemas = Collections.emptyMap();
+             allocator_.newChildAllocator("flight-sql-metadata", 0, Long.MAX_VALUE);
+         VectorSchemaRoot root = VectorSchemaRoot.create(schema, child)) {
+      listener.start(root);
       if (rows != null) {
-        Object[] collected = onSession(context.peerIdentity(), clientState(context), true,
-            session -> {
-              List<Map<String, Object>> r = rows.collect(session, child);
-              Map<String, byte[]> t = columns != null && !r.isEmpty()
-                  ? FlightMetadata.tableSchemas(columns.collect(session, child))
-                  : Collections.<String, byte[]>emptyMap();
-              sessions_.release(session);
-              return new Object[] {r, t};
-            });
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> r = (List<Map<String, Object>>) collected[0];
-        @SuppressWarnings("unchecked")
-        Map<String, byte[]> t = (Map<String, byte[]>) collected[1];
-        result = r;
-        tableSchemas = t;
+        onSession(context.peerIdentity(), clientState(context), true, session -> {
+          Map<String, byte[]> tableSchemas = Collections.emptyMap();
+          if (columns != null) {
+            FlightMetadata.TableSchemas t = new FlightMetadata.TableSchemas();
+            columns.collect(session, child, listener::isCancelled, t::add);
+            tableSchemas = t.build();
+          }
+          MetadataBatches batches =
+              new MetadataBatches(root, listener, backpressure, sources, tableSchemas);
+          try {
+            rows.collect(session, child, listener::isCancelled, batches::add);
+          } catch (LoopbackSession.SessionExpiredException e) {
+            // rows were sent already: not repeated on a new session
+            if (batches.sent) throw new LoopbackException(e.getMessage(), true, e);
+            throw e;
+          }
+          batches.flush();
+          sessions_.release(session);
+          return null;
+        });
       }
-      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, child)) {
-        listener.start(root);
-        FlightMetadata.fill(root, result, sources, tableSchemas);
-        if (!result.isEmpty()) listener.putNext();
-        listener.completed();
-      }
+      if (!listener.isCancelled()) listener.completed();
     } catch (LoopbackException | RuntimeException e) {
-      listener.error(flightError(e));
+      if (!listener.isCancelled()) listener.error(flightError(e));
+    }
+  }
+
+  /** Metadata rows on their way to the client, METADATA_BATCH_ROWS at a time. */
+  private final class MetadataBatches {
+    private final VectorSchemaRoot root_;
+    private final ServerStreamListener listener_;
+    private final BackpressureStrategy backpressure_;
+    private final FlightMetadata.Sources sources_;
+    private final Map<String, byte[]> tableSchemas_;
+    private final List<Map<String, Object>> pending_ = new ArrayList<>();
+    boolean sent;
+
+    MetadataBatches(VectorSchemaRoot root, ServerStreamListener listener,
+        BackpressureStrategy backpressure, FlightMetadata.Sources sources,
+        Map<String, byte[]> tableSchemas) {
+      root_ = root;
+      listener_ = listener;
+      backpressure_ = backpressure;
+      sources_ = sources;
+      tableSchemas_ = tableSchemas;
+    }
+
+    void add(Map<String, Object> row) {
+      pending_.add(row);
+      if (pending_.size() >= METADATA_BATCH_ROWS) flush();
+    }
+
+    /** Sends the pending rows; throws if the client is gone or too slow. */
+    void flush() {
+      if (pending_.isEmpty()) return;
+      FlightMetadata.fill(root_, pending_, sources_, tableSchemas_);
+      pending_.clear();
+      BackpressureStrategy.WaitResult wait = backpressure_.waitForListener(clientWaitMs_);
+      if (wait != BackpressureStrategy.WaitResult.READY) {
+        throw (wait == BackpressureStrategy.WaitResult.TIMEOUT
+            ? CallStatus.TIMED_OUT.withDescription("The client did not read the "
+                + "metadata for " + clientWaitMs_ / 1000 + " s")
+            : CallStatus.CANCELLED.withDescription("Metadata stream stopped (" + wait
+                + ")")).toRuntimeException();
+      }
+      listener_.putNext();
+      sent = true;
     }
   }
 
@@ -928,17 +1034,15 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   public void getStreamTypeInfo(CommandGetXdbcTypeInfo command, CallContext context,
       ServerStreamListener listener) {
     Collector all = hs2(LoopbackSession.typeInfo(), fetchRows_);
-    Collector rows = !command.hasDataType() ? all : (session, allocator) -> {
-      List<Map<String, Object>> filtered = new ArrayList<>();
-      for (Map<String, Object> row : all.collect(session, allocator)) {
-        Object type = row.get("data_type");
-        if (type instanceof Number
-            && ((Number) type).intValue() == command.getDataType()) {
-          filtered.add(row);
-        }
-      }
-      return filtered;
-    };
+    Collector rows = !command.hasDataType() ? all
+        : (session, allocator, cancelled, sink) -> all.collect(session, allocator,
+            cancelled, row -> {
+              Object type = row.get("data_type");
+              if (type instanceof Number
+                  && ((Number) type).intValue() == command.getDataType()) {
+                sink.accept(row);
+              }
+            });
     streamMetadata(context, listener, Schemas.GET_TYPE_INFO_SCHEMA,
         FlightMetadata.TYPE_INFO, rows, null);
   }

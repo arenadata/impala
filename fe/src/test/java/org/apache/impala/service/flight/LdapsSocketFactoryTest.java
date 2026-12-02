@@ -96,7 +96,8 @@ public class LdapsSocketFactoryTest {
     }
   }
 
-  private static SSLServerSocket tlsServer(File certPem, File keyPem) throws Exception {
+  /** A TLS server socket on a free port with the PEM certificate and PKCS#8 key. */
+  static SSLServerSocket tlsServer(File certPem, File keyPem) throws Exception {
     Certificate cert;
     try (InputStream in = Files.newInputStream(certPem.toPath())) {
       cert = CertificateFactory.getInstance("X.509").generateCertificate(in);

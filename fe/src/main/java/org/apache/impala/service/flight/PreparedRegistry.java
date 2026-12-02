@@ -103,20 +103,19 @@ final class PreparedRegistry implements AutoCloseable {
   /** Pending work of a prepared statement; taken (and reset to NONE) by an execution. */
   static final class Pending {
     /**
-     * CACHED: a query started at prepare time; UPDATE_RAN: an update just ran through
-     * DoPut; RAN_AT_PREPARE: a statement taken for a query turned out to have no result
-     * set, so it already ran when it was prepared.
+     * CACHED: a query started at prepare time; RAN_AT_PREPARE: a statement taken for a
+     * query turned out to have no result set, so it already ran when it was prepared.
      */
-    enum Kind { NONE, CACHED, UPDATE_RAN, RAN_AT_PREPARE }
+    enum Kind { NONE, CACHED, RAN_AT_PREPARE }
 
     static final Pending NONE = new Pending(Kind.NONE, null, 0, -1);
 
     final Kind kind;
     /** The result started at prepare time (CACHED), else null. */
     final StartedStatement cached;
-    /** When the result was started, the update ran or the statement was prepared. */
+    /** When the result was started or the statement was prepared. */
     final long atMs;
-    /** RAN_AT_PREPARE: rows the statement modified (-1: unknown). */
+    /** RAN_AT_PREPARE: rows the statement modified (-1: unknown, DDL). */
     final long updateCount;
 
     private Pending(Kind kind, StartedStatement cached, long atMs, long updateCount) {
@@ -130,10 +129,6 @@ final class PreparedRegistry implements AutoCloseable {
       return new Pending(Kind.CACHED, cached, atMs, -1);
     }
 
-    static Pending updateRan(long atMs) {
-      return new Pending(Kind.UPDATE_RAN, null, atMs, -1);
-    }
-
     static Pending ranAtPrepare(long updateCount, long atMs) {
       return new Pending(Kind.RAN_AT_PREPARE, null, atMs, updateCount);
     }
@@ -143,26 +138,20 @@ final class PreparedRegistry implements AutoCloseable {
   enum Execution { USE_CACHED, EMPTY_RESULT, RUN }
 
   /**
-   * The Arrow Flight SQL JDBC driver (DBeaver; 19.x) runs an update with DoPut and then
-   * also asks for its result with GetFlightInfo, right away, in the same execute(). That
-   * request must not run the statement again (DDL would fail, DML would be applied
-   * twice). The protocol does not mark it, so only a GetFlightInfo from a gRPC Java
-   * client within this window after the update gets an empty result; any other
-   * execution runs the statement (ADBC executing an update twice inserts twice).
+   * The first execution uses what the prepare left: the started query, or the empty
+   * result of a statement that already ran then. Every other execution runs the
+   * statement, also after an update through DoPut: the Arrow Flight SQL JDBC driver asks
+   * for no result after an update count other than -1 (Avatica's executeQueryInternal),
+   * and this endpoint never reports -1 (ImpalaFlightJdbcDriverTest checks that each
+   * statement reaches HS2 once).
    */
-  static final long UPDATE_RESULT_WINDOW_MS = 2_000;
-
-  static Execution nextExecution(Pending pending, boolean isQuery, boolean javaClient,
-      long nowMs) {
+  static Execution nextExecution(Pending pending) {
     switch (pending.kind) {
       case CACHED:
         return Execution.USE_CACHED;
       case RAN_AT_PREPARE:
         // it already ran: its (empty) result, not a second run
         return Execution.EMPTY_RESULT;
-      case UPDATE_RAN:
-        return !isQuery && javaClient && nowMs - pending.atMs <= UPDATE_RESULT_WINDOW_MS
-            ? Execution.EMPTY_RESULT : Execution.RUN;
       default:
         return Execution.RUN;
     }

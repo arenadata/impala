@@ -50,6 +50,8 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
   private final PreparedRegistry prepared_;
   private final FlightServer server_;
   private final boolean tls_;
+  /** The user the loopback probe opens a session for. */
+  private final String probeUser_;
 
   /**
    * Starts the endpoint when --flight_sql_port is set. Never throws: impalad keeps
@@ -64,9 +66,11 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
       instance_ = start(config);
       Runtime.getRuntime().addShutdownHook(
           new Thread(ImpalaFlightSqlServer::stopRunning, "flight-sql-shutdown"));
-      LOG.info("Flight SQL endpoint listening on {}:{} ({}, authentication: {})",
-          config.bindHost, instance_.getPort(), instance_.tls_ ? "TLS" : "plaintext",
-          config.authMethods);
+      LOG.info("Flight SQL endpoint listening on {}:{} ({}, authentication: {}, bearer "
+          + "tokens valid {} min after last use, at most {})", config.bindHost,
+          instance_.getPort(), instance_.tls_ ? "TLS" : "plaintext", config.authMethods,
+          config.tokenTtlMinutes, config.maxTokens);
+      startProbe(instance_.sessions_, instance_.probeUser_);
       if (config.authMethods.trim().equalsIgnoreCase("none")) {
         LOG.warn("Flight SQL endpoint has NO AUTHENTICATION ({}=none): any client can "
             + "run statements as any user, impala included. Test clusters only.",
@@ -82,6 +86,70 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
     } catch (Throwable e) {
       LOG.error("Failed to start the Flight SQL endpoint on port " + config.port, e);
     }
+  }
+
+  /** How long the probe waits for HS2 to accept connections after impalad starts. */
+  static final long PROBE_TIMEOUT_MS = 10 * 60_000L;
+  static final long PROBE_RETRY_MS = 5_000L;
+
+  /**
+   * Checks the HS2 loopback in the background (HS2 is not listening yet when the
+   * endpoint starts): opens one session as 'user' the way statements do, and logs an
+   * error if that fails, e.g. impalad may not delegate (--authorized_proxy_user_config)
+   * or does not trust HS2's certificate. The endpoint keeps running either way.
+   */
+  private static void startProbe(LoopbackSessions sessions, String user) {
+    Thread t = new Thread(() -> {
+      try {
+        LoopbackException e = probe(sessions::openUnpooled, user, PROBE_RETRY_MS,
+            PROBE_TIMEOUT_MS);
+        if (e == null) {
+          LOG.info("Flight SQL HS2 loopback works (session opened for {})", user);
+        } else {
+          LOG.error(probeError(e, user), e);
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, "flight-sql-loopback-probe");
+    t.setDaemon(true);
+    t.start();
+  }
+
+  /**
+   * Opens and closes one session of 'user' with 'opener'; null if that works, else the
+   * error. Connection failures (HS2 not listening yet) are retried every 'retryMs' for
+   * at most 'timeoutMs'; errors HS2 reports are final.
+   */
+  static LoopbackException probe(LoopbackSessions.Opener opener, String user,
+      long retryMs, long timeoutMs) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + timeoutMs;
+    while (true) {
+      try {
+        opener.open(user).close();
+        return null;
+      } catch (LoopbackException e) {
+        if (!e.isBroken() || System.currentTimeMillis() + retryMs > deadline) return e;
+        Thread.sleep(retryMs);
+      }
+    }
+  }
+
+  /** The error to log for a failed probe. */
+  static String probeError(LoopbackException e, String user) {
+    String message = e.getMessage() == null ? e.toString() : e.getMessage();
+    StringBuilder sb = new StringBuilder("Flight SQL endpoint cannot run statements: "
+        + "its HS2 loopback session for ").append(user).append(" failed: ")
+        .append(message);
+    if (message.contains("not authorized to delegate")) {
+      sb.append(". Statements run as the Flight user through impala.doas.user: set "
+          + "--authorized_proxy_user_config so that impalad's principal may delegate "
+          + "to Flight users, e.g. impala=*");
+    } else if (e.isBroken()) {
+      sb.append(". Check that HS2 listens on --hs2_port and, with TLS, that its "
+          + "certificate is trusted and matches the host name");
+    }
+    return sb.toString();
   }
 
   /** The endpoint started by startIfConfigured(), or null. */
@@ -107,6 +175,7 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
 
   private ImpalaFlightSqlServer(FlightSqlConfig config) throws IOException {
     tls_ = config.tls();
+    probeUser_ = probeUser(config);
     File certificate = tls_
         ? requiredFile(config.sslCertificate, "--ssl_server_certificate") : null;
     File privateKey = tls_
@@ -135,7 +204,7 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
           allocator, location, new ImpalaFlightSqlProducer(impalaVersion(), sessions,
           queries, prepared, allocator, config.fetchRows, config.batchBytes,
           config.fetchBytes, config.clientWaitMs,
-          new ClientStates(config.tokenTtlMinutes)))
+          new ClientStates(config.tokenTtlMinutes, config.maxTokens)))
           .headerAuthenticator(authenticator)
           .middleware(ClientTokenMiddleware.KEY, new ClientTokenMiddleware.Factory());
       if (tls_) {
@@ -164,6 +233,15 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
         cause.addSuppressed(e);
       }
     }
+  }
+
+  /**
+   * The probe's user: impalad's own short name with Kerberos (the delegation check
+   * applies to it as to any user), else "impala".
+   */
+  static String probeUser(FlightSqlConfig config) {
+    String p = config.loopbackPrincipal.trim();
+    return p.isEmpty() ? "impala" : p.split("[/@]", 2)[0];
   }
 
   /** A file of the TLS pair: both or neither of the flags must be set. */

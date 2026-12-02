@@ -23,6 +23,7 @@ import java.util.Base64;
 import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.arrow.flight.CallHeaders;
 import org.apache.arrow.flight.CallStatus;
@@ -34,6 +35,7 @@ import org.apache.arrow.flight.auth2.GeneratedBearerTokenAuthenticator;
 import org.apache.hadoop.security.authentication.util.KerberosName;
 import org.apache.impala.authorization.User;
 import org.apache.impala.common.InternalException;
+import org.apache.impala.shaded.flight.com.google.common.cache.CacheBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,9 +60,10 @@ import com.google.common.base.Splitter;
  * {@code kerberos}, {@code ldap}, or {@code none} alone (no authentication: user from
  * the {@code x-user-name} header or "anonymous"; test clusters only, a warning is
  * logged). Without TLS the bearer token travels in clear text (a warning is logged;
- * LDAP needs --ldap_passwords_in_clear_ok). With no method the
- * endpoint does not
- * start. Every failure is reported as UNAUTHENTICATED.
+ * LDAP needs --ldap_passwords_in_clear_ok). With no method the endpoint does not start.
+ * Every failure is reported as UNAUTHENTICATED. At most
+ * {@link FlightSqlConfig#maxTokens} tokens are kept: past that the least recently used
+ * ones are dropped (their clients log in again).
  */
 public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   private static final Logger LOG =
@@ -81,11 +84,20 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
   /** The authenticator for the endpoint: this one wrapped for bearer tokens. */
   public static CallHeaderAuthenticator create(FlightSqlConfig config)
       throws IOException {
+    checkTokenSettings(config);
     ImpalaFlightAuthenticator auth = new ImpalaFlightAuthenticator(config);
     // with none too: the bearer token identifies the client for its session state
-    int ttl = config.tokenTtlMinutes;
-    Preconditions.checkArgument(ttl > 0, "token lifetime must be positive");
-    return new GeneratedBearerTokenAuthenticator(auth, ttl);
+    return new GeneratedBearerTokenAuthenticator(auth, CacheBuilder.newBuilder()
+        .expireAfterAccess(config.tokenTtlMinutes, TimeUnit.MINUTES)
+        .maximumSize(config.maxTokens));
+  }
+
+  /** Rejects a token lifetime or limit that is not positive, naming the flag. */
+  static void checkTokenSettings(FlightSqlConfig config) {
+    Preconditions.checkArgument(config.tokenTtlMinutes > 0, "%s must be positive: %s",
+        FlightSqlConfig.TOKEN_TTL_FLAG, config.tokenTtlMinutes);
+    Preconditions.checkArgument(config.maxTokens > 0, "%s must be positive: %s",
+        FlightSqlConfig.MAX_TOKENS_FLAG, config.maxTokens);
   }
 
   @VisibleForTesting

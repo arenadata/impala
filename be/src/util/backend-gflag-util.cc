@@ -135,6 +135,8 @@ DECLARE_string(injected_group_members_debug_only);
 DECLARE_int32(flight_sql_port);
 DECLARE_string(flight_sql_auth_methods);
 DECLARE_int64(flight_sql_memory_limit_bytes);
+DECLARE_int32(flight_sql_token_ttl_minutes);
+DECLARE_int64(flight_sql_max_tokens);
 DECLARE_int32(hs2_port);
 DECLARE_string(keytab_file);
 DECLARE_string(ssl_server_certificate);
@@ -519,6 +521,8 @@ Status PopulateThriftBackendGflags(TBackendGflags& cfg) {
   cfg.__set_flight_sql_port(FLAGS_flight_sql_port);
   cfg.__set_flight_sql_auth_methods(FLAGS_flight_sql_auth_methods);
   cfg.__set_flight_sql_memory_limit_bytes(FLAGS_flight_sql_memory_limit_bytes);
+  cfg.__set_flight_sql_token_ttl_minutes(FLAGS_flight_sql_token_ttl_minutes);
+  cfg.__set_flight_sql_max_tokens(FLAGS_flight_sql_max_tokens);
   cfg.__set_hs2_port(FLAGS_hs2_port);
   cfg.__set_keytab_file(FLAGS_keytab_file);
   cfg.__set_ssl_server_certificate(FLAGS_ssl_server_certificate);

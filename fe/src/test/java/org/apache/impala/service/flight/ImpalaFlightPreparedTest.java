@@ -157,20 +157,18 @@ public class ImpalaFlightPreparedTest {
   }
 
   /**
-   * The Arrow Flight SQL JDBC driver runs an update with DoPut and then also asks for its
-   * result with GetFlightInfo: the statement must run only once.
+   * Each execution of a prepared update runs it, through DoPut or GetFlightInfo (the
+   * JDBC driver sends no result request after an update; ImpalaFlightJdbcDriverTest).
    */
   @Test
-  public void testUpdateIsNotRunAgainForItsResult() throws Exception {
+  public void testEachExecutionOfAnUpdateRuns() throws Exception {
     hs2_.on("create table t (a int)");
     FlightSqlClient.PreparedStatement ps = sql_.prepare("create table t (a int)", ALICE);
     assertEquals(0, ps.executeUpdate(ALICE));
+    assertEquals(1, hs2_.statements.size());
     FlightInfo info = ps.execute(ALICE);
     assertEquals(0, info.getSchema().getFields().size());
     assertEquals(Collections.emptyList(), rows(info));
-    assertEquals(Collections.singletonList("create table t (a int)"), hs2_.statements);
-    // a plain execution later runs it again
-    ps.execute(ALICE);
     assertEquals(2, hs2_.statements.size());
     ps.close(ALICE);
   }
@@ -184,15 +182,13 @@ public class ImpalaFlightPreparedTest {
     assertEquals(0, ps.getResultSetSchema().getFields().size());
     assertTrue("nothing runs at prepare", hs2_.statements.isEmpty());
     assertEquals(1, ps.executeUpdate(ALICE));
-    // the JDBC driver's result request right after does not run it again
-    assertEquals(Collections.emptyList(), rows(ps.execute(ALICE)));
     assertEquals(Collections.singletonList(sql), hs2_.statements);
     ps.close(ALICE);
   }
 
   /**
-   * A statement taken for a query that has no result set ran at prepare time: its
-   * update and its result report that run, it is not run again.
+   * A statement taken for a query that has no result set ran at prepare time: its first
+   * execution (update or query) reports that run instead of running it again.
    */
   @Test
   public void testStatementWithoutResultSetRanAtPrepareRunsOnce() throws Exception {
@@ -202,13 +198,17 @@ public class ImpalaFlightPreparedTest {
     assertEquals(0, ps.getResultSetSchema().getFields().size());
     assertEquals(1, hs2_.statements.size());
     assertEquals(3, ps.executeUpdate(ALICE));
-    assertEquals(Collections.emptyList(), rows(ps.execute(ALICE)));
     assertEquals(1, hs2_.statements.size());
+    // a second execution runs it
+    assertEquals(Collections.emptyList(), rows(ps.execute(ALICE)));
+    assertEquals(2, hs2_.statements.size());
     ps.close(ALICE);
 
     FlightSqlClient.PreparedStatement other = sql_.prepare(sql, ALICE);
+    assertEquals(3, hs2_.statements.size());
+    // its first execution reports the run at prepare time
     assertEquals(Collections.emptyList(), rows(other.execute(ALICE)));
-    assertEquals(2, hs2_.statements.size());
+    assertEquals(3, hs2_.statements.size());
     other.close(ALICE);
   }
 
@@ -316,26 +316,14 @@ public class ImpalaFlightPreparedTest {
   @Test
   public void testNextExecutionRule() {
     long now = 1_000_000;
-    long window = PreparedRegistry.UPDATE_RESULT_WINDOW_MS;
     StartedStatement started = new StartedStatement(null, null, null);
     assertEquals(PreparedRegistry.Execution.USE_CACHED, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.cached(started, now), true, false, now));
+        PreparedRegistry.Pending.cached(started, now)));
+    // ran when it was prepared: not again for its first execution
+    assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
+        PreparedRegistry.Pending.ranAtPrepare(2, now)));
+    // anything else (also after an update through DoPut) runs
     assertEquals(PreparedRegistry.Execution.RUN,
-        PreparedRegistry.nextExecution(PreparedRegistry.Pending.NONE, false, true, now));
-    // ran when it was prepared: never again for its first execution
-    assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.ranAtPrepare(2, now - 10 * window), false, false, now));
-    // right after an update, from a Java client (the JDBC driver's result request): not
-    // run again
-    assertEquals(PreparedRegistry.Execution.EMPTY_RESULT, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now - window), false, true, now));
-    // the same from another client (ADBC executing the update again): runs
-    assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now), false, false, now));
-    // after the window, or a query: runs again
-    assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now - window - 1), false, true, now));
-    assertEquals(PreparedRegistry.Execution.RUN, PreparedRegistry.nextExecution(
-        PreparedRegistry.Pending.updateRan(now), true, true, now));
+        PreparedRegistry.nextExecution(PreparedRegistry.Pending.NONE));
   }
 }

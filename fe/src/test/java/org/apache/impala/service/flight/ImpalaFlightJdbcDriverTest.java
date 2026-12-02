@@ -307,6 +307,22 @@ public class ImpalaFlightJdbcDriverTest {
     assertEquals(before + 1, executions(FlightTestData.INSERT));
   }
 
+  /** DDL typed in DBeaver's SQL editor (prepared, execute()): runs once. */
+  @Test
+  public void testPreparedExecuteDdlRunsOnce() throws Exception {
+    long before = executions(FlightTestData.DDL);
+    try (Connection c = connect();
+         PreparedStatement p = c.prepareStatement(FlightTestData.DDL)) {
+      boolean resultSet = p.execute();
+      if (resultSet) {
+        try (ResultSet rs = p.getResultSet()) {
+          assertFalse(rs.next());
+        }
+      }
+    }
+    assertEquals(before + 1, executions(FlightTestData.DDL));
+  }
+
   /** No row count from HS2: reported as 0, as JDBC does for statements without one. */
   @Test
   public void testStatementWithoutRowCount() throws Exception {

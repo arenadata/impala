@@ -80,18 +80,22 @@ final class LoopbackSessions implements AutoCloseable {
     LoopbackLogin login = config.kerberos() ? new LoopbackLogin(config) : null;
     SSLSocketFactory tls = null;
     String trust = "";
-    if (config.ssl && !config.caCertificate.isEmpty()) {
+    if (config.ssl) {
       // a system CA bundle together with the JVM truststore (a private CA may be only
-      // in one of them); a CA from --ssl_client_ca_certificate alone
-      tls = TlsUtil.socketFactoryTrusting(new File(config.caCertificate),
-          "HS2 loopback CA (--ssl_client_ca_certificate or the system CA bundle)",
-          config.trustJvmToo);
-      trust = " trusting " + config.caCertificate
-          + (config.trustJvmToo ? " and the JVM truststore" : "");
-    } else if (config.ssl) {
-      // no CA file found: the JVM's default truststore
-      tls = (SSLSocketFactory) SSLSocketFactory.getDefault();
-      trust = " trusting the JVM truststore";
+      // in one of them), or a CA from --ssl_client_ca_certificate alone; and HS2's own
+      // certificate, which may be self-signed (no CA trusts it then)
+      List<File> pems = new ArrayList<>();
+      if (!config.caCertificate.isEmpty()) pems.add(new File(config.caCertificate));
+      if (!config.serverCertificate.isEmpty()) {
+        pems.add(new File(config.serverCertificate));
+      }
+      boolean jvm = config.trustJvmToo || config.caCertificate.isEmpty();
+      tls = pems.isEmpty() ? (SSLSocketFactory) SSLSocketFactory.getDefault()
+          : TlsUtil.socketFactoryTrusting(pems, "HS2 loopback TLS trust "
+              + "(--ssl_client_ca_certificate or the system CA bundle, and "
+              + "--ssl_server_certificate)", jvm);
+      trust = " trusting " + (pems.isEmpty() ? "" : pems + (jvm ? " and " : ""))
+          + (jvm ? "the JVM truststore" : "");
     }
     LOG.info("HS2 loopback: {}:{} ({}{}{}, {})", config.host, config.port,
         tls != null ? "TLS" : "plaintext", trust,
@@ -122,6 +126,11 @@ final class LoopbackSessions implements AutoCloseable {
     long period = Math.max(1000, Math.min(60000, idleTimeoutMs / 2));
     reaper_.scheduleWithFixedDelay(() -> reapIdle(System.currentTimeMillis()), period,
         period, TimeUnit.MILLISECONDS);
+  }
+
+  /** A new session of 'user' outside the pool (the caller closes it). */
+  LoopbackSession openUnpooled(String user) throws LoopbackException {
+    return opener_.open(user);
   }
 
   /** A session of 'user' for exclusive use; give it back with release(). */
