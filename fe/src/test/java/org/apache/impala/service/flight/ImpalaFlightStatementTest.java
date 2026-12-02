@@ -261,7 +261,7 @@ public class ImpalaFlightStatementTest {
          BufferAllocator allocator = new RootAllocator()) {
       ImpalaFlightSqlProducer producer = new ImpalaFlightSqlProducer("test", sessions,
           queries, prepared, allocator, 2, 8L << 20, 32L << 20, 200,
-          new ClientStates(60, 1000));
+          new ClientStates(3600, 1000));
       LoopbackSession session = sessions.borrow("alice");
       TOperationHandle op = session.execute("select id, name from t");
       String id = queries.register("alice", session, op,
@@ -701,7 +701,7 @@ public class ImpalaFlightStatementTest {
   /** Client session states are bounded like the bearer tokens. */
   @Test
   public void testClientStatesAreBounded() {
-    ClientStates states = new ClientStates(60, 2);
+    ClientStates states = new ClientStates(3600, 2);
     for (int i = 0; i < 10; i++) states.get("token-" + i).setDatabase("db" + i);
     assertTrue(String.valueOf(states.size()), states.size() <= 2);
   }

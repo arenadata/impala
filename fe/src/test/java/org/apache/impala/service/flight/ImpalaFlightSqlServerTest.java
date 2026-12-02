@@ -185,7 +185,7 @@ public class ImpalaFlightSqlServerTest {
     cfg.flight_sql_port = 21060;
     cfg.flight_sql_auth_methods = "";
     cfg.flight_sql_memory_limit_bytes = 1L << 30;
-    cfg.flight_sql_token_ttl_minutes = 30;
+    cfg.flight_sql_token_ttl_s = 1800;
     cfg.flight_sql_max_tokens = 500;
     cfg.principal = "impala/_HOST@EXAMPLE.COM";
     cfg.keytab_file = "/etc/impala.keytab";
@@ -202,7 +202,7 @@ public class ImpalaFlightSqlServerTest {
     FlightSqlConfig c = FlightSqlConfig.fromBackend(cfg);
     assertEquals(21060, c.port);
     assertEquals(1L << 30, c.memoryLimitBytes);
-    assertEquals(30, c.tokenTtlMinutes);
+    assertEquals(1800, c.tokenTtlSeconds);
     assertEquals(500, c.maxTokens);
     // as HS2: Kerberos only, LDAP is off for HS2
     assertEquals("kerberos", c.authMethods);
@@ -252,7 +252,7 @@ public class ImpalaFlightSqlServerTest {
     for (int bad : new int[] {0, -1}) {
       FlightSqlConfig conf = new FlightSqlConfig();
       conf.authMethods = "none";
-      conf.tokenTtlMinutes = bad;
+      conf.tokenTtlSeconds = bad;
       assertStartFails(conf, FlightSqlConfig.TOKEN_TTL_FLAG);
       conf = new FlightSqlConfig();
       conf.authMethods = "none";

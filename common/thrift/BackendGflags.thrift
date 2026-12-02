@@ -347,7 +347,7 @@ struct TBackendGflags {
 
   157: required bool ldap_passwords_in_clear_ok
 
-  158: required i32 flight_sql_token_ttl_minutes
+  158: required i32 flight_sql_token_ttl_s
 
   159: required i64 flight_sql_max_tokens
 }

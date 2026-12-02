@@ -53,7 +53,7 @@ import com.google.common.base.Splitter;
  *   auth_to_local rules, as for HiveServer2</li>
  *   <li>after either, the response carries {@code authorization: Bearer <token>}
  *   ({@link GeneratedBearerTokenAuthenticator}), valid on this coordinator for
- *   {@link FlightSqlConfig#tokenTtlMinutes} minutes after its last use; it also
+ *   {@link FlightSqlConfig#tokenTtlSeconds} seconds after its last use; it also
  *   identifies the client for its session state ({@link ClientStates})</li>
  * </ul>
  * --flight_sql_auth_methods (default: those of HS2) lists the enabled methods:
@@ -88,14 +88,14 @@ public class ImpalaFlightAuthenticator implements CallHeaderAuthenticator {
     ImpalaFlightAuthenticator auth = new ImpalaFlightAuthenticator(config);
     // with none too: the bearer token identifies the client for its session state
     return new GeneratedBearerTokenAuthenticator(auth, CacheBuilder.newBuilder()
-        .expireAfterAccess(config.tokenTtlMinutes, TimeUnit.MINUTES)
+        .expireAfterAccess(config.tokenTtlSeconds, TimeUnit.SECONDS)
         .maximumSize(config.maxTokens));
   }
 
   /** Rejects a token lifetime or limit that is not positive, naming the flag. */
   static void checkTokenSettings(FlightSqlConfig config) {
-    Preconditions.checkArgument(config.tokenTtlMinutes > 0, "%s must be positive: %s",
-        FlightSqlConfig.TOKEN_TTL_FLAG, config.tokenTtlMinutes);
+    Preconditions.checkArgument(config.tokenTtlSeconds > 0, "%s must be positive: %s",
+        FlightSqlConfig.TOKEN_TTL_FLAG, config.tokenTtlSeconds);
     Preconditions.checkArgument(config.maxTokens > 0, "%s must be positive: %s",
         FlightSqlConfig.MAX_TOKENS_FLAG, config.maxTokens);
   }
