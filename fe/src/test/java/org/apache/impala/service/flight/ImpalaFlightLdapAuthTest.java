@@ -182,6 +182,28 @@ public class ImpalaFlightLdapAuthTest {
     }
   }
 
+  /** --flight_sql_token_ttl_s: a token idle for longer is rejected. */
+  @Test
+  public void testTokenLifetime() throws Exception {
+    FlightSqlConfig conf = ldapConf(
+        "ldap://localhost:" + serverRule.getLdapServer().getPort());
+    conf.tokenTtlSeconds = 1;
+    try (ImpalaFlightSqlServer server = ImpalaFlightSqlServer.start(conf);
+         FlightClient client = FlightClient.builder(allocator_,
+             Location.forGrpcInsecure("127.0.0.1", server.getPort())).build();
+         FlightSqlClient sql = new FlightSqlClient(client)) {
+      CredentialCallOption token = client.authenticateBasicToken(USER, PASSWORD).get();
+      assertEquals("Impala", serverName(sql, token));
+      Thread.sleep(2500);
+      try {
+        serverName(sql, token);
+        fail("expected UNAUTHENTICATED for an expired token");
+      } catch (FlightRuntimeException e) {
+        assertEquals(FlightStatusCode.UNAUTHENTICATED, e.status().code());
+      }
+    }
+  }
+
   @Test
   public void testDirectoryDown() throws Exception {
     try (ImpalaFlightSqlServer server =

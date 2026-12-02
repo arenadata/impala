@@ -67,9 +67,9 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
       Runtime.getRuntime().addShutdownHook(
           new Thread(ImpalaFlightSqlServer::stopRunning, "flight-sql-shutdown"));
       LOG.info("Flight SQL endpoint listening on {}:{} ({}, authentication: {}, bearer "
-          + "tokens valid {} min after last use, at most {})", config.bindHost,
+          + "tokens valid {} s after last use, at most {})", config.bindHost,
           instance_.getPort(), instance_.tls_ ? "TLS" : "plaintext", config.authMethods,
-          config.tokenTtlMinutes, config.maxTokens);
+          config.tokenTtlSeconds, config.maxTokens);
       startProbe(instance_.sessions_, instance_.probeUser_);
       if (config.authMethods.trim().equalsIgnoreCase("none")) {
         LOG.warn("Flight SQL endpoint has NO AUTHENTICATION ({}=none): any client can "
@@ -204,7 +204,7 @@ public class ImpalaFlightSqlServer implements AutoCloseable {
           allocator, location, new ImpalaFlightSqlProducer(impalaVersion(), sessions,
           queries, prepared, allocator, config.fetchRows, config.batchBytes,
           config.fetchBytes, config.clientWaitMs,
-          new ClientStates(config.tokenTtlMinutes, config.maxTokens)))
+          new ClientStates(config.tokenTtlSeconds, config.maxTokens)))
           .headerAuthenticator(authenticator)
           .middleware(ClientTokenMiddleware.KEY, new ClientTokenMiddleware.Factory());
       if (tls_) {

@@ -38,8 +38,8 @@ import com.google.common.base.Strings;
  *   LDAP needs TLS unless --ldap_passwords_in_clear_ok; Kerberos without TLS and
  *   {@code none} (no authentication) start with a warning: test clusters only</li>
  *   <li>{@value #MEMORY_LIMIT_FLAG}: limit of the Arrow allocator</li>
- *   <li>{@value #TOKEN_TTL_FLAG}: minutes a bearer token (and its client's USE / SET
- *   state) stays valid after its last use (default 120)</li>
+ *   <li>{@value #TOKEN_TTL_FLAG}: seconds a bearer token (and its client's USE / SET
+ *   state) stays valid after its last use (default 7200)</li>
  *   <li>{@value #MAX_TOKENS_FLAG}: most tokens (and client states) kept; past that the
  *   least recently used are dropped (default 100000)</li>
  *   <li>TLS: --ssl_server_certificate and --ssl_private_key (TLS on when set)</li>
@@ -58,7 +58,7 @@ public final class FlightSqlConfig {
   public static final String PORT_FLAG = "--flight_sql_port";
   public static final String AUTH_METHODS_FLAG = "--flight_sql_auth_methods";
   public static final String MEMORY_LIMIT_FLAG = "--flight_sql_memory_limit_bytes";
-  public static final String TOKEN_TTL_FLAG = "--flight_sql_token_ttl_minutes";
+  public static final String TOKEN_TTL_FLAG = "--flight_sql_token_ttl_s";
   public static final String MAX_TOKENS_FLAG = "--flight_sql_max_tokens";
 
   /** System CA bundles: Debian / Ubuntu, RHEL family (incl. Alt), SUSE. */
@@ -108,8 +108,8 @@ public final class FlightSqlConfig {
   // authentication
   /** Comma-separated kerberos, ldap; or none alone (test clusters only). */
   String authMethods = "";
-  /** Bearer token (and client state) lifetime after its last use. */
-  int tokenTtlMinutes = 120;
+  /** Bearer token (and client state) lifetime after its last use, in seconds. */
+  int tokenTtlSeconds = 7200;
   /**
    * Bearer tokens (and client states) kept. Arrow issues a new token for every call that
    * logs in instead of sending its token, so without a limit a client doing that grows
@@ -165,7 +165,7 @@ public final class FlightSqlConfig {
     c.hostname = cfg.hostname;
     c.port = cfg.flight_sql_port;
     c.memoryLimitBytes = cfg.flight_sql_memory_limit_bytes;
-    c.tokenTtlMinutes = cfg.flight_sql_token_ttl_minutes;
+    c.tokenTtlSeconds = cfg.flight_sql_token_ttl_s;
     c.maxTokens = cfg.flight_sql_max_tokens;
     String principal = Strings.nullToEmpty(cfg.principal).trim();
     String keytab = Strings.nullToEmpty(cfg.keytab_file).trim();
