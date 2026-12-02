@@ -17,6 +17,8 @@
 
 #include "exec/iceberg-merge-node.h"
 
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/status.h"
@@ -33,6 +35,7 @@
 #include "runtime/runtime-state.h"
 #include "runtime/tuple-row.h"
 #include "runtime/tuple.h"
+#include "udf/udf.h"
 #include "util/debug-util.h"
 #include "util/runtime-profile-counters.h"
 
@@ -142,6 +145,7 @@ Status IcebergMergeNode::Prepare(RuntimeState* state) {
   for (auto* merge_case : all_cases_) {
     RETURN_IF_ERROR(merge_case->Prepare(state, *this));
   }
+  DCHECK_EQ(position_meta_evaluators_.size(), 2);
 
   return Status::OK();
 }
@@ -181,6 +185,10 @@ Status IcebergMergeNode::GetNext(RuntimeState* state, RowBatch* row_batch, bool*
         ReachedLimit() || (child_row_idx_ == child_row_batch_->num_rows() && child_eos_);
     if (*eos || child_row_idx_ == child_row_batch_->num_rows()) {
       child_row_idx_ = 0;
+      // The file path view points into the child batch. Copy it before Reset()
+      // reuses that memory.
+      previous_row_file_path_materialized_ = std::string(previous_row_file_path_);
+      previous_row_file_path_ = previous_row_file_path_materialized_;
       child_row_batch_->Reset();
     }
   } while (!*eos && !row_batch->AtCapacity());
@@ -196,7 +204,7 @@ Status IcebergMergeNode::EvaluateCases(RowBatch* output_batch) {
       return Status(
           "Duplicate row found: one target table row matched more than one source row");
     }
-    previous_row_target_tuple_ = row->GetTuple(target_tuple_idx_);
+    SavePreviousRow(row);
 
     auto row_present = row_present_evaluator_->GetTinyIntVal(row).val;
     IcebergMergeCase* selected_case = nullptr;
@@ -273,9 +281,32 @@ void IcebergMergeNode::AddRow(
 }
 
 bool IcebergMergeNode::IsDuplicateRow(TupleRow* actual_row) {
-  if (previous_row_target_tuple_ == nullptr) { return false; }
-  auto actual_row_target_tuple = actual_row->GetTuple(target_tuple_idx_);
-  return previous_row_target_tuple_ == actual_row_target_tuple;
+  if (previous_row_target_tuple_ == nullptr) return false;
+  if (previous_row_target_tuple_ != actual_row->GetTuple(target_tuple_idx_)) {
+    return false;
+  }
+  // A reused row-batch slot can make the tuple pointer match a different target
+  // row. Confirm with the file path and position (IMPALA-13932).
+  if (position_meta_evaluators_[1]->GetBigIntVal(actual_row).val
+      != previous_row_file_pos_) {
+    return false;
+  }
+  impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
+  if (path.is_null) return previous_row_file_path_.empty();
+  return std::string_view(reinterpret_cast<const char*>(path.ptr), path.len)
+      == previous_row_file_path_;
+}
+
+void IcebergMergeNode::SavePreviousRow(TupleRow* actual_row) {
+  previous_row_target_tuple_ = actual_row->GetTuple(target_tuple_idx_);
+  impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
+  previous_row_file_pos_ = position_meta_evaluators_[1]->GetBigIntVal(actual_row).val;
+  if (path.is_null) {
+    previous_row_file_path_ = std::string_view();
+    return;
+  }
+  previous_row_file_path_ =
+      std::string_view(reinterpret_cast<const char*>(path.ptr), path.len);
 }
 
 Status IcebergMergeNode::Reset(RuntimeState* state, RowBatch* row_batch) {
@@ -283,6 +314,9 @@ Status IcebergMergeNode::Reset(RuntimeState* state, RowBatch* row_batch) {
   child_row_idx_ = 0;
   child_eos_ = false;
   previous_row_target_tuple_ = nullptr;
+  previous_row_file_path_ = {};
+  previous_row_file_path_materialized_.clear();
+  previous_row_file_pos_ = -1;
   return ExecNode::Reset(state, row_batch);
 }
 

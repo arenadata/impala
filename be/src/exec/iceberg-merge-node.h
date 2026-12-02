@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "exec/exec-node.h"
@@ -110,6 +112,7 @@ class IcebergMergeNode : public ExecNode {
   void AddRow(RowBatch* output_batch, IcebergMergeCase* merge_case, TupleRow* row);
   bool CheckCase(const IcebergMergeCase * merge_case, TupleRow* row);
   bool IsDuplicateRow(TupleRow* actual_row);
+  void SavePreviousRow(TupleRow* actual_row);
 
   std::vector<IcebergMergeCase*> matched_cases_;
   std::vector<IcebergMergeCase*> not_matched_by_target_cases_;
@@ -125,8 +128,14 @@ class IcebergMergeNode : public ExecNode {
   std::vector<ScalarExprEvaluator*> partition_meta_evaluators_;
   ScalarExprEvaluator* row_present_evaluator_;
 
-  /// Pointer to the last processed tuple from target table, used for duplicate filtering
+  /// Pointer to the last processed tuple from the target table, used for duplicate
+  /// filtering. The pointer value is saved, not a TupleRow*, so it stays meaningful
+  /// after the child batch is reset.
   Tuple* previous_row_target_tuple_ = nullptr;
+  int64_t previous_row_file_pos_ = -1;
+  /// Points into the child batch until it is reset, then into the materialized copy.
+  std::string_view previous_row_file_path_;
+  std::string previous_row_file_path_materialized_;
 
   /// Index of the merge action tuple in the row descriptor
   int merge_action_tuple_idx_ = -1;

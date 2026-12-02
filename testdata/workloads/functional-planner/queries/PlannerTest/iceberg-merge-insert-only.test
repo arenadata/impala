@@ -10,7 +10,7 @@ WARNING: The following tables are missing relevant table and/or column statistic
 functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
-CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s,
+CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
 source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
@@ -63,7 +63,7 @@ WARNING: The following tables are missing relevant table and/or column statistic
 functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
-CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s,
+CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
 source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
@@ -138,7 +138,7 @@ WARNING: The following tables are missing relevant table and/or column statistic
 functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
-CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s,
+CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
 source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
@@ -199,7 +199,7 @@ WARNING: The following tables are missing relevant table and/or column statistic
 functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
-CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s,
+CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
 source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 

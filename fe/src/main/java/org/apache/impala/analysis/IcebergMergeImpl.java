@@ -335,21 +335,14 @@ public class IcebergMergeImpl implements MergeImpl {
               VirtualColumn.ICEBERG_PARTITION_SERIALIZED.getName())));
     }
 
-    List<Expr> positionMetaExpressions;
-
-    if (mergeStmt_.hasOnlyInsertCases() && icebergTable_.getContentFileStore()
-        .getDataFilesWithDeletes().isEmpty()) {
-      positionMetaExpressions = Collections.emptyList();
-    } else {
-      // DELETE/UPDATE cases require position information to write delete files
-      positionMetaExpressions = ImmutableList.of(
-          new SlotRef(
-              ImmutableList.of(targetTableRef_.getUniqueAlias(),
-                  VirtualColumn.INPUT_FILE_NAME.getName())),
-          new SlotRef(
-              ImmutableList.of(targetTableRef_.getUniqueAlias(),
-                  VirtualColumn.FILE_POSITION.getName())));
-    }
+    // Needed by the MERGE node's duplicate check and by UPDATE/DELETE cases.
+    // Insert-only statements project them too, so a reused row-batch slot cannot
+    // be mistaken for the same target row (IMPALA-13932).
+    List<Expr> positionMetaExpressions = ImmutableList.of(
+        new SlotRef(ImmutableList.of(targetTableRef_.getUniqueAlias(),
+            VirtualColumn.INPUT_FILE_NAME.getName())),
+        new SlotRef(ImmutableList.of(targetTableRef_.getUniqueAlias(),
+            VirtualColumn.FILE_POSITION.getName())));
 
     selectListItems.add(new SelectListItem(rowPresentExpression, ROW_PRESENT));
     selectListItems.addAll(
