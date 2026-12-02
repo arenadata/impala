@@ -23,7 +23,13 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -31,6 +37,7 @@ import java.util.Map;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.TableType;
 import org.apache.hadoop.hive.metastore.api.ColumnStatistics;
@@ -51,12 +58,14 @@ import org.apache.impala.catalog.ColumnStats;
 import org.apache.impala.catalog.Db;
 import org.apache.impala.catalog.HdfsFileFormat;
 import org.apache.impala.catalog.HdfsTable;
+import org.apache.impala.catalog.IcebergColumn;
 import org.apache.impala.catalog.IcebergTable;
 import org.apache.impala.catalog.IncompleteTable;
 import org.apache.impala.catalog.MetaStoreClientPool.MetaStoreClient;
 import org.apache.impala.catalog.Table;
 import org.apache.impala.catalog.Type;
 import org.apache.impala.catalog.iceberg.IcebergHiveCatalog;
+import org.apache.impala.catalog.iceberg.IcebergStatsFingerprint;
 import org.apache.impala.catalog.iceberg.IcebergTestTables;
 import org.apache.impala.common.FrontendFixture;
 import org.apache.impala.compat.MetastoreShim;
@@ -69,7 +78,10 @@ import org.apache.impala.thrift.TDdlExecRequest;
 import org.apache.impala.thrift.TDdlQueryOptions;
 import org.apache.impala.thrift.TDdlType;
 import org.apache.impala.util.IcebergSchemaConverter;
+import org.apache.impala.util.IcebergUtil.ComputeStatsSnapshotPropertyConverter;
 import org.apache.impala.util.NoOpEventSequence;
+
+import com.google.common.io.Resources;
 
 /**
  * Puts IcebergTestTables tables into the catalog of a FrontendFixture.
@@ -123,28 +135,23 @@ public class IcebergAnalysisFixture {
     return tbl;
   }
 
-  /**
-   * HMS parameters of statistics with snapshot ids 'ids' computed after every commit so
-   * far: NOOP of COMPUTE INCREMENTAL STATS needs the current snapshot to be older.
-   */
-  public static Map<String, String> computedAfterNow(String ids) {
-    Map<String, String> res = new HashMap<>();
-    res.put(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS, ids);
-    res.put(Table.TBL_PROP_LAST_COMPUTE_STATS_TIME,
-        Long.toString(System.currentTimeMillis() / 1000 + 1));
-    return res;
+  /** Models a completed HMS write for path B tests with synthetic column stats. */
+  public static IcebergTable publishMetricBases(IcebergTable table) {
+    Map<String, String> params = table.getMetaStoreTable().getParameters();
+    ComputeStatsSnapshotPropertyConverter.stringToMap(
+        params.get(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS)).forEach((field, base) -> {
+          IcebergColumn column = table.getColumnByIcebergFieldId(field);
+          if (column == null) return;
+          String digest = IcebergStatsFingerprint.of(base, column.getType(), column.getStats());
+          if (digest != null) params.put(IcebergStatsFingerprint.key(field), digest);
+        });
+    table.verifyMetricBases();
+    return table;
   }
 
-  /**
-   * Waits until the second of 'millis' is over, so that later commits and COMPUTE STATS,
-   * whose time has only seconds, are not in that second.
-   */
-  public static void awaitSecondAfter(long millis) throws InterruptedException {
-    long next = (millis / 1000 + 1) * 1000;
-    for (long now = System.currentTimeMillis(); now < next;
-         now = System.currentTimeMillis()) {
-      Thread.sleep(next - now);
-    }
+  public static void setLiveRowCount(IcebergTestTables t, long snapshotId, long rows) {
+    t.table().updateProperties()
+        .set(IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT, snapshotId + ":" + rows).commit();
   }
 
   public void registerPathA(IcebergTestTables t, Map<String, String> params)
@@ -342,7 +349,34 @@ public class IcebergAnalysisFixture {
     return tbl;
   }
 
+  private static boolean initializedLocks_;
+
+  /** JDO creates model tables in CI's embedded HMS, but standalone locks use SQL. */
+  private static synchronized void initializeEmbeddedLocks() throws Exception {
+    if (initializedLocks_) return;
+    HiveConf conf = new HiveConf(IcebergAnalysisFixture.class);
+    String url = conf.get("javax.jdo.option.ConnectionURL", "");
+    if (conf.get("hive.metastore.uris", "").isEmpty()
+        && url.startsWith("jdbc:derby:memory:")) {
+      try (Connection c = DriverManager.getConnection(url);
+           ResultSet tables = c.getMetaData().getTables(null, c.getSchema(), "HIVE_LOCKS",
+               null)) {
+        if (!tables.next()) {
+          URL ddl = Resources.getResource("iceberg-stats-locks.sql");
+          String script = Resources.toString(ddl, StandardCharsets.UTF_8);
+          try (Statement stmt = c.createStatement()) {
+            for (String command : script.replaceAll("(?m)^--.*$", "").split(";")) {
+              if (!command.trim().isEmpty()) stmt.execute(command);
+            }
+          }
+        }
+      }
+    }
+    initializedLocks_ = true;
+  }
+
   private void ensureHmsDb(IMetaStoreClient hms, String db) throws Exception {
+    initializeEmbeddedLocks();
     try {
       hms.getDatabase(db);
     } catch (NoSuchObjectException e) {

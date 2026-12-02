@@ -34,11 +34,14 @@ import org.apache.iceberg.types.Types;
 import org.apache.impala.catalog.iceberg.PuffinFixtures;
 import org.apache.impala.thrift.TAlterTableUpdateStatsParams;
 import org.apache.impala.thrift.TColumnStats;
+import org.apache.impala.thrift.TDdlExecRequest;
+import org.apache.impala.thrift.TDdlType;
 import org.apache.impala.thrift.TIcebergNdvBase;
 import org.apache.impala.thrift.TIcebergPuffinStatsParams;
 import org.apache.impala.thrift.TIcebergStatsMode;
 import org.apache.impala.thrift.TTableName;
 import org.apache.impala.thrift.TTableStats;
+import org.apache.impala.thrift.TTruncateParams;
 
 /**
  * Schema, columns and builders of the statistics update requests shared by the
@@ -130,6 +133,15 @@ final class IcebergStatsOpFixture {
       p.putToTheta_sketches(fieldId(col), sketch(col));
     }
     return params;
+  }
+
+  static TDdlExecRequest truncate(TTableName table, boolean deleteStats) {
+    TTruncateParams params = new TTruncateParams(table, false);
+    params.setDelete_stats(deleteStats);
+    TDdlExecRequest req = new TDdlExecRequest();
+    req.setDdl_type(TDdlType.TRUNCATE_TABLE);
+    req.setTruncate_params(params);
+    return req;
   }
 
   static Map<Integer, Long> idsOf(List<String> cols, long snapshotId) {

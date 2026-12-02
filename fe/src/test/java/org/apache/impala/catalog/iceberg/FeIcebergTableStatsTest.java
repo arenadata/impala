@@ -19,6 +19,8 @@ package org.apache.impala.catalog.iceberg;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.junit.Assert.assertEquals;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -34,6 +36,7 @@ import org.apache.iceberg.types.Types;
 import org.apache.impala.analysis.IcebergAnalysisFixture;
 import org.apache.impala.catalog.Column;
 import org.apache.impala.catalog.FeIcebergTable;
+import org.apache.impala.catalog.IcebergContentFileStore;
 import org.apache.impala.catalog.IcebergTable;
 import org.apache.impala.common.FileSystemUtil;
 import org.apache.impala.common.FrontendTestBase;
@@ -109,6 +112,7 @@ public class FeIcebergTableStatsTest extends FrontendTestBase {
     all.put(IDS, "1-2:" + bh);
     IcebergTable tbl = ifx.addPathB(t, all);
     for (Column c : tbl.getColumns()) c.getStats().setNumNulls(0);
+    IcebergAnalysisFixture.publishMetricBases(tbl);
     return tbl;
   }
 
@@ -187,6 +191,20 @@ public class FeIcebergTableStatsTest extends FrontendTestBase {
       assertEquals(broken[i], "false",
           incremental(table("_broken" + i, param(IDS, broken[i]))));
     }
+  }
+
+  @Test
+  public void exactFileCountRequiresCompleteCatalogMetadata() throws Exception {
+    IcebergTable tbl = table("_files", Collections.emptyMap());
+    assertEquals(FeIcebergTable.Utils.calculateNumRows(tbl), tbl.getExactLiveRowCount());
+    TResultSet shown = frontend_.getColumnStats(DB, tbl.getName(), false);
+    assertEquals(-1, shown.getRows().get(0).getColVals().get(2).getLong_val());
+
+    IcebergTable partial = spy(tbl);
+    doReturn(new IcebergContentFileStore()).when(partial).getContentFileStore();
+    assertEquals(-1, partial.getExactLiveRowCount());
+    doReturn(null).when(partial).getIcebergPartitionStats();
+    assertEquals(-1, partial.getExactLiveRowCount());
   }
 
   @Test

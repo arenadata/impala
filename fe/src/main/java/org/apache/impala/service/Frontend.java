@@ -1634,30 +1634,23 @@ public class Frontend {
       resultSchema.addToColumns(new TColumn("Max", Type.STRING.toThrift()));
     }
 
+    long liveRows = table instanceof FeIcebergTable
+        ? ((FeIcebergTable) table).getExactLiveRowCount() : -1;
     for (Column c: table.getColumnsInHiveOrder()) {
+      long ndv = c.getStats().getNumDistinctValues();
+      if (liveRows >= 0 && ndv >= 0) ndv = Math.min(ndv, liveRows);
       TResultRowBuilder rowBuilder = new TResultRowBuilder();
-      // Add name, type, NDVs, numNulls, max size, avg size, and conditionally
-      // the min value and max value.
+      rowBuilder.add(c.getName())
+          .add(c.getType().toSql())
+          .add(ndv)
+          .add(c.getStats().getNumNulls())
+          .add(c.getStats().getMaxSize())
+          .add(c.getStats().getAvgSize())
+          .add(c.getStats().getNumTrues())
+          .add(c.getStats().getNumFalses());
       if (showMinMax) {
-        rowBuilder.add(c.getName())
-            .add(c.getType().toSql())
-            .add(c.getStats().getNumDistinctValues())
-            .add(c.getStats().getNumNulls())
-            .add(c.getStats().getMaxSize())
-            .add(c.getStats().getAvgSize())
-            .add(c.getStats().getNumTrues())
-            .add(c.getStats().getNumFalses())
-            .add(c.getStats().getLowValueAsString())
+        rowBuilder.add(c.getStats().getLowValueAsString())
             .add(c.getStats().getHighValueAsString());
-      } else {
-        rowBuilder.add(c.getName())
-            .add(c.getType().toSql())
-            .add(c.getStats().getNumDistinctValues())
-            .add(c.getStats().getNumNulls())
-            .add(c.getStats().getMaxSize())
-            .add(c.getStats().getAvgSize())
-            .add(c.getStats().getNumTrues())
-            .add(c.getStats().getNumFalses());
       }
       result.addToRows(rowBuilder.get());
     }

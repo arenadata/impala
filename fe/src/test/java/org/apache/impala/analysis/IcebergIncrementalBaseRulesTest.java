@@ -114,7 +114,7 @@ public class IcebergIncrementalBaseRulesTest extends FrontendTestBase {
       c.getStats().setNumNulls(0);
       c.getStats().setNumDistinctValues(NDV);
     }
-    return tbl;
+    return IcebergAnalysisFixture.publishMetricBases(tbl);
   }
 
   private static void dropStats(IcebergTable tbl, String col) {

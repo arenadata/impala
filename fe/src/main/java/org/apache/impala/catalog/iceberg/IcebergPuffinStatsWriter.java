@@ -173,17 +173,29 @@ public class IcebergPuffinStatsWriter {
   @Nullable
   public static Long impalaNdv(Iterable<StatisticsFile> files, int fieldId,
       long snapshotId) {
+    List<BlobMetadata> fieldBlobs = new ArrayList<>();
     for (StatisticsFile file : files) {
       for (BlobMetadata blob : file.blobMetadata()) {
-        if (!StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1.equals(blob.type())
-            || blob.fields() == null || blob.fields().size() != 1
-            || blob.fields().get(0) != fieldId || blob.sourceSnapshotId() != snapshotId
-            || !isImpalaBlob(blob)) {
-          continue;
+        if (StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1.equals(blob.type())
+            && blob.fields() != null && blob.fields().size() == 1
+            && blob.fields().get(0) == fieldId) {
+          fieldBlobs.add(blob);
         }
-        Long ndv = ndvOf(blob);
-        if (ndv != null) return ndv;
       }
+    }
+    return impalaNdv(fieldBlobs, snapshotId);
+  }
+
+  /**
+   * Same as impalaNdv(files, fieldId, snapshotId) given 'fieldBlobs', the theta blobs of
+   * the field in the order of the statistics files.
+   */
+  @Nullable
+  public static Long impalaNdv(List<BlobMetadata> fieldBlobs, long snapshotId) {
+    for (BlobMetadata blob : fieldBlobs) {
+      if (blob.sourceSnapshotId() != snapshotId || !isImpalaBlob(blob)) continue;
+      Long ndv = ndvOf(blob);
+      if (ndv != null) return ndv;
     }
     return null;
   }

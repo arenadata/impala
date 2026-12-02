@@ -19,6 +19,7 @@ package org.apache.impala.catalog.local;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,9 +70,14 @@ public class LocalIcebergTable extends LocalTable implements FeIcebergTable {
   private int defaultPartitionSpecId_;
   private IcebergContentFileStore fileStore_;
   private LocalFsTable localFsTable_;
+  private final Map<Integer, Long> verifiedMetricBases_;
+
+  @Override
+  public Map<Integer, Long> getVerifiedMetricBases() { return verifiedMetricBases_; }
 
   // The snapshot id of the current snapshot stored in the CatalogD.
   long catalogSnapshotId_;
+  private final String computeStatsLiveRowCount_;
 
   // Cached Iceberg API table object.
   private org.apache.iceberg.Table icebergApiTable_;
@@ -151,7 +157,11 @@ public class LocalIcebergTable extends LocalTable implements FeIcebergTable {
         getHostIndex());
     if (fileStore_.hasAvro()) localFsTable_.setAvroSchema(msTable);
     icebergApiTable_ = icebergApiTable;
+    verifiedMetricBases_ = tableInfo.getIceberg_table().isSetVerified_metric_bases()
+        ? tableInfo.getIceberg_table().getVerified_metric_bases() : Collections.emptyMap();
     catalogSnapshotId_ = tableInfo.getIceberg_table().getCatalog_snapshot_id();
+    computeStatsLiveRowCount_ =
+        tableInfo.getIceberg_table().getCompute_stats_live_row_count();
     partitionSpecs_ = Utils.loadPartitionSpecByIceberg(this);
     defaultPartitionSpecId_ = tableInfo.getIceberg_table().getDefault_partition_spec_id();
     icebergFileFormat_ = IcebergUtil.getIcebergFileFormat(msTable);
@@ -241,6 +251,9 @@ public class LocalIcebergTable extends LocalTable implements FeIcebergTable {
   public long snapshotId() {
     return catalogSnapshotId_;
   }
+
+  @Override
+  public String getComputeStatsLiveRowCount() { return computeStatsLiveRowCount_; }
 
   @Override
   public Map<String, TIcebergPartitionStats> getIcebergPartitionStats() {

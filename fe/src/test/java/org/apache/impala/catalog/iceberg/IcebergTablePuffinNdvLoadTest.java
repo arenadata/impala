@@ -99,12 +99,13 @@ public class IcebergTablePuffinNdvLoadTest extends FrontendTestBase {
     return SCHEMA.findField(col).fieldId();
   }
 
-  private static List<Object> values(String col) {
+  /** Values whose theta estimate is 'scale' times I_NDV or S_NDV. */
+  private static List<Object> values(String col, int scale) {
     List<Object> res = new ArrayList<>();
     if (col.equals("i")) {
-      for (int v = 1; v <= I_NDV; ++v) res.add(v);
+      for (int v = 1; v <= I_NDV * scale; ++v) res.add(v);
     } else {
-      for (int v = 0; v < S_NDV; ++v) res.add("v" + v);
+      for (int v = 0; v < S_NDV * scale; ++v) res.add("v" + v);
     }
     return res;
   }
@@ -115,6 +116,11 @@ public class IcebergTablePuffinNdvLoadTest extends FrontendTestBase {
    */
   private static TAlterTableUpdateStatsParams params(IcebergTestTables t,
       TIcebergStatsMode mode, long snapshotId, long ndv) {
+    return params(t, mode, snapshotId, ndv, 1);
+  }
+
+  private static TAlterTableUpdateStatsParams params(IcebergTestTables t,
+      TIcebergStatsMode mode, long snapshotId, long ndv, int sketchScale) {
     TAlterTableUpdateStatsParams params = new TAlterTableUpdateStatsParams();
     params.setTable_name(new TTableName(t.db(), t.name()));
     params.setTable_stats(new TTableStats(NUM_ROWS));
@@ -133,7 +139,7 @@ public class IcebergTablePuffinNdvLoadTest extends FrontendTestBase {
       if (mode == TIcebergStatsMode.FULL) {
         p.addToTheta_field_ids(fieldId(col));
         p.putToTheta_sketches(fieldId(col), ByteBuffer.wrap(PuffinFixtures.sketch(
-            SCHEMA.findField(col).type(), values(col)).toByteArray()));
+            SCHEMA.findField(col).type(), values(col, sketchScale)).toByteArray()));
       }
     }
     params.setIceberg_puffin_stats(p);
@@ -141,8 +147,12 @@ public class IcebergTablePuffinNdvLoadTest extends FrontendTestBase {
   }
 
   private static long full(IcebergTestTables t) throws Exception {
+    return full(t, 1);
+  }
+
+  private static long full(IcebergTestTables t, int sketchScale) throws Exception {
     long s1 = t.table().currentSnapshot().snapshotId();
-    ifx.updateStats(params(t, TIcebergStatsMode.FULL, s1, -1));
+    ifx.updateStats(params(t, TIcebergStatsMode.FULL, s1, -1, sketchScale));
     return s1;
   }
 
@@ -199,6 +209,25 @@ public class IcebergTablePuffinNdvLoadTest extends FrontendTestBase {
     ifx.updateStats(sampled);
 
     assertEquals(ndvs(SAMPLED_NDV, SAMPLED_NDV), loadNdvs(t, false));
+    assertEquals(ndvs(I_NDV, S_NDV), loadNdvs(t, true));
+  }
+
+  /**
+   * The blob of the rolled-back snapshot is newer by time but no longer an ancestor of
+   * the current snapshot, so the blob of the snapshot rolled back to wins.
+   */
+  @Test
+  public void fullAfterRollbackReadsBlobOfCurrentSnapshot() throws Exception {
+    IcebergTestTables t = newTable();
+    long s1 = t.table().currentSnapshot().snapshotId();
+    long s2 = t.append(t.file(100, null));
+    ifx.reloadPathA(t);
+    assertEquals(s2, full(t, 2));
+    t.rollbackTo(s1);
+    ifx.reloadPathA(t);
+    assertEquals(s1, full(t));
+
+    assertEquals(ndvs(I_NDV, S_NDV), loadNdvs(t, false));
     assertEquals(ndvs(I_NDV, S_NDV), loadNdvs(t, true));
   }
 }

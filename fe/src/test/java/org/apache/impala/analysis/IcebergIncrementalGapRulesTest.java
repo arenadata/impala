@@ -113,14 +113,19 @@ public class IcebergIncrementalGapRulesTest extends FrontendTestBase {
   private static IcebergTable load(IcebergTestTables t, String ids, String maxRatio)
       throws Exception {
     Map<String, String> params = new HashMap<>();
-    if (ids != null) params.putAll(IcebergAnalysisFixture.computedAfterNow(ids));
+    if (ids != null) params.put(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS, ids);
     if (maxRatio != null) params.put(MAX_DELETED_RATIO, maxRatio);
+    return loadWith(t, params);
+  }
+
+  private static IcebergTable loadWith(IcebergTestTables t, Map<String, String> params)
+      throws Exception {
     IcebergTable tbl = ifx.addPathB(t, params);
     for (Column c : tbl.getColumns()) {
       c.getStats().setNumNulls(0);
       c.getStats().setNumDistinctValues(NDV);
     }
-    return tbl;
+    return IcebergAnalysisFixture.publishMetricBases(tbl);
   }
 
   private static IcebergTable load(IcebergTestTables t, String ids) throws Exception {
@@ -306,6 +311,7 @@ public class IcebergIncrementalGapRulesTest extends FrontendTestBase {
     IcebergTestTables t = create();
     long bh = t.append(rows(t, 100, 1));
     StatisticsFile blobs = registerImpalaBlobs(t, bh);
+    IcebergAnalysisFixture.setLiveRowCount(t, bh, 10);
     List<DataFile> none = Collections.emptyList();
     assertGap(decide(load(t, "1-3:" + bh)), Mode.NOOP, bh, bh, sameFile(blobs, 1, 2),
         counters(none, none));
@@ -341,6 +347,7 @@ public class IcebergIncrementalGapRulesTest extends FrontendTestBase {
     t.table().updateSchema().addColumn("n", Types.IntegerType.get()).commit();
     // Statistics computed after ADD COLUMNS without a new snapshot cover 'n' at 'bh'.
     StatisticsFile blobs = registerImpalaBlobs(t, bh, Arrays.asList(1, 2, 4));
+    IcebergAnalysisFixture.setLiveRowCount(t, bh, 10);
     List<DataFile> none = Collections.emptyList();
     assertGap(decide(load(t, "1-4:" + bh)), Mode.NOOP, bh, bh, sameFile(blobs, 1, 2, 4),
         counters(none, none));
@@ -350,19 +357,18 @@ public class IcebergIncrementalGapRulesTest extends FrontendTestBase {
         "type of column(s) n changed since their base statistics");
   }
 
+  /** Reuses the row count only while its snapshot matches. */
   @Test
-  public void gapWithOnlyDeletesUpdatesRowCountOnly() throws Exception {
+  public void gapWithOnlyDeletesRecountsRowsOnlyAfterFreshDelete() throws Exception {
     IcebergTestTables t = create();
     DataFile f0 = rows(t, 100, 1);
     long bh = t.append(f0, rows(t, 100, 1));
-    registerImpalaBlobs(t, bh);
-    t.delete(f0);
+    StatisticsFile blobs = registerImpalaBlobs(t, bh);
+    long s1 = t.delete(f0);
+    IcebergAnalysisFixture.setLiveRowCount(t, s1, 10);
     List<DataFile> none = Collections.emptyList();
     Map<Integer, NdvBase> noBases = Collections.emptyMap();
-    assertGap(decide(load(t, "1-3:" + bh)), Mode.FULL, bh, bh, noBases,
-        counters(none, none));
-    // Such statistics keep the bases, so the next run sees the same gap.
-    assertGap(decide(load(t, "1-3:" + bh)), Mode.FULL, bh, bh, noBases,
+    assertGap(decide(load(t, "1-3:" + bh)), Mode.NOOP, bh, bh, sameFile(blobs, 1, 2),
         counters(none, none));
     t.rowDelta(t.positionDeletes(50, 1, null));
     assertGap(decide(load(t, "1-3:" + bh)), Mode.FULL, bh, bh, noBases,
@@ -424,6 +430,7 @@ public class IcebergIncrementalGapRulesTest extends FrontendTestBase {
     long bh = t.append(rows(t, 100, 1));
     StatisticsFile blobs = registerImpalaBlobs(t, bh);
     t.removeSnapshotSchemaIds();
+    IcebergAnalysisFixture.setLiveRowCount(t, bh, 10);
     List<DataFile> none = Collections.emptyList();
     assertGap(decide(load(t, "1-3:" + bh)), Mode.NOOP, bh, bh, sameFile(blobs, 1, 2),
         counters(none, none));

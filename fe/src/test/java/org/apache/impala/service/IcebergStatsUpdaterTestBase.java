@@ -211,7 +211,7 @@ public abstract class IcebergStatsUpdaterTestBase extends FrontendTestBase {
       throws ImpalaException {
     tbl.writeLock().lock();
     try {
-      updater_.detachColumns(tbl, msTbl, cols, hms_);
+      updater_.detachColumns(tbl, msTbl, cols, false, hms_);
     } finally {
       tbl.releaseWriteLock();
     }

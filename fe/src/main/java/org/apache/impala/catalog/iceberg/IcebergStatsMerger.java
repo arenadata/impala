@@ -61,10 +61,11 @@ public final class IcebergStatsMerger {
    * is the number of non-null gap values (not an NDV) and is copied to the result for
    * the caller to replace with the sketch estimate. 'baseRecords' is the row count of
    * the base snapshot, null if unknown. A negative operand means "unknown" and makes
-   * the merged field unknown (-1).
+   * the merged field unknown (-1). A base known to contain only nulls contributes
+   * neither a minimum nor a maximum.
    */
   public static TColumnStats mergeMetrics(TColumnStats base, TColumnStats gap,
-      @Nullable Long baseRecords, Type type) {
+      @Nullable Long baseRecords, Type type, boolean baseHasNoValues) {
     Preconditions.checkState(base != null, "base column stats are null");
     Preconditions.checkState(gap != null, "gap column stats are null");
     long gapValues = Math.max(0, gap.getNum_distinct_values());
@@ -87,6 +88,9 @@ public final class IcebergStatsMerger {
     if (gapValues == 0) {
       low = readable(base.getLow_value(), type);
       high = readable(base.getHigh_value(), type);
+    } else if (baseHasNoValues) {
+      low = readable(gap.getLow_value(), type);
+      high = readable(gap.getHigh_value(), type);
     } else {
       low = pick(base.getLow_value(), gap.getLow_value(), type, true);
       high = pick(base.getHigh_value(), gap.getHigh_value(), type, false);

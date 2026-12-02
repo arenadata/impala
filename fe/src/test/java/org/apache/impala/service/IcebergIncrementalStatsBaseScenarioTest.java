@@ -31,6 +31,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,8 @@ import java.util.TreeMap;
 
 import org.apache.datasketches.memory.Memory;
 import org.apache.datasketches.theta.CompactSketch;
+import org.apache.hadoop.hive.metastore.api.ColumnStatistics;
+import org.apache.hadoop.hive.metastore.api.ColumnStatisticsDesc;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
@@ -57,6 +60,7 @@ import org.apache.impala.catalog.iceberg.PuffinFixtures;
 import org.apache.impala.catalog.iceberg.PuffinFixtures.BlobSpec;
 import org.apache.impala.common.FrontendTestBase;
 import org.apache.impala.common.ImpalaException;
+import org.apache.impala.compat.MetastoreShim;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.thrift.TAlterTableParams;
 import org.apache.impala.thrift.TAlterTableType;
@@ -453,29 +457,92 @@ public class IcebergIncrementalStatsBaseScenarioTest extends FrontendTestBase {
   }
 
   @Test
+  public void nullOnlyAppendWithUnwrittenHmsMetricsRecoversWithFullStats()
+      throws Exception {
+    recoverNullOnlyAppend(Arrays.asList("id", "p", "s"));
+  }
+
+  @Test
+  public void nullOnlyAppendRepairsOnlyTheUnwrittenHmsColumn() throws Exception {
+    recoverNullOnlyAppend(Collections.singletonList("id"));
+  }
+
+  private void recoverNullOnlyAppend(List<String> unwritten) throws Exception {
+    IcebergTestTables t = tableWithBase("");
+    ColumnStatistics old = MetastoreShim.createNewHiveColStats();
+    old.setStatsDesc(new ColumnStatisticsDesc(true, t.db(), t.name()));
+    try (MetaStoreClient client = ifx.catalog().getMetaStoreClient()) {
+      old.setStatsObj(MetastoreShim.getTableColumnStatistics(client.getHiveClient(),
+          t.db(), t.name(), unwritten));
+    }
+    Map<String, List<?>> nulls = new LinkedHashMap<>();
+    for (String col : Arrays.asList("id", "p", "s")) {
+      nulls.put(col, Collections.singletonList(null));
+    }
+    t.append(t.file(100, null, nulls));
+    ifx.reloadPathA(t);
+    Command increment = analyze(t, "compute incremental stats");
+    assertEquals("INCREMENTAL", increment.mode);
+    apply(t, increment);
+    assertEquals("NOOP", analyze(t, "compute incremental stats").mode);
+
+    // Recreate the durable state after catalogd publishes IDs and sketches but dies
+    // before HMS writes the column statistics. All NDVs already match the new sketches.
+    try (MetaStoreClient client = ifx.catalog().getMetaStoreClient()) {
+      client.getHiveClient().updateTableColumnStatistics(old);
+    }
+    ifx.reloadPathA(t);
+    Command repair = analyze(t, "compute incremental stats");
+    assertEquals("FULL", repair.mode);
+    assertEquals(new HashSet<>(unwritten),
+        repair.params.getIceberg_puffin_stats().getColumn_field_ids().keySet());
+    try {
+      ifx.updateStats(increment.results.params());
+      fail("replay accepted stale null counts");
+    } catch (IcebergStatsBaseMismatchException expected) {
+      assertTrue(expected.getMessage().contains("do not match the Hive Metastore"));
+    }
+    Map<Integer, Long> retained = idsAt(SCHEMA, t.table().currentSnapshot().snapshotId());
+    for (String column : unwritten) retained.remove(SCHEMA.findField(column).fieldId());
+    assertEquals(retained, hmsIds(t));
+    Command recovery = analyze(t, "compute incremental stats");
+    assertEquals("FULL", recovery.mode);
+    assertEquals(new HashSet<>(unwritten), recovery.results.params().getColumn_stats().keySet());
+    IcebergTable recovered = apply(t, recovery);
+    assertEquals(1, recovered.getColumn("id").getStats().getNumNulls());
+    assertEquals("NOOP", analyze(t, "compute incremental stats").mode);
+  }
+
+  @Test
   public void baseMismatchReloadsTableAndNextAnalysisIsFull() throws Exception {
     IcebergTestTables t = tableWithBase("");
+    Map<Integer, Long> retained = idsAt(SCHEMA, t.table().currentSnapshot().snapshotId());
+    retained.remove(SCHEMA.findField("id").fieldId());
     long version = checkBaseMismatch(t, null);
 
     IcebergTable cached = cached(t);
     assertTrue(cached.getCatalogVersion() > version);
-    assertEquals(Collections.emptyMap(), cachedIds(cached));
-    assertEquals(Collections.emptyMap(), hmsIds(t));
+    assertEquals(retained, cachedIds(cached));
+    assertEquals(retained, hmsIds(t));
     Command next = analyze(t, "compute incremental stats");
     assertEquals("FULL", next.mode);
-    assertEquals("NO_BASE", next.reason);
+    assertEquals("COLUMNS_WITHOUT_BASE", next.reason);
+    // The verified fields still have an append to merge, so scan all requested columns.
+    assertEquals(SCHEMA.columns().size(), next.results.params().getColumn_statsSize());
   }
 
   @Test
   public void baseMismatchWithFailedReloadKeepsVersion() throws Exception {
     IcebergTestTables t = tableWithBase("");
+    Map<Integer, Long> retained = idsAt(SCHEMA, t.table().currentSnapshot().snapshotId());
+    retained.remove(SCHEMA.findField("id").fieldId());
     long version = checkBaseMismatch(t, DebugUtils.LOAD_METADATA_DELAY
         + ":EXCEPTION@validationexception@injected reload failure");
 
     IcebergTable cached = cached(t);
     assertEquals(version, cached.getCatalogVersion());
-    assertEquals(Collections.emptyMap(), cachedIds(cached));
-    assertEquals(Collections.emptyMap(), hmsIds(t));
+    assertEquals(retained, cachedIds(cached));
+    assertEquals(retained, hmsIds(t));
   }
 
   /**

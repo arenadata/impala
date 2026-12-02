@@ -50,7 +50,9 @@ public class FailingCommitTables implements TableOperations {
     /** The commit is not passed on: the table stays unchanged. */
     BEFORE_APPLY,
     /** The commit is passed on and succeeds, then the failure is thrown. */
-    AFTER_APPLY
+    AFTER_APPLY,
+    /** The caller can finish the commit after the outcome check has returned. */
+    DEFER_APPLY
   }
 
   /**
@@ -66,6 +68,13 @@ public class FailingCommitTables implements TableOperations {
     private final Map<Integer, Step> at_ = new ConcurrentHashMap<>();
     private volatile int from_ = 0;
     private volatile Step fromStep_;
+    private Runnable deferredCommit_;
+
+    public void finishDeferredCommit() {
+      Preconditions.checkState(deferredCommit_ != null);
+      deferredCommit_.run();
+      deferredCommit_ = null;
+    }
 
     public Rule failAt(int n, Failure failure, Mode mode) {
       Preconditions.checkArgument(n > 0, "commit number %s", n);
@@ -140,6 +149,10 @@ public class FailingCommitTables implements TableOperations {
     if (step == null) {
       delegate_.commit(base, metadata);
       return;
+    }
+    if (step.mode_ == Mode.DEFER_APPLY) {
+      Preconditions.checkState(rule_.deferredCommit_ == null);
+      rule_.deferredCommit_ = () -> delegate_.commit(base, metadata);
     }
     if (step.mode_ == Mode.AFTER_APPLY) delegate_.commit(base, metadata);
     throw step.exception(n);

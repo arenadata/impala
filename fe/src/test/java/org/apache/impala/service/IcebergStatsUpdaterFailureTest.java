@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hive.metastore.TableType;
+import org.apache.hadoop.hive.metastore.api.ColumnStatistics;
 import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.HasTableOperations;
@@ -303,7 +304,7 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
   }
 
   private Call detach(Table msTbl, String... cols) {
-    return () -> updater_.detachColumns(tbl_, msTbl, Arrays.asList(cols), hms_);
+    return () -> updater_.detachColumns(tbl_, msTbl, Arrays.asList(cols), false, hms_);
   }
 
   private static void assertError(String expectedStart, Exception e) {
@@ -407,6 +408,25 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
   }
 
   @Test
+  public void integratedCommitRebasesUnrelatedFieldIds() throws Exception {
+    Table msTbl = msTbl(true, oldIds());
+    afterLoad_ = () -> setIcebergIds(ids(4, s1_));
+    locked(apply(msTbl, params(LEGACY, "i")));
+    assertEquals(ids(1, s1_, 4, s1_), icebergIds());
+  }
+
+  @Test
+  public void integratedCommitRejectsChangedTargetField() throws Exception {
+    Table msTbl = msTbl(true, oldIds());
+    afterLoad_ = () -> setIcebergIds(ids(1, s0_, 4, s0_));
+    Exception e = error(apply(msTbl, params(FULL, "i")));
+    assertTrue(e.getMessage(), e.getMessage().contains("changed concurrently"));
+    assertEquals(ids(1, s0_, 4, s0_), icebergIds());
+    assertTrue(puffinFilesOnDisk().isEmpty());
+    assertTrue(hms_.calls().isEmpty());
+  }
+
+  @Test
   public void setCommitFailureFailsRegistration() throws Exception {
     // Sampled statistics of "i" leave no ids, but the HMS table still has the key.
     TAlterTableUpdateStatsParams params = params(LEGACY, "i");
@@ -435,18 +455,20 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
 
   @Test
   public void unknownRegistrationStateIsResolvedByReload() throws Exception {
-    rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.BEFORE_APPLY);
+    rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.DEFER_APPLY);
     Exception e = fullError(false);
-    assertError(registerFailed("Injected unknown state of commit 1"), e);
+    assertError(unknownState(), e);
     assertTrue(e.getCause() instanceof CommitStateUnknownException);
     assertEquals(2, loads_);
-    assertTrue(puffinFilesOnDisk().isEmpty());
+    assertEquals(1, puffinFilesOnDisk().size());
+    rule_.finishDeferredCommit();
+    assertEquals(puffinFilesOnDisk(), registeredFiles());
     assertTrue(hms_.calls().isEmpty());
 
     rule_.failAt(2, Failure.STATE_UNKNOWN, Mode.AFTER_APPLY);
     locked(apply(msTbl(false, oldIds()), params(FULL)));
     assertEquals(4, loads_);
-    assertEquals(puffinFilesOnDisk(), registeredFiles());
+    assertTrue(puffinFilesOnDisk().containsAll(registeredFiles()));
     assertTrue(registeredAtS1());
     assertEquals(Arrays.asList(Method.ALTER_TABLE_PROPERTIES, Method.UPDATE_COLUMN_STATS),
         hms_.methods());
@@ -457,8 +479,7 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
   public void unknownStateWithoutFileIsResolvedByProperties() throws Exception {
     Table msTbl = msTbl(true, oldIds());
     rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.BEFORE_APPLY);
-    assertError(registerFailed("Injected unknown state of commit 1"),
-        error(apply(msTbl.deepCopy(), params(LEGACY))));
+    assertError(unknownState(), error(apply(msTbl.deepCopy(), params(LEGACY))));
     assertEquals(oldIds(), icebergIds());
     assertTrue(hms_.calls().isEmpty());
 
@@ -466,6 +487,22 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
     locked(apply(msTbl.deepCopy(), params(LEGACY)));
     assertEquals(newIds(), icebergIds());
     assertEquals(Collections.singletonList(Method.UPDATE_COLUMN_STATS), hms_.methods());
+  }
+
+  @Test
+  public void unknownRewriteAtSameSnapshotNeedsNewFingerprint() throws Exception {
+    Table msTbl = msTbl(true, oldIds());
+    TAlterTableUpdateStatsParams params = params(LEGACY, "i");
+    locked(apply(msTbl.deepCopy(), params));
+    params.getColumn_stats().get("i").setNum_nulls(2);
+    rule_.failAt(2, Failure.STATE_UNKNOWN, Mode.BEFORE_APPLY);
+    assertError(unknownState(), error(apply(msTbl.deepCopy(), params)));
+    assertEquals(Collections.singletonList(Method.UPDATE_COLUMN_STATS), hms_.methods());
+
+    rule_.failAt(3, Failure.STATE_UNKNOWN, Mode.AFTER_APPLY);
+    locked(apply(msTbl.deepCopy(), params));
+    assertEquals(Arrays.asList(Method.UPDATE_COLUMN_STATS, Method.UPDATE_COLUMN_STATS),
+        hms_.methods());
   }
 
   @Test
@@ -491,11 +528,11 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
     try {
       Exception e = fullError(false);
       assertTrue("interrupt flag", Thread.currentThread().isInterrupted());
-      assertError(registerFailed("Injected interruption of commit 1"), e);
+      assertError(unknownState(), e);
     } finally {
       Thread.interrupted();
     }
-    assertTrue(puffinFilesOnDisk().isEmpty());
+    assertEquals(1, puffinFilesOnDisk().size());
     assertTrue(hms_.calls().isEmpty());
   }
 
@@ -515,6 +552,23 @@ public class IcebergStatsUpdaterFailureTest extends FrontendTestBase {
     assertEquals("Injected HMS failure of call 6", fullError(false).getMessage());
     assertEquals(7, hms_.calls().size());
     assertTrue(logged(Level.ERROR, Long.toString(s1_), "COMPUTE STATS"));
+  }
+
+  @Test
+  public void compensationPreservesNewerUnrelatedField() throws Exception {
+    Table msTbl = msTbl(true, oldIds());
+    FakeHmsStatsWriter failingHms = new FakeHmsStatsWriter() {
+      @Override
+      public void updateColumnStats(ColumnStatistics stats)
+          throws ImpalaRuntimeException {
+        setIcebergIds(ids(1, s1_, 4, s1_));
+        throw new ImpalaRuntimeException("column stats failed");
+      }
+    };
+    Exception e = error(() -> updater_.apply(tbl_, msTbl, params(LEGACY, "i"),
+        failingHms, NoOpEventSequence.INSTANCE));
+    assertError("column stats failed", e);
+    assertEquals(ids(4, s1_), icebergIds());
   }
 
   @Test

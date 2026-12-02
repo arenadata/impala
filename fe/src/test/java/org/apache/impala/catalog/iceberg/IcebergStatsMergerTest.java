@@ -109,7 +109,7 @@ public class IcebergStatsMergerTest {
     // Base: 12 rows, 2 nulls -> 10 values; gap: 5 values.
     TColumnStats base = stats(4.0, 10, 50, 2, 1, 2);
     TColumnStats gap = stats(7.0, 12, 5, 3, 4, 8);
-    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING);
+    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING, false);
     assertEquals(5, r.getNum_nulls());
     assertEquals(5, r.getNum_trues());
     assertEquals(10, r.getNum_falses());
@@ -121,7 +121,7 @@ public class IcebergStatsMergerTest {
 
     // Base max size wins when larger.
     r = IcebergStatsMerger.mergeMetrics(stats(4.0, 20, 50, 2, 0, 0), gap, 12L,
-        ScalarType.createVarcharType(30));
+        ScalarType.createVarcharType(30), false);
     assertEquals(20, r.getMax_size());
   }
 
@@ -132,7 +132,7 @@ public class IcebergStatsMergerTest {
     for (boolean baseUnknown : new boolean[] {true, false}) {
       TColumnStats base = baseUnknown ? unknown : known;
       TColumnStats gap = baseUnknown ? known : unknown;
-      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING);
+      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING, false);
       assertEquals(-1, r.getNum_nulls());
       assertEquals(-1, r.getNum_trues());
       assertEquals(-1, r.getNum_falses());
@@ -144,7 +144,7 @@ public class IcebergStatsMergerTest {
   @Test
   public void baseWithoutRecordCountWeighsAsGap() {
     TColumnStats r = IcebergStatsMerger.mergeMetrics(stats(4.0, 10, 50, 2, 0, 0),
-        stats(7.0, 12, 5, 3, 0, 0), null, Type.STRING);
+        stats(7.0, 12, 5, 3, 0, 0), null, Type.STRING, false);
     assertEquals(5.5, r.getAvg_size(), 1e-12);
   }
 
@@ -153,23 +153,38 @@ public class IcebergStatsMergerTest {
     TColumnStats base = withRange(stats(4.0, 10, 50, 2, 0, 0),
         new TColumnValue().setInt_val(-3), new TColumnValue().setInt_val(9));
     TColumnStats gap = stats(0, 0, 0, 3, 0, 0);
-    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING);
+    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.STRING, false);
     assertEquals(4.0, r.getAvg_size(), 1e-12);
     assertEquals(10, r.getMax_size());
     assertEquals(5, r.getNum_nulls());
 
-    r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.INT);
+    r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, Type.INT, false);
     assertEquals(new TColumnValue().setInt_val(-3), r.getLow_value());
     assertEquals(new TColumnValue().setInt_val(9), r.getHigh_value());
     assertEquals(0, r.getNum_distinct_values());
 
     // Neither side has values: all base rows are null, or nulls exceed the records.
     r = IcebergStatsMerger.mergeMetrics(stats(3.5, 10, 0, 12, 0, 0), gap, 12L,
-        Type.STRING);
+        Type.STRING, false);
     assertEquals(3.5, r.getAvg_size(), 0);
     r = IcebergStatsMerger.mergeMetrics(stats(3.5, 10, 0, 20, 0, 0), gap, 12L,
-        Type.STRING);
+        Type.STRING, false);
     assertEquals(3.5, r.getAvg_size(), 0);
+  }
+
+  @Test
+  public void allNullBaseTakesBothRangeBoundsFromGap() {
+    TColumnValue low = new TColumnValue().setInt_val(7);
+    TColumnValue high = new TColumnValue().setInt_val(42);
+    TColumnStats gap = withRange(stats(4, 4, 2, 0, 0, 0), low, high);
+    TColumnStats base = stats(4, 4, 0, 2, 0, 0);
+    TColumnStats merged = IcebergStatsMerger.mergeMetrics(base, gap, 2L, Type.INT, true);
+    assertEquals(low, merged.getLow_value());
+    assertEquals(high, merged.getHigh_value());
+    // An incremental base may retain the null counts of deleted rows.
+    merged = IcebergStatsMerger.mergeMetrics(base, gap, 2L, Type.INT, false);
+    assertFalse(merged.isSetLow_value());
+    assertFalse(merged.isSetHigh_value());
   }
 
   @Test
@@ -178,12 +193,12 @@ public class IcebergStatsMergerTest {
     TColumnStats gap = stats(4.0, 4, 5, 3, 0, 0);
     for (Type t : new Type[] {Type.INT, Type.BIGINT, Type.DOUBLE, Type.DATE,
         Type.TIMESTAMP, DECIMAL}) {
-      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, t);
+      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, t, false);
       assertEquals(t.toSql(), 4.0, r.getAvg_size(), 0);
       assertEquals(t.toSql(), 4, r.getMax_size());
     }
     TColumnStats r = IcebergStatsMerger.mergeMetrics(stats(1, 1, 2, 0, 7, 3),
-        stats(1, 1, 2, 1, 2, 5), 10L, Type.BOOLEAN);
+        stats(1, 1, 2, 1, 2, 5), 10L, Type.BOOLEAN, false);
     assertEquals(9, r.getNum_trues());
     assertEquals(8, r.getNum_falses());
     assertEquals(1, r.getNum_nulls());
@@ -195,7 +210,7 @@ public class IcebergStatsMergerTest {
     TColumnStats gap = stats(6.0, 9, 10, 0, 0, 0);
     for (Type t : new Type[] {Type.STRING, Type.BINARY, ScalarType.createCharType(9),
         ScalarType.createVarcharType(9)}) {
-      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 10L, t);
+      TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 10L, t, false);
       assertEquals(t.toSql(), 4.0, r.getAvg_size(), 1e-12);
       assertEquals(t.toSql(), 9, r.getMax_size());
     }
@@ -205,7 +220,7 @@ public class IcebergStatsMergerTest {
       TColumnValue gapLow, TColumnValue gapHigh, TColumnValue low, TColumnValue high) {
     TColumnStats base = withRange(stats(8, 8, 5, 0, 0, 0), baseLow, baseHigh);
     TColumnStats gap = withRange(stats(8, 8, 5, 0, 0, 0), gapLow, gapHigh);
-    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 10L, type);
+    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 10L, type, false);
     assertEquals(type.toSql() + " low", low, r.getLow_value());
     assertEquals(type.toSql() + " high", high, r.getHigh_value());
   }
@@ -274,7 +289,7 @@ public class IcebergStatsMergerTest {
     // Empty gap: the base range must be readable as well.
     TColumnStats base = withRange(stats(8, 8, 5, 0, 0, 0), hive, hive);
     TColumnStats r = IcebergStatsMerger.mergeMetrics(base, stats(0, 0, 0, 0, 0, 0), 10L,
-        DECIMAL);
+        DECIMAL, false);
     assertFalse(r.isSetLow_value());
     assertFalse(r.isSetHigh_value());
   }
@@ -285,7 +300,7 @@ public class IcebergStatsMergerTest {
     TColumnStats gap = withRange(stats(7.0, 12, 5, 3, 4, 8), dec("0.5"), dec("2"));
     TColumnStats baseCopy = base.deepCopy();
     TColumnStats gapCopy = gap.deepCopy();
-    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, DECIMAL);
+    TColumnStats r = IcebergStatsMerger.mergeMetrics(base, gap, 12L, DECIMAL, false);
     assertEquals(baseCopy, base);
     assertEquals(gapCopy, gap);
     r.getLow_value().getDecimal_val()[0] = 'x';
@@ -298,12 +313,12 @@ public class IcebergStatsMergerTest {
   public void missingOperandIsDefect() {
     TColumnStats s = stats(1, 1, 1, 0, 0, 0);
     try {
-      IcebergStatsMerger.mergeMetrics(null, s, 1L, Type.INT);
+      IcebergStatsMerger.mergeMetrics(null, s, 1L, Type.INT, false);
       fail("null base accepted");
     } catch (IllegalStateException expected) {
     }
     try {
-      IcebergStatsMerger.mergeMetrics(s, null, 1L, Type.INT);
+      IcebergStatsMerger.mergeMetrics(s, null, 1L, Type.INT, false);
       fail("null gap accepted");
     } catch (IllegalStateException expected) {
     }

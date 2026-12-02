@@ -49,6 +49,7 @@ import org.apache.impala.catalog.PrimitiveType;
 import org.apache.impala.catalog.Type;
 import org.apache.impala.catalog.iceberg.IcebergPuffinBlobReader;
 import org.apache.impala.catalog.iceberg.IcebergPuffinStatsWriter;
+import org.apache.impala.catalog.iceberg.IcebergStatsFingerprint;
 import org.apache.impala.catalog.iceberg.IcebergStatsMerger;
 import org.apache.impala.common.ImpalaException;
 import org.apache.impala.common.ImpalaRuntimeException;
@@ -138,7 +139,8 @@ final class IcebergIncrementalReconciler {
       rule = 1;
       List<String> mismatched = new ArrayList<>();
       for (int f : fieldIds) {
-        String failure = checkBase(fresh, columns.get(f), names.get(f), f, bh, hmsStats);
+        String failure = checkBase(fresh, columns.get(f), names.get(f), f, bh, hmsStats,
+            msTbl.getParameters().get(IcebergStatsFingerprint.key(f)));
         if (failure == null) continue;
         mismatched.add(names.get(f));
         failures.add(names.get(f) + ": " + failure);
@@ -148,7 +150,18 @@ final class IcebergIncrementalReconciler {
     } else if (allEqual(ids, fieldIds, s1)
         && appliedAtS1(fresh, p, columns, names, hmsStats)) {
       rule = 2;
-      outcome = new Outcome(Verdict.ALREADY_APPLIED, new ArrayList<>());
+      List<String> mismatched = new ArrayList<>();
+      for (int f : fieldIds) {
+        IcebergColumn column = columns.get(f);
+        String expected = msTbl.getParameters().get(IcebergStatsFingerprint.key(f));
+        ColumnStatisticsObj raw = hmsStats.get().get(names.get(f));
+        if (column == null || expected == null || !expected.equals(
+            IcebergStatsFingerprint.of(s1, column.getType(), raw))) {
+          mismatched.add(names.get(f));
+        }
+      }
+      outcome = new Outcome(mismatched.isEmpty()
+          ? Verdict.ALREADY_APPLIED : Verdict.BASE_MISMATCH, mismatched);
     } else {
       rule = 3;
       outcome = new Outcome(Verdict.CONFLICT, new ArrayList<>());
@@ -187,20 +200,25 @@ final class IcebergIncrementalReconciler {
       Column col = columns.get(f);
       Preconditions.checkState(col != null, "no cached column with field id %s", f);
       Type type = col.getType();
-      TColumnStats stats = IcebergStatsMerger.mergeMetrics(col.getStats().toThrift(),
-          params.getColumn_stats().get(colName), baseRecords, type);
-      byte[] sketch = null;
+      CompactSketch union = null;
+      boolean baseHasNoValues = false;
       if (theta.contains(f)) {
+        long sketchSnapshot = bases.get(f).getSnapshot_id();
         Sketch base = IcebergStatsMerger.parse(baseSketches.get(f), colName,
-            bases.get(f).getSnapshot_id());
+            sketchSnapshot);
+        // An empty sketch at the metrics base proves it had no non-null values.
+        // Incremental null counts can include deleted rows.
+        baseHasNoValues = sketchSnapshot == p.getMetrics_base_snapshot_id()
+            && base.isEmpty();
         Sketch gap = IcebergStatsMerger.parse(
             IcebergStatsUpdater.bytes(p.getTheta_sketches().get(f)), colName, s1);
-        CompactSketch union = IcebergStatsMerger.union(base, gap);
-        sketch = union.toByteArray();
-        stats.setNum_distinct_values(IcebergStatsMerger.estimate(union));
-      } else {
-        stats.setNum_distinct_values(-1);
+        union = IcebergStatsMerger.union(base, gap);
       }
+      TColumnStats stats = IcebergStatsMerger.mergeMetrics(col.getStats().toThrift(),
+          params.getColumn_stats().get(colName), baseRecords, type, baseHasNoValues);
+      byte[] sketch = union == null ? null : union.toByteArray();
+      stats.setNum_distinct_values(
+          union == null ? -1 : IcebergStatsMerger.estimate(union));
       res.put(f, IcebergStatsUpdater.columnResult(colName, type, stats, sketch, numRows));
     }
     return res;
@@ -293,12 +311,24 @@ final class IcebergIncrementalReconciler {
    */
   @Nullable
   private static String checkBase(org.apache.iceberg.Table fresh,
-      @Nullable IcebergColumn col, String name, int f, long bh, HmsColumnStats hmsStats)
+      @Nullable IcebergColumn col, String name, int f, long bh, HmsColumnStats hmsStats,
+      @Nullable String expectedFingerprint)
       throws ImpalaException {
     if (col == null) return "no cached column";
     if (col.getStats().getNumNulls() < 0) return "num_nulls < 0";
     ColumnStatisticsObj obj = hmsStats.get().get(name);
     if (obj == null) return "no HMS statistics";
+    ColumnStats raw = new ColumnStats(col.getType());
+    if (expectedFingerprint == null || obj.getStatsData() == null
+        || !raw.update(name, col.getType(), obj.getStatsData())
+        || !expectedFingerprint.equals(IcebergStatsFingerprint.of(bh, col.getType(), raw))) {
+      return "HMS metrics differ from the published base";
+    }
+    // finalStats merges cached metrics. Only their NDV may come from Puffin, and
+    // the sketch union replaces it. Reject stale values in any other cached field.
+    ColumnStats cached = col.getStats().clone();
+    cached.setNumDistinctValues(raw.getNumDistinctValues());
+    if (!cached.toThrift().equals(raw.toThrift())) return "cached metrics differ from HMS";
     if (!ColumnStats.supportsNdv(col.getType())) return null;
     Long blobNdv =
         IcebergPuffinStatsWriter.impalaNdv(fresh.statisticsFiles(), f, bh);

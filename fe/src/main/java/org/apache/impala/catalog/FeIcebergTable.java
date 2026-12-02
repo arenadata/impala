@@ -34,6 +34,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.fs.BlockLocation;
 import org.apache.hadoop.fs.FileStatus;
@@ -109,6 +111,8 @@ public interface FeIcebergTable extends FeFsTable {
    * Return the partition stats from iceberg table
    */
   Map<String, TIcebergPartitionStats> getIcebergPartitionStats();
+
+  default Map<Integer, Long> getVerifiedMetricBases() { return Collections.emptyMap(); }
 
   /**
    * Return the hdfs table transformed from iceberg table
@@ -349,6 +353,43 @@ public interface FeIcebergTable extends FeFsTable {
     return -1;
   }
 
+  /** The live row count property from the catalog snapshot's metadata. */
+  @Nullable
+  default String getComputeStatsLiveRowCount() { return null; }
+
+  /** Exact row count computed by Impala for the loaded snapshot, or -1. */
+  default long getComputedLiveRowCount() {
+    String value = getComputeStatsLiveRowCount();
+    if (value == null) return -1;
+    long snapshotId = snapshotId();
+    if (snapshotId == -1) return -1;
+    int sep = value.indexOf(':');
+    if (sep < 1) return -1;
+    try {
+      long snapshot = Long.parseLong(value.substring(0, sep));
+      long rows = Long.parseLong(value.substring(sep + 1));
+      return snapshot == snapshotId && rows >= 0 ? rows : -1;
+    } catch (NumberFormatException e) {
+      return -1;
+    }
+  }
+
+  /** Exact row count of the loaded snapshot, if known without a data scan. */
+  default long getExactLiveRowCount() {
+    long computed = getComputedLiveRowCount();
+    if (computed >= 0) return computed;
+    IcebergContentFileStore files = getContentFileStore();
+    Map<String, TIcebergPartitionStats> partitions = getIcebergPartitionStats();
+    if (files == null || partitions == null || !files.getDataFilesWithDeletes().isEmpty()
+        || !files.getPositionDeleteFiles().isEmpty()
+        || !files.getEqualityDeleteFiles().isEmpty()) return -1;
+    // Partition stats count all planned content files before loading descriptors.
+    long expectedFiles = partitions.values().stream()
+        .mapToLong(TIcebergPartitionStats::getNum_files).sum();
+    if (expectedFiles != files.getNumFiles()) return -1;
+    return Utils.calculateNumRows(this);
+  }
+
   default TIcebergFileFormat getWriteFileFormat() {
     return IcebergUtil.getIcebergFileFormat(
         getIcebergApiTable().properties().getOrDefault(
@@ -367,16 +408,18 @@ public interface FeIcebergTable extends FeFsTable {
   }
 
   /**
-   * Sets 'tableStats_' for the Iceberg table by it's partition stats.
-   * TODO: Now the calculation of V2 Iceberg table is not accurate. After
-   * IMPALA-11516(Return better partition stats for V2 tables) is ready, this method can
-   * be considered to replace
-   * {@link Table#setTableStats(org.apache.hadoop.hive.metastore.api.Table)}.
+   * Sets the row count from Impala's statistics for the loaded snapshot when present.
+   * Partition statistics count physical rows and can overestimate live rows when there
+   * are delete files.
    */
   default void setIcebergTableStats() {
     Preconditions.checkState(getTTableStats() != null);
     Preconditions.checkState(getIcebergPartitionStats() != null);
-    if (getTTableStats().getNum_rows() < 0) {
+    long computed = getComputedLiveRowCount();
+    if (computed >= 0) {
+      getTTableStats().setNum_rows(computed);
+    } else if (getComputeStatsLiveRowCount() != null
+        || getTTableStats().getNum_rows() < 0) {
       getTTableStats().setNum_rows(Utils.calculateNumRows(this));
     }
     getTTableStats().setTotal_file_bytes(Utils.calculateFileSizeInBytes(this));
@@ -668,6 +711,7 @@ public interface FeIcebergTable extends FeFsTable {
           icebergTable.getDefaultPartitionSpecId());
 
       if (type == ThriftObjectType.FULL) {
+        tIcebergTable.setVerified_metric_bases(icebergTable.getVerifiedMetricBases());
         tIcebergTable.setContent_files(icebergTable.getContentFileStore().toThrift());
       }
 
@@ -681,6 +725,8 @@ public interface FeIcebergTable extends FeFsTable {
       tIcebergTable.setParquet_dict_page_size(
           icebergTable.getIcebergParquetDictPageSize());
       tIcebergTable.setPartition_stats(icebergTable.getIcebergPartitionStats());
+      tIcebergTable.setCompute_stats_live_row_count(
+          icebergTable.getComputeStatsLiveRowCount());
       return tIcebergTable;
     }
 

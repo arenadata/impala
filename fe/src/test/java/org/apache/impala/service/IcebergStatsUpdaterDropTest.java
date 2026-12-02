@@ -373,11 +373,13 @@ public class IcebergStatsUpdaterDropTest extends FrontendTestBase {
         hms_.methods());
     assertEquals(Collections.singletonList(1), commitsAtAlter_);
 
-    // Nothing is left to commit, yet the caller writes 'msTbl' next: it must take the
-    // metadata location from HMS.
+    // Nothing is left to drop: the metadata location is only taken from HMS, the caller
+    // writes 'msTbl' if it has anything to change.
     locked(drop(msTbl));
     assertEquals(1, rule_.commits());
-    assertEquals(Arrays.asList(1, 1), commitsAtAlter_);
+    assertEquals(Collections.singletonList(Method.ALTER_TABLE_PROPERTIES),
+        hms_.methods());
+    assertEquals(Collections.singletonList(1), commitsAtAlter_);
   }
 
   @Test
@@ -438,52 +440,44 @@ public class IcebergStatsUpdaterDropTest extends FrontendTestBase {
   public void unknownStateIsResolvedByReload() throws Exception {
     Set<String> files = puffinFilesOnDisk();
     Table msTbl = msTbl(false);
-    rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.BEFORE_APPLY);
+    rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.DEFER_APPLY);
     Exception e = error(drop(msTbl));
-    assertError(dropFailed("Injected unknown state of commit 1"), e);
+    assertError(unknownState(), e);
     assertTrue(e.getCause() instanceof CommitStateUnknownException);
     assertEquals(2, loads_);
-    assertEquals(files, puffinFilesOnDisk());
+    rule_.finishDeferredCommit();
+    assertImpalaBlobsDropped(files);
     assertEquals(idsValue(), msTbl.getParameters().get(IDS));
     assertTrue(hms_.calls().isEmpty());
-
-    rule_.failAt(2, Failure.STATE_UNKNOWN, Mode.AFTER_APPLY);
-    locked(drop(msTbl));
-    assertEquals(4, loads_);
-    assertImpalaBlobsDropped(files);
-    assertFalse(msTbl.getParameters().containsKey(IDS));
-    assertEquals(Collections.singletonList(2), commitsAtAlter_);
   }
 
   @Test
-  public void interruptedCommitIsResolvedByReload() throws Exception {
+  public void appliedDropIsResolvedByReload() throws Exception {
+    Set<String> files = puffinFilesOnDisk();
+    Table msTbl = msTbl(false);
+    rule_.failAt(1, Failure.STATE_UNKNOWN, Mode.AFTER_APPLY);
+    locked(drop(msTbl));
+    assertEquals(2, loads_);
+    assertImpalaBlobsDropped(files);
+    assertFalse(msTbl.getParameters().containsKey(IDS));
+    assertEquals(Collections.singletonList(1), commitsAtAlter_);
+  }
+
+  @Test
+  public void interruptedCommitPreservesCopiesAndInterruptFlag() throws Exception {
     Set<String> files = puffinFilesOnDisk();
     rule_.failAt(1, Failure.INTERRUPTED, Mode.BEFORE_APPLY);
     try {
       Exception e = error(drop(msTbl(false)));
       assertTrue("interrupt flag", Thread.currentThread().isInterrupted());
-      assertError(dropFailed("Injected interruption of commit 1"), e);
+      assertError(unknownState(), e);
     } finally {
       Thread.interrupted();
     }
     assertEquals(2, loads_);
-    assertEquals(files, puffinFilesOnDisk());
+    assertTrue(puffinFilesOnDisk().containsAll(files));
+    assertEquals(files.size() + 1, puffinFilesOnDisk().size());
     assertTrue(hms_.calls().isEmpty());
-  }
-
-  @Test
-  public void interruptedCommitDeletesCopiesWithInterruptFlagCleared() throws Exception {
-    Set<String> files = puffinFilesOnDisk();
-    io_.failPath(FailingFileIO.Op.DELETE, p -> Thread.currentThread().isInterrupted());
-    rule_.failAt(1, Failure.INTERRUPTED, Mode.BEFORE_APPLY);
-    try {
-      Exception e = error(drop(msTbl(false)));
-      assertTrue("interrupt flag", Thread.currentThread().isInterrupted());
-      assertError(dropFailed("Injected interruption of commit 1"), e);
-    } finally {
-      Thread.interrupted();
-    }
-    assertEquals(files, puffinFilesOnDisk());
   }
 
   @Test

@@ -146,10 +146,12 @@ public class ComputeStatsStmtIcebergIncrementalTest extends FrontendTestBase {
    */
   private static IcebergTable loadWithBase(IcebergTestTables t, long bh,
       Map<String, String> params) throws Exception {
-    Map<String, String> all = new HashMap<>(params);
-    all.putAll(IcebergAnalysisFixture.computedAfterNow("1-4:" + bh));
+    Map<String, String> all = new HashMap<>();
+    all.put(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS, "1-4:" + bh);
+    all.putAll(params);
     IcebergTable tbl = ifx.addPathB(t, all);
     for (Column c : tbl.getColumns()) c.getStats().setNumNulls(0);
+    IcebergAnalysisFixture.publishMetricBases(tbl);
     return tbl;
   }
 
@@ -397,25 +399,28 @@ public class ComputeStatsStmtIcebergIncrementalTest extends FrontendTestBase {
     assertFalse(a.puffin().isSetNdv_bases());
   }
 
+  private static void assertNoChildQueries(Analyzed a) {
+    assertNull(a.stmt.getTblStatsQuery());
+    assertNull(a.stmt.getColStatsQuery());
+    assertFalse(a.params.isSetTbl_stats_query());
+    assertFalse(a.params.isSetCol_stats_query());
+    assertFalse(a.params.isSetIceberg_theta_query());
+    assertFalse(a.params.isSetIceberg_puffin_stats());
+    assertEquals(NOOP_MESSAGE, a.params.getNo_child_queries_message());
+    assertEquals(Collections.emptyList(), a.warnings);
+  }
+
   @Test
-  public void emptyGapGivesNoopAndOnlyDeletesGiveOnlyTableQuery() throws Exception {
+  public void emptyGapGivesNoopAndFreshDeletesGiveOnlyTableQuery() throws Exception {
     IcebergTestTables t = create(SCHEMA);
     DataFile f0 = t.file(100, null);
     long bh = t.append(f0, t.file(100, null));
     registerBlobs(t, bh, 1, 2, 3);
+    IcebergAnalysisFixture.setLiveRowCount(t, bh, 10);
     loadWithBase(t, bh);
 
     try (FrontendProfile.Scope scope = FrontendProfile.createNewWithScope()) {
-      Analyzed noop = analyzeIncremental(t);
-
-      assertNull(noop.stmt.getTblStatsQuery());
-      assertNull(noop.stmt.getColStatsQuery());
-      assertFalse(noop.params.isSetTbl_stats_query());
-      assertFalse(noop.params.isSetCol_stats_query());
-      assertFalse(noop.params.isSetIceberg_theta_query());
-      assertFalse(noop.params.isSetIceberg_puffin_stats());
-      assertEquals(NOOP_MESSAGE, noop.params.getNo_child_queries_message());
-      assertEquals(Collections.emptyList(), noop.warnings);
+      assertNoChildQueries(analyzeIncremental(t));
       assertEquals("NOOP",
           FrontendProfile.getCurrent().getInfoString("Iceberg stats mode"));
     }
@@ -437,6 +442,50 @@ public class ComputeStatsStmtIcebergIncrementalTest extends FrontendTestBase {
     assertFalse(deletes.puffin().isSetMetrics_base_snapshot_id());
     assertFalse(deletes.puffin().isSetNdv_bases());
     assertEquals(Collections.emptyList(), deletes.warnings);
+  }
+
+  /** Statistics computed after the delete still describe the table. */
+  @Test
+  public void deletesOfUnchangedTableGiveNoopWithoutChildQueries() throws Exception {
+    IcebergTestTables t = create(SCHEMA);
+    DataFile f0 = t.file(100, null);
+    long bh = t.append(f0, t.file(100, null));
+    registerBlobs(t, bh, 1, 2, 3);
+    long s1 = t.delete(f0);
+    IcebergAnalysisFixture.setLiveRowCount(t, s1, 10);
+    loadWithBase(t, bh);
+
+    try (FrontendProfile.Scope scope = FrontendProfile.createNewWithScope()) {
+      assertNoChildQueries(analyzeIncremental(t));
+      assertEquals("NOOP",
+          FrontendProfile.getCurrent().getInfoString("Iceberg stats mode"));
+    }
+  }
+
+  @Test
+  public void deletesOfHmsIntegratedTableRecountWithoutCurrentRowCount() throws Exception {
+    IcebergTestTables t = ifx.createHiveCatalogTestTable(DB,
+        testName.getMethodName().toLowerCase(), SCHEMA, PartitionSpec.unpartitioned(), 2);
+    DataFile f0 = t.file(100, null);
+    long bh = t.append(f0, t.file(100, null));
+    registerBlobs(t, bh, 1, 2, 3);
+    t.table().updateProperties()
+        .set(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS, "1-4:" + bh).commit();
+    long s1 = t.delete(f0);
+    IcebergTable tbl = ifx.loadHiveCatalogTable(t.db(), t.name());
+    for (Column c : tbl.getColumns()) c.getStats().setNumNulls(0);
+    IcebergAnalysisFixture.publishMetricBases(tbl);
+
+    Analyzed recount = analyzeIncremental(t);
+    assertEquals("SELECT COUNT(*)" + from(t, s1), recount.params.getTbl_stats_query());
+    assertFalse(recount.params.isSetCol_stats_query());
+    assertFalse(recount.params.isSetIceberg_theta_query());
+
+    IcebergAnalysisFixture.setLiveRowCount(t, s1, 10);
+    tbl = ifx.loadHiveCatalogTable(t.db(), t.name());
+    for (Column c : tbl.getColumns()) c.getStats().setNumNulls(0);
+    IcebergAnalysisFixture.publishMetricBases(tbl);
+    assertNoChildQueries(analyzeIncremental(t));
   }
 
   /** Plan of the resolver with other bases, as a defective resolver could build it. */

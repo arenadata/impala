@@ -107,6 +107,10 @@ public final class IcebergStatsBaseResolver {
           Collections.emptyList(), true, null, null, Collections.emptyMap(), null,
           d.warnings, profileInfo, d.profileCounters);
     }
+    if (!d.currentFields.isEmpty()) {
+      metricColumns.removeIf(c -> d.currentFields.contains(c.fieldId()));
+      thetaFieldIds.removeAll(d.currentFields);
+    }
     // NOOP keeps its bases only in the profile.
     boolean withBases = d.mode == Mode.INCREMENTAL;
     return new IcebergStatsPlan(d.mode, s1, metricColumns, thetaFieldIds, false,

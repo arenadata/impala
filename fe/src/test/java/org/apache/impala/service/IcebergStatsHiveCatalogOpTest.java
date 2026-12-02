@@ -143,7 +143,7 @@ public class IcebergStatsHiveCatalogOpTest extends FrontendTestBase {
    * Name of the newest metadata file in the table location. It is found on disk, as the
    * catalog takes the current metadata from HMS, which is what the test checks.
    */
-  private static String newestMetadataFile(org.apache.iceberg.Table iceTbl) {
+  static String newestMetadataFile(org.apache.iceberg.Table iceTbl) {
     File dir = new File(new Path(iceTbl.location(), "metadata").toUri().getPath());
     String[] names = dir.list((d, name) -> name.endsWith(".metadata.json"));
     assertTrue("no metadata files in " + dir, names != null && names.length > 0);

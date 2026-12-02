@@ -66,6 +66,8 @@ import org.apache.impala.thrift.TCounter;
 import org.apache.impala.thrift.TIcebergNdvBase;
 import org.apache.impala.thrift.TIcebergPuffinStatsParams;
 import org.apache.impala.thrift.TQueryOptions;
+import org.apache.impala.thrift.TResultRow;
+import org.apache.impala.thrift.TShowStatsOp;
 import org.apache.impala.util.IcebergUtil.ComputeStatsSnapshotPropertyConverter;
 import org.junit.After;
 import org.junit.Before;
@@ -83,6 +85,7 @@ import org.junit.rules.TestName;
 public class IcebergIncrementalStatsScenarioTest extends FrontendTestBase {
   private static final String DB = "iceberg_incremental_scenario";
   private static final String IDS = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
+  private static final String LIVE_ROWS = IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT;
   private static final String NO_NEW_FILES =
       "No new data files since the last COMPUTE STATS; statistics are up to date.";
   private static final Schema SCHEMA = new Schema(
@@ -363,27 +366,30 @@ public class IcebergIncrementalStatsScenarioTest extends FrontendTestBase {
 
   @Test
   public void noNewFilesIsNoopAndDeletesUpdateRowCountOnly() throws Exception {
-    // The HiveCatalog keeps the row count of its tables in HMS itself, without deletes.
-    checkNoopAndDeletes(hiveTable("_hive", PartitionSpec.unpartitioned(), SCHEMA),
-        false);
+    checkNoopAndDeletes(hiveTable("_hive", PartitionSpec.unpartitioned(), SCHEMA));
     IcebergTestTables t = IcebergTestTables.create(tmp, DB, tableName("_hadoop"),
         SCHEMA, PartitionSpec.unpartitioned(), 2);
     ifx.registerPathA(t, Collections.emptyMap());
-    checkNoopAndDeletes(t, true);
+    checkNoopAndDeletes(t);
   }
 
   /**
-   * After COMPUTE STATS, COMPUTE INCREMENTAL STATS without new snapshots changes nothing,
-   * and after each of two position deletes it sends just the live row count.
+   * COMPUTE INCREMENTAL STATS with valid column bases computes just a missing live row
+   * count. SHOW uses that count while the loaded and computed snapshots match.
    */
-  private void checkNoopAndDeletes(IcebergTestTables t, boolean storesRowCount)
-      throws Exception {
-    t.append(t.file(100, null, rows(0, 20, 1)));
-    // Without the HiveCatalog, NOOP needs the snapshot to be current before COMPUTE
-    // STATS, whose time has only seconds.
-    IcebergAnalysisFixture.awaitSecondAfter(System.currentTimeMillis());
+  private void checkNoopAndDeletes(IcebergTestTables t) throws Exception {
+    long bh = t.append(t.file(100, null, rows(0, 20, 1)));
     ifx.reloadPathA(t);
     compute(t, "compute stats", "FULL");
+
+    // Tables with existing column bases and no saved exact count need one count.
+    t.table().updateProperties().remove(LIVE_ROWS).commit();
+    ifx.reloadPathA(t);
+    Command legacy = analyze(t, "compute incremental stats");
+    assertEquals("FULL", legacy.mode);
+    assertFalse(legacy.params.isSetCol_stats_query());
+    assertEquals(20, apply(t, legacy).getNumRows());
+    assertEquals(bh + ":20", t.table().properties().get(LIVE_ROWS));
     State base = State.of(t);
 
     Command noop = analyze(t, "compute incremental stats");
@@ -397,8 +403,10 @@ public class IcebergIncrementalStatsScenarioTest extends FrontendTestBase {
     assertEquals(base, State.of(t));
 
     for (long deleted = 2; deleted <= 4; deleted += 2) {
-      t.rowDelta(t.positionDeletes(10, 2, null));
-      ifx.reloadPathA(t);
+      long snapshot = t.rowDelta(t.positionDeletes(10, 2, null));
+      IcebergTable before = ifx.reloadPathA(t);
+      assertEquals(-1, before.getComputedLiveRowCount());
+      assertEquals(20, showNdv(t, "id", false));
       Command delete = analyze(t, "compute incremental stats");
       assertEquals("FULL", delete.mode);
       assertFalse(delete.params.isSetCol_stats_query());
@@ -407,12 +415,50 @@ public class IcebergIncrementalStatsScenarioTest extends FrontendTestBase {
       assertEquals(20 - deleted,
           delete.results.params().getTable_stats().getNum_rows());
       IcebergTable tbl = apply(t, delete);
-      if (storesRowCount) assertEquals(20 - deleted, tbl.getNumRows());
+      long liveRows = 20 - deleted;
+      assertEquals(liveRows, tbl.getNumRows());
+      assertEquals(liveRows, tbl.getComputedLiveRowCount());
+      assertEquals(snapshot + ":" + liveRows, t.table().properties().get(LIVE_ROWS));
+      assertEquals(liveRows, frontend_.getTableStats(t.db(), t.name(),
+          TShowStatsOp.TABLE_STATS).getRows().get(0).getColVals().get(0).getLong_val());
+      assertEquals(liveRows, showNdv(t, "id", false));
+      assertEquals(liveRows, showNdv(t, "id", true));
+      assertEquals(20, tbl.getColumn("id").getStats().getNumDistinctValues());
+      assertEquals(20, impalaBlobNdv(t.table(), 1, bh));
       State after = State.of(t);
       assertEquals(base.ids, after.ids);
       assertEquals(base.statsFiles, after.statsFiles);
       assertEquals(base.hmsColumnStats, after.hmsColumnStats);
+
+      boolean readPuffin =
+          BackendConfig.INSTANCE.getBackendCfg().isEnable_reading_puffin_stats();
+      try {
+        for (boolean enabled : new boolean[] {true, false}) {
+          BackendConfig.INSTANCE.getBackendCfg().setEnable_reading_puffin_stats(enabled);
+          tbl = ifx.reloadPathA(t);
+          assertEquals(liveRows, showNdv(t, "id", false));
+          assertEquals(20, tbl.getColumn("id").getStats().getNumDistinctValues());
+        }
+      } finally {
+        BackendConfig.INSTANCE.getBackendCfg().setEnable_reading_puffin_stats(readPuffin);
+        ifx.reloadPathA(t);
+      }
+
+      Command repeat = analyze(t, "compute incremental stats");
+      assertEquals("NOOP", repeat.mode);
+      assertEquals(NO_NEW_FILES, repeat.params.getNo_child_queries_message());
+      assertNull(repeat.results);
     }
+  }
+
+  private static long showNdv(IcebergTestTables t, String column, boolean showMinMax)
+      throws Exception {
+    for (TResultRow row : frontend_.getColumnStats(t.db(), t.name(), showMinMax).getRows()) {
+      if (column.equals(row.getColVals().get(0).getString_val())) {
+        return row.getColVals().get(2).getLong_val();
+      }
+    }
+    throw new AssertionError("Missing SHOW COLUMN STATS row for " + column);
   }
 
   /**

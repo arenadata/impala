@@ -22,6 +22,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -35,6 +36,7 @@ import java.util.Map;
 import org.apache.hadoop.hive.metastore.api.ColumnStatistics;
 import org.apache.hadoop.hive.metastore.api.ColumnStatisticsDesc;
 import org.apache.hadoop.hive.metastore.api.ColumnStatisticsObj;
+import org.apache.hadoop.hive.metastore.api.EnvironmentContext;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -58,7 +60,8 @@ import org.junit.rules.TestName;
 
 /**
  * CatalogHmsStatsWriter against the embedded HMS. The alter function stands in for
- * CatalogOpExecutor#applyAlterTable: it records its argument and calls alter_table.
+ * CatalogOpExecutor#applyAlterTable: it records its arguments and calls alter_table,
+ * with the environment context if there is one.
  */
 public class CatalogHmsStatsWriterTest extends FrontendTestBase {
   private static final String DB = "catalog_hms_stats_writer";
@@ -74,14 +77,25 @@ public class CatalogHmsStatsWriterTest extends FrontendTestBase {
 
   private final List<org.apache.hadoop.hive.metastore.api.Table> altered_ =
       new ArrayList<>();
+  private final List<EnvironmentContext> contexts_ = new ArrayList<>();
+  /** Runs inside the alter function before its HMS call, like another engine. */
+  private Runnable beforeAlter_ = () -> {};
   private final CatalogHmsStatsWriter writer_ = new CatalogHmsStatsWriter(
       ifx.catalog(), NoOpEventSequence.INSTANCE, this::alterTable);
 
-  private void alterTable(org.apache.hadoop.hive.metastore.api.Table msTbl)
-      throws ImpalaException {
+  private void alterTable(org.apache.hadoop.hive.metastore.api.Table msTbl,
+      EnvironmentContext ctx) throws ImpalaException {
     altered_.add(msTbl.deepCopy());
+    contexts_.add(ctx == null ? null : ctx.deepCopy());
+    beforeAlter_.run();
     try (MetaStoreClient client = ifx.catalog().getMetaStoreClient()) {
-      client.getHiveClient().alter_table(msTbl.getDbName(), msTbl.getTableName(), msTbl);
+      if (ctx == null) {
+        client.getHiveClient().alter_table(
+            msTbl.getDbName(), msTbl.getTableName(), msTbl);
+      } else {
+        client.getHiveClient().alter_table_with_environmentContext(
+            msTbl.getDbName(), msTbl.getTableName(), msTbl, ctx);
+      }
     } catch (Exception e) {
       throw new ImpalaRuntimeException("alter_table failed", e);
     }
@@ -166,7 +180,7 @@ public class CatalogHmsStatsWriterTest extends FrontendTestBase {
     org.apache.hadoop.hive.metastore.api.Table cached = hmsTable(tableName());
     org.apache.hadoop.hive.metastore.api.Table stored = cached.deepCopy();
     stored.putToParameters("impala.test.key", "hms");
-    alterTable(stored);
+    alterTable(stored, null);
     cached.putToParameters("impala.test.key", "cache");
 
     assertEquals("hms", writer_.readTableParameters(cached).get("impala.test.key"));
@@ -196,8 +210,9 @@ public class CatalogHmsStatsWriterTest extends FrontendTestBase {
         t.msTable(Collections.singletonMap(IcebergTable.METADATA_LOCATION, "file:/x"));
     ImpalaRuntimeException alterFailure = new ImpalaRuntimeException("alter failed");
     CatalogHmsStatsWriter writer = new CatalogHmsStatsWriter(ifx.catalog(),
-        NoOpEventSequence.INSTANCE, m -> {
+        NoOpEventSequence.INSTANCE, (m, ctx) -> {
           altered_.add(m.deepCopy());
+          contexts_.add(ctx);
           throw alterFailure;
         });
     try {
@@ -209,6 +224,160 @@ public class CatalogHmsStatsWriterTest extends FrontendTestBase {
     assertEquals(1, altered_.size());
     assertEquals("file:/x",
         altered_.get(0).getParameters().get(IcebergTable.METADATA_LOCATION));
+    assertNull(contexts_.get(0));
+  }
+
+  /** Commits of a synchronized table go through HMS itself. */
+  @Test
+  public void synchronizedTableIsAlteredWithoutCondition() throws Exception {
+    ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, true);
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    msTbl.putToParameters("impala.test.key", "v");
+
+    writer_.alterTableProperties(msTbl);
+
+    assertEquals(Collections.singletonList(null), contexts_);
+    assertEquals("v", hmsTable(tableName()).getParameters().get("impala.test.key"));
+  }
+
+  @Test
+  public void hiveCatalogWriteExpectsMetadataLocationReadFromHms() throws Exception {
+    org.apache.iceberg.Table iceTbl =
+        ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    org.apache.hadoop.hive.metastore.api.Table stale = hmsTable(tableName());
+    ifx.appendDataFile(iceTbl);
+    String current = metadataLocation(iceTbl);
+
+    writer_.alterTableProperties(stale);
+
+    assertEquals(1, contexts_.size());
+    assertExpects(current, contexts_.get(0));
+  }
+
+  private static void assertExpects(String location, EnvironmentContext ctx) {
+    assertNotNull("write without condition", ctx);
+    assertEquals(IcebergTable.METADATA_LOCATION,
+        ctx.getProperties().get("expected_parameter_key"));
+    assertEquals(location, ctx.getProperties().get("expected_parameter_value"));
+  }
+
+  @Test
+  public void changedLocationIsRetriedWithSameParameters() throws Exception {
+    org.apache.iceberg.Table iceTbl =
+        ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    String read = msTbl.getParameters().get(IcebergTable.METADATA_LOCATION);
+    msTbl.putToParameters("impala.test.key", "v");
+    List<String> committed = new ArrayList<>();
+    beforeAlter_ = () -> {
+      if (altered_.size() > 1) return;
+      ifx.appendDataFile(iceTbl);
+      committed.add(metadataLocation(iceTbl));
+    };
+
+    writer_.alterTableProperties(msTbl);
+
+    String current = committed.get(0);
+    assertNotEquals(read, current);
+    org.apache.hadoop.hive.metastore.api.Table hms = hmsTable(tableName());
+    assertEquals(current, hms.getParameters().get(IcebergTable.METADATA_LOCATION));
+    assertEquals("v", hms.getParameters().get("impala.test.key"));
+    assertEquals(2, contexts_.size());
+    assertExpects(read, contexts_.get(0));
+    assertExpects(current, contexts_.get(1));
+    org.apache.hadoop.hive.metastore.api.Table retried = altered_.get(1);
+    assertEquals(current, retried.getParameters().get(IcebergTable.METADATA_LOCATION));
+    assertEquals(read,
+        retried.getParameters().get(IcebergTable.PREVIOUS_METADATA_LOCATION));
+    assertEquals("v", retried.getParameters().get("impala.test.key"));
+  }
+
+  @Test
+  public void fieldUpdateRetriesWithLatestUnrelatedField() throws Exception {
+    org.apache.iceberg.Table iceTbl =
+        ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    String ids = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    IcebergStatsUpdater.FieldUpdate fields = new IcebergStatsUpdater.FieldUpdate(
+        msTbl.getParameters(), Collections.singleton(1));
+    msTbl.putToParameters(ids, "1:100");
+    beforeAlter_ = () -> {
+      if (altered_.size() == 1) iceTbl.updateProperties().set(ids, "2:200").commit();
+    };
+
+    writer_.alterTableProperties(msTbl, fields);
+
+    assertEquals(2, altered_.size());
+    org.apache.hadoop.hive.metastore.api.Table hms = hmsTable(tableName());
+    assertEquals("1:100,2:200", hms.getParameters().get(ids));
+    assertEquals(metadataLocation(iceTbl),
+        hms.getParameters().get(IcebergTable.METADATA_LOCATION));
+  }
+
+  @Test
+  public void fieldUpdateRefusesSameFieldChangedInHms() throws Exception {
+    ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    String ids = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    IcebergStatsUpdater.FieldUpdate fields = new IcebergStatsUpdater.FieldUpdate(
+        msTbl.getParameters(), Collections.singleton(1));
+    org.apache.hadoop.hive.metastore.api.Table concurrent = msTbl.deepCopy();
+    concurrent.putToParameters(ids, "1:200");
+    alterTable(concurrent, null);
+    msTbl.putToParameters(ids, "1:100");
+    try {
+      writer_.alterTableProperties(msTbl, fields);
+      fail("updated a field changed by another writer");
+    } catch (ImpalaRuntimeException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("changed concurrently"));
+    }
+    assertEquals("1:200", hmsTable(tableName()).getParameters().get(ids));
+    assertEquals(1, altered_.size());
+  }
+
+  @Test
+  public void locationChangedBeforeEveryAttemptFailsAfterThree() throws Exception {
+    org.apache.iceberg.Table iceTbl =
+        ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    msTbl.putToParameters("impala.test.key", "v");
+    beforeAlter_ = () -> ifx.appendDataFile(iceTbl);
+
+    try {
+      writer_.alterTableProperties(msTbl);
+      fail("no error with the metadata location changed before every write");
+    } catch (ImpalaRuntimeException e) {
+      assertEquals("Table " + DB + "." + tableName() + " was modified concurrently "
+          + "while its statistics were written; retry the command.", e.getMessage());
+      assertNotNull(e.getCause());
+    }
+    assertEquals(3, altered_.size());
+    org.apache.hadoop.hive.metastore.api.Table hms = hmsTable(tableName());
+    assertEquals(metadataLocation(iceTbl),
+        hms.getParameters().get(IcebergTable.METADATA_LOCATION));
+    assertFalse(hms.getParameters().containsKey("impala.test.key"));
+  }
+
+  @Test
+  public void failureWithUnchangedLocationIsRethrown() throws Exception {
+    ifx.createHiveCatalogTable(DB, tableName(), SCHEMA, false);
+    org.apache.hadoop.hive.metastore.api.Table msTbl = hmsTable(tableName());
+    ImpalaRuntimeException alterFailure = new ImpalaRuntimeException("alter failed");
+    CatalogHmsStatsWriter writer = new CatalogHmsStatsWriter(ifx.catalog(),
+        NoOpEventSequence.INSTANCE, (m, ctx) -> {
+          contexts_.add(ctx);
+          throw alterFailure;
+        });
+
+    try {
+      writer.alterTableProperties(msTbl);
+      fail("no error from alter function");
+    } catch (ImpalaRuntimeException e) {
+      assertSame(alterFailure, e);
+    }
+    assertEquals(1, contexts_.size());
+    assertExpects(msTbl.getParameters().get(IcebergTable.METADATA_LOCATION),
+        contexts_.get(0));
   }
 
   @Test

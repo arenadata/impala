@@ -267,34 +267,104 @@ public class IcebergTableLoadStatsTest extends FrontendTestBase {
   }
 
   /**
-   * Snapshots of equal time cannot be committed on purpose, so the time of the ids
-   * snapshot is faked on a spy of the table.
+   * Returns a spy of 't' whose snapshot 'snapshotId' has the time 'timestampMillis'.
+   * Snapshots of such times cannot be committed on purpose.
    */
+  private static Table withSnapshotTime(IcebergTestTables t, long snapshotId,
+      long timestampMillis) {
+    Table table = t.table();
+    Snapshot real = table.snapshot(snapshotId);
+    Snapshot faked = mock(Snapshot.class);
+    when(faked.snapshotId()).thenReturn(snapshotId);
+    when(faked.parentId()).thenReturn(real.parentId());
+    when(faked.timestampMillis()).thenReturn(timestampMillis);
+    Table spyTable = spy(table);
+    doReturn(faked).when(spyTable).snapshot(snapshotId);
+    return spyTable;
+  }
+
+  private static Map<Integer, PuffinStatsRecord> loadPuffin(IcebergTestTables t,
+      Table table, Long idsSnapshot) {
+    Map<Integer, Long> fieldIdsWithHmsStats = idsSnapshot == null ?
+        Collections.emptyMap() : Collections.singletonMap(S_FIELD, idsSnapshot);
+    return PuffinStatsLoader.loadPuffinStats(
+        table, t.db() + "." + t.name(), fieldIdsWithHmsStats);
+  }
+
   @Test
-  public void equalSnapshotTimeUsesBlob() throws Exception {
+  public void equalSnapshotTimeFollowsAncestorChain() throws Exception {
     IcebergTestTables t = newTable();
     long s1 = t.append(t.file(10, null));
     long s2 = t.append(t.file(10, null));
     CompactSketch sketch = distinctStrings(5);
     addStats(t, s1, PuffinFixtures.blob(S_FIELD, s1, sketch).ndvProperty(null));
-    Table table = t.table();
-    Map<Integer, Long> fieldIdsWithHmsStats = Collections.singletonMap(S_FIELD, s2);
-    String tblName = t.db() + "." + t.name();
+    Table sameTime = withSnapshotTime(t, s2, t.table().snapshot(s1).timestampMillis());
 
-    Map<Integer, PuffinStatsRecord> realTimes = PuffinStatsLoader.loadPuffinStats(
-        table, tblName, fieldIdsWithHmsStats);
-    assertFalse("ids snapshot is newer than the blob", realTimes.containsKey(S_FIELD));
+    assertFalse("ids snapshot is a descendant of the blob snapshot",
+        loadPuffin(t, sameTime, s2).containsKey(S_FIELD));
+    Map<Integer, PuffinStatsRecord> sameSnapshot = loadPuffin(t, sameTime, s1);
+    assertEquals(s1, sameSnapshot.get(S_FIELD).snapshotId);
+    assertEquals(estimate(sketch), sameSnapshot.get(S_FIELD).ndv);
+  }
 
-    Table spyTable = spy(table);
-    Snapshot sameTime = mock(Snapshot.class);
-    when(sameTime.snapshotId()).thenReturn(s2);
-    when(sameTime.timestampMillis()).thenReturn(table.snapshot(s1).timestampMillis());
-    doReturn(sameTime).when(spyTable).snapshot(s2);
-    Map<Integer, PuffinStatsRecord> equalTimes = PuffinStatsLoader.loadPuffinStats(
-        spyTable, tblName, fieldIdsWithHmsStats);
-    assertTrue(equalTimes.containsKey(S_FIELD));
-    assertEquals(s1, equalTimes.get(S_FIELD).snapshotId);
-    assertEquals(estimate(sketch), equalTimes.get(S_FIELD).ndv);
+  @Test
+  public void closerAncestorBlobWinsOverLaterTime() throws Exception {
+    IcebergTestTables t = newTable();
+    long s1 = t.append(t.file(10, null));
+    long s2 = t.append(t.file(10, null));
+    CompactSketch older = distinctStrings(3);
+    CompactSketch newer = distinctStrings(11);
+    addStats(t, s1, PuffinFixtures.blob(S_FIELD, s1, older).ndvProperty(null));
+    addStats(t, s2, PuffinFixtures.blob(S_FIELD, s2, newer).ndvProperty(null));
+    Table laterParent = withSnapshotTime(t, s1,
+        t.table().snapshot(s2).timestampMillis() + 60_000);
+
+    Map<Integer, PuffinStatsRecord> res = loadPuffin(t, laterParent, null);
+    assertEquals(s2, res.get(S_FIELD).snapshotId);
+    assertEquals(estimate(newer), res.get(S_FIELD).ndv);
+  }
+
+  @Test
+  public void rolledBackBlobIsIgnored() throws Exception {
+    IcebergTestTables t = newTable();
+    long s1 = t.append(t.file(10, null));
+    long s2 = t.append(t.file(10, null));
+    CompactSketch kept = distinctStrings(3);
+    addStats(t, s1, PuffinFixtures.blob(S_FIELD, s1, kept).ndvProperty(null));
+    addStats(t, s2, PuffinFixtures.blob(S_FIELD, s2, distinctStrings(11))
+        .ndvProperty(null));
+    register(t, null);
+    t.rollbackTo(s1);
+    assertEquals(estimate(kept), loadNdv(t, "s"));
+  }
+
+  @Test
+  public void onlyRolledBackBlobUsesHms() throws Exception {
+    IcebergTestTables t = newTable();
+    long s1 = t.append(t.file(10, null));
+    long s2 = t.append(t.file(10, null));
+    addStats(t, s2, PuffinFixtures.blob(S_FIELD, s2, distinctStrings(11))
+        .ndvProperty(null));
+    register(t, null);
+    t.rollbackTo(s1);
+    long s3 = t.append(t.file(10, null));
+    assertEquals(HMS_NDV, loadNdv(t, "s"));
+    assertEquals(Long.valueOf(s1), t.table().snapshot(s3).parentId());
+  }
+
+  @Test
+  public void rolledBackIdsSnapshotUsesBlob() throws Exception {
+    IcebergTestTables t = newTable();
+    long s1 = t.append(t.file(10, null));
+    long s2 = t.append(t.file(10, null));
+    CompactSketch sketch = distinctStrings(6);
+    addStats(t, s1, PuffinFixtures.blob(S_FIELD, s1, sketch).ndvProperty(null));
+    // The ids snapshot is later than the blob one but left the chain of the table.
+    register(t, ids(S_FIELD, s2));
+    assertEquals(HMS_NDV, loadNdv(t, "s"));
+    t.rollbackTo(s1);
+    t.append(t.file(10, null));
+    assertEquals(estimate(sketch), loadNdv(t, "s"));
   }
 
   @Test

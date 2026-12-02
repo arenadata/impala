@@ -134,6 +134,15 @@ public class FakeHmsStatsWriter implements IcebergStatsUpdater.HmsStatsWriter {
   }
 
   @Override
+  public void alterTableProperties(Table msTbl, IcebergStatsUpdater.FieldUpdate fields)
+      throws ImpalaException {
+    if (storedParams_ != null) {
+      fields.rebase(storedParams_, msTbl.getParameters(), msTbl.getTableName());
+    }
+    alterTableProperties(msTbl);
+  }
+
+  @Override
   public Map<String, String> readTableParameters(Table msTbl) throws ImpalaException {
     if (failParameterRead_) {
       throw new ImpalaRuntimeException("Injected HMS failure of getTable");

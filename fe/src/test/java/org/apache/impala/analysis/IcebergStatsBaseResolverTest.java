@@ -132,7 +132,7 @@ public class IcebergStatsBaseResolverTest extends FrontendTestBase {
       c.getStats().setNumNulls(0);
       c.getStats().setNumDistinctValues(NDV);
     }
-    return tbl;
+    return IcebergAnalysisFixture.publishMetricBases(tbl);
   }
 
   /** Impala theta blobs of every theta column of SCHEMA at 'snapshotId'. */
@@ -540,13 +540,13 @@ public class IcebergStatsBaseResolverTest extends FrontendTestBase {
   }
 
   @Test
-  public void emptyGapGivesNoopAndOnlyDeletesGiveFullWithoutColumns()
-      throws Exception {
+  public void emptyGapIsNoopAndFreshDeletesAreFullWithoutColumns() throws Exception {
     IcebergTestTables t = create("", SCHEMA);
     DataFile f0 = t.file(100, null);
     long bh = t.append(f0, t.file(100, null));
     registerImpalaBlobs(t, bh);
-    Map<String, String> ids = IcebergAnalysisFixture.computedAfterNow("1-5:" + bh);
+    Map<String, String> ids = param(IDS, "1-5:" + bh);
+    IcebergAnalysisFixture.setLiveRowCount(t, bh, 10);
 
     IcebergStatsPlan plan = resolve(loadWithStats(t, ids), true, false);
     assertGapProfile(plan, Mode.NOOP, bh, bh, 0, 0, 0);
@@ -570,6 +570,26 @@ public class IcebergStatsBaseResolverTest extends FrontendTestBase {
     assertTrue(plan.ndvBases().isEmpty());
     assertNull(plan.reason());
     assertTrue(plan.warnings().isEmpty());
+  }
+
+  @Test
+  public void scopedRepairKeepsCurrentForeignSketchAndRebuildsMissingSketch()
+      throws Exception {
+    IcebergTestTables t = create("", SCHEMA);
+    long target = t.append(t.file(100, null));
+    List<BlobSpec> blobs = new ArrayList<>();
+    for (int field : Arrays.asList(1, 2, 4)) {
+      blobs.add(PuffinFixtures.blob(field, target, new byte[] {1, 2, 3})
+          .ndvProperty(Long.toString(NDV)));
+    }
+    t.setStats(target, PuffinFixtures.write(t.table(), target, blobs));
+    // id lacks a metrics base and ts lacks a sketch. s and d have current foreign
+    // sketches, and the binary column needs only its verified HMS metrics.
+    IcebergTable tbl = loadWithStats(t, param(IDS, "2-5:" + target));
+    IcebergStatsPlan plan = resolve(tbl, true, false);
+    assertEquals(Mode.FULL, plan.mode());
+    assertEquals(Arrays.asList("id", "ts"), sourceSql(plan));
+    assertEquals(Arrays.asList(1, 5), plan.thetaFieldIds());
   }
 
   @Test

@@ -268,7 +268,7 @@ public class IcebergIncrementalReconcilerTest extends IcebergStatsUpdaterTestBas
   }
 
   @Test
-  public void onlyBooleanAfterLostHmsWriteIsAlreadyApplied() throws Exception {
+  public void booleanReplayChecksCountsEvenThoughHmsHasNoNdv() throws Exception {
     IcebergTestTables t = create();
     IcebergTable tbl = ifx.addPathB(t, Collections.emptyMap());
     long b = base(t, tbl, TIcebergStatsMode.FULL, COLUMNS);
@@ -282,6 +282,10 @@ public class IcebergIncrementalReconcilerTest extends IcebergStatsUpdaterTestBas
     hms_.setStoredStats(beforeS1);
 
     assertEquals(Verdict.ALREADY_APPLIED, reconcile(tbl, params).verdict);
+
+    beforeS1.get("b").getStatsData().getBooleanStats().setNumTrues(8);
+    hms_.setStoredStats(beforeS1);
+    assertEquals(Verdict.BASE_MISMATCH, reconcile(tbl, params).verdict);
   }
 
   @Test
@@ -522,8 +526,7 @@ public class IcebergIncrementalReconcilerTest extends IcebergStatsUpdaterTestBas
     TIcebergPuffinStatsParams p = params.getIceberg_puffin_stats();
     // As apply() passes it after takeStoredIds: the stored ids of the cached table.
     org.apache.hadoop.hive.metastore.api.Table msTbl = tbl.getMetaStoreTable().deepCopy();
-    String ids = hms_.readTableParameters(msTbl).get(IDS);
-    if (ids != null) msTbl.putToParameters(IDS, ids);
+    msTbl.getParameters().putAll(hms_.readTableParameters(msTbl));
     Set<Integer> fieldIds = new TreeSet<>(p.getColumn_field_ids().values());
     mark_ = hms_.calls().size();
     tbl.writeLock().lock();

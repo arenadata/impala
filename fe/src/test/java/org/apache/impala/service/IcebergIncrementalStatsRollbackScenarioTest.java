@@ -184,7 +184,6 @@ public class IcebergIncrementalStatsRollbackScenarioTest extends FrontendTestBas
         2);
     ifx.registerPathA(t, Collections.emptyMap());
     long bh = t.append(t.file(100, null, rows(0, 20)));
-    IcebergAnalysisFixture.awaitSecondAfter(System.currentTimeMillis());
     ifx.reloadPathA(t);
     Command full = analyze(t, "compute stats");
     assertEquals("FULL", full.mode);
@@ -196,10 +195,11 @@ public class IcebergIncrementalStatsRollbackScenarioTest extends FrontendTestBas
     ifx.reloadPathA(t);
     computeRowCount(t, 18, columns);
 
-    // The snapshot is the base again, but HMS has the row count of the deletes.
+    // The stored count is for the delete snapshot. The fallback describes the base.
     t.rollbackTo(bh);
-    IcebergAnalysisFixture.awaitSecondAfter(System.currentTimeMillis());
-    assertEquals(18, ifx.reloadPathA(t).getNumRows());
+    IcebergTable rolledBack = ifx.reloadPathA(t);
+    assertEquals(-1, rolledBack.getComputedLiveRowCount());
+    assertEquals(20, rolledBack.getNumRows());
     computeRowCount(t, 20, columns);
 
     Command noop = analyze(t, "compute incremental stats");

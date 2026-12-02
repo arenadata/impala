@@ -54,6 +54,7 @@ import org.apache.impala.catalog.iceberg.FailingCommitTables.Failure;
 import org.apache.impala.catalog.iceberg.FailingCommitTables.Mode;
 import org.apache.impala.catalog.iceberg.FailingFileIO;
 import org.apache.impala.catalog.iceberg.IcebergPuffinStatsWriter;
+import org.apache.impala.catalog.iceberg.IcebergStatsFingerprint;
 import org.apache.impala.catalog.iceberg.IcebergTestTables;
 import org.apache.impala.catalog.iceberg.PuffinFixtures;
 import org.apache.impala.common.ImpalaRuntimeException;
@@ -391,14 +392,24 @@ public class IcebergStatsUpdaterIncrementalTest extends IcebergStatsUpdaterIncre
     List<StatisticsFile> files = t.table().statisticsFiles();
     Map<String, String> hmsParams = withoutIds(hms_.readTableParameters(msTbl(tbl,
         integration)));
+    Map<String, String> expectedDigests = IcebergStatsFingerprint.properties(
+        integration ? t.table().properties() : hmsParams);
+    assertEquals(COLUMNS.size(), expectedDigests.size());
+    for (String column : Arrays.asList("i", "s")) {
+      String key = IcebergStatsFingerprint.key(fieldId(column));
+      assertTrue(expectedDigests.remove(key) != null);
+      hmsParams.remove(key);
+    }
     String statsTime = t.table().properties().get(LAST_COMPUTE_STATS_TIME);
     int mark = hms_.calls().size();
 
     assertFails(() -> apply(tbl, requestMsTbl(tbl, integration), params),
         IcebergStatsBaseMismatchException.class, mismatch(tbl.getFullName(), "i, s"));
 
-    Map<Integer, Long> rest = idsOf(Arrays.asList("bin", "d"), b);
+    Map<Integer, Long> rest = idsOf(Arrays.asList("b", "bin", "d"), b);
     assertEquals(rest, storedIds(t, tbl, integration));
+    assertEquals(expectedDigests, IcebergStatsFingerprint.properties(integration
+        ? t.table().properties() : hms_.readTableParameters(msTbl(tbl, false))));
     assertEquals(files, t.table().statisticsFiles());
     List<Method> calls = callsAfter(mark);
     assertFalse(calls.contains(Method.UPDATE_COLUMN_STATS));
@@ -460,7 +471,7 @@ public class IcebergStatsUpdaterIncrementalTest extends IcebergStatsUpdaterIncre
     // The repeated RPC compensates again.
     assertFails(() -> apply(tbl, msTbl(tbl, integration), params),
         IcebergStatsBaseMismatchException.class, mismatch);
-    assertEquals(idsOf(Arrays.asList("bin", "d"), b), storedIds(t, tbl, integration));
+    assertEquals(idsOf(Arrays.asList("b", "bin", "d"), b), storedIds(t, tbl, integration));
   }
 
   private void mismatchHmsNdv() {

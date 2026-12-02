@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import javax.annotation.Nullable;
 
@@ -63,6 +64,7 @@ import org.apache.impala.catalog.PrimitiveType;
 import org.apache.impala.catalog.Type;
 import org.apache.impala.catalog.events.MetastoreEvents.MetastoreEventPropertyKey;
 import org.apache.impala.catalog.iceberg.IcebergPuffinStatsWriter;
+import org.apache.impala.catalog.iceberg.IcebergStatsFingerprint;
 import org.apache.impala.catalog.iceberg.IcebergStatsMerger;
 import org.apache.impala.common.ImpalaException;
 import org.apache.impala.common.ImpalaRuntimeException;
@@ -92,6 +94,7 @@ public class IcebergStatsUpdater {
   private static final Logger LOG = LoggerFactory.getLogger(IcebergStatsUpdater.class);
 
   private static final String IDS = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
+  private static final String LIVE_ROWS = IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT;
 
   private static final IcebergPuffinStatsWriter PUFFIN_WRITER =
       new IcebergPuffinStatsWriter();
@@ -100,6 +103,12 @@ public class IcebergStatsUpdater {
   @FunctionalInterface
   public interface FreshTableLoader {
     org.apache.iceberg.Table load(IcebergTable t) throws ImpalaException;
+  }
+
+  /** Stages the changes of the caller in the transaction of a TRUNCATE. */
+  @FunctionalInterface
+  public interface Stager {
+    void stage(Transaction txn) throws ImpalaException;
   }
 
   /** HMS side of the statistics write. */
@@ -112,6 +121,10 @@ public class IcebergStatsUpdater {
      */
     void alterTableProperties(org.apache.hadoop.hive.metastore.api.Table msTbl)
         throws ImpalaException;
+
+    /** Publishes a field update against the current HMS values under its writer lock. */
+    void alterTableProperties(org.apache.hadoop.hive.metastore.api.Table msTbl,
+        FieldUpdate fields) throws ImpalaException;
 
     /** Parameters of the table 'msTbl' as stored in HMS now. */
     Map<String, String> readTableParameters(
@@ -127,6 +140,7 @@ public class IcebergStatsUpdater {
 
   static final class ColumnResult {
     final String colName;
+    final Type type;
     final TColumnStats stats;
     /** Null for columns without a theta sketch. */
     @Nullable final byte[] sketch;
@@ -135,9 +149,10 @@ public class IcebergStatsUpdater {
     /** Null if HMS keeps no statistics for the column type. */
     @Nullable final ColumnStatisticsObj hmsStats;
 
-    ColumnResult(String colName, TColumnStats stats, @Nullable byte[] sketch, long ndv,
+    ColumnResult(String colName, Type type, TColumnStats stats, @Nullable byte[] sketch, long ndv,
         @Nullable ColumnStatisticsObj hmsStats) {
       this.colName = colName;
+      this.type = type;
       this.stats = stats;
       this.sketch = sketch;
       this.ndv = ndv;
@@ -182,6 +197,9 @@ public class IcebergStatsUpdater {
     checkAgainstAnalysis(table, fresh, p);
     takeStoredIds(fresh, msTbl, integrated(msTbl), hms);
     Set<Integer> fieldIds = new TreeSet<>(p.getColumn_field_ids().values());
+    FieldUpdate hmsFields = new FieldUpdate(msTbl.getParameters(), fieldIds);
+    FieldUpdate icebergFields = new FieldUpdate(fresh.properties(),
+        integrated(msTbl) ? fieldIds : null);
     switch (reconcile(table, fresh, msTbl, p, fieldIds, hms)) {
       case ALREADY_APPLIED: return fieldIds.size();
       case CONFLICT:
@@ -198,6 +216,7 @@ public class IcebergStatsUpdater {
     if (newIds != null && newIds.isEmpty() && integrated) {
       try {
         commit(() -> setIdsKnownToHms(fresh, msTbl));
+        icebergFields = new FieldUpdate(fresh.properties(), fieldIds);
       } catch (UnknownOutcomeException e) {
         LOG.error("Commit state of statistics of table {} snapshot {} is unknown: run "
             + "COMPUTE STATS", table.getFullName(), s1, e.failure);
@@ -215,10 +234,17 @@ public class IcebergStatsUpdater {
     try {
       RegistrationGuard guard = new RegistrationGuard(ops(fresh), table.getFullName(),
           Collections.singletonMap(s1, registeredPath(fresh, s1)),
-          s1 == -1 ? Collections.emptySet() : Collections.singleton(s1));
+          s1 == -1 ? Collections.emptySet() : Collections.singleton(s1), icebergFields);
       txn = Transactions.newTransaction(fresh.name(), guard);
       if (file != null) txn.updateStatistics().setStatistics(file).commit();
+      for (Map.Entry<Integer, ColumnResult> entry : results.entrySet()) {
+        ColumnResult col = entry.getValue();
+        String fingerprint = p.isSampled() ? null
+            : IcebergStatsFingerprint.of(s1, col.type, col.hmsStats);
+        putParameter(msTbl, IcebergStatsFingerprint.key(entry.getKey()), fingerprint);
+      }
       staged = stageProperties(txn, msTbl, newIds, integrated);
+      stageComputedLiveRowCount(txn, params, staged);
     } catch (RuntimeException e) {
       throw registerFailed(table, fresh, s1, file, e);
     }
@@ -227,7 +253,8 @@ public class IcebergStatsUpdater {
         commit(txn::commitTransaction);
       } catch (UnknownOutcomeException e) {
         if (!committed(table, fresh, msTbl, newIds, fieldIds, s1, file, staged, hms, e)) {
-          throw registerFailed(table, fresh, s1, file, e.failure);
+          // The commit may still publish the file after this read.
+          throw unknownState(table, "COMPUTE STATS", e.failure);
         }
       } catch (RuntimeException e) {
         throw registerFailed(table, fresh, s1, file, e);
@@ -236,7 +263,7 @@ public class IcebergStatsUpdater {
     }
     try {
       if (!integrated) {
-        hms.alterTableProperties(msTbl);
+        hms.alterTableProperties(msTbl, hmsFields);
         timeline.markEvent("Updated table properties");
       }
       if (fieldIds.isEmpty()) return 0;
@@ -247,15 +274,17 @@ public class IcebergStatsUpdater {
       }
       return colStats.getStatsObjSize();
     } catch (ImpalaException | RuntimeException e) {
-      compensate(table, fresh, msTbl, newIds, fieldIds, s1, integrated, hms);
+      compensate(table, fresh, msTbl, newIds, fieldIds, s1, integrated, hms,
+          msTbl.getParameters());
       throw e;
     }
   }
 
   /**
    * Looks for the trace of the commit of unknown outcome in a fresh load: the
-   * registered file of 's1' or, without a file, the staged snapshot ids property; the
-   * other staged properties only if the ids are not staged. If the table cannot be
+   * registered file of 's1' or, without a file, the staged snapshot ids and live row
+   * count properties. Uses other staged properties if neither is staged. If the table
+   * cannot be
    * loaded, the outcome stays unknown: the file is kept, since it may be registered,
    * and the columns of the command are removed from the ids.
    */
@@ -271,7 +300,8 @@ public class IcebergStatsUpdater {
       e.failure.addSuppressed(loadError);
       LOG.error("Commit state of statistics of table {} snapshot {} is unknown: run "
           + "COMPUTE STATS", table.getFullName(), s1, e.failure);
-      compensate(table, fresh, msTbl, newIds, fieldIds, s1, integrated(msTbl), hms);
+      compensate(table, fresh, msTbl, newIds, fieldIds, s1, integrated(msTbl), hms,
+          msTbl.getParameters());
       throw unknownState(table, "COMPUTE STATS", e.failure);
     }
     boolean applied;
@@ -279,11 +309,30 @@ public class IcebergStatsUpdater {
       applied = file.path().equals(registeredPath(reloaded, s1));
     } else {
       Map<String, String> props = reloaded.properties();
-      // Another engine may change the other properties before the reload.
-      Map<String, String> traces = staged.containsKey(IDS)
-          ? Collections.singletonMap(IDS, staged.get(IDS)) : staged;
-      applied = traces.entrySet().stream().allMatch(
-          p -> Objects.equals(p.getValue(), props.get(p.getKey())));
+      // Another writer may advance unrelated bases during the reload. Compare only
+      // our fields. On a recompute at the same snapshot the digest can be the only
+      // evidence that the new metrics were published.
+      if (staged.containsKey(IDS)) {
+        Map<Integer, Long> actualIds =
+            ComputeStatsSnapshotPropertyConverter.stringToMap(props.get(IDS));
+        Map<Integer, Long> expectedIds =
+            ComputeStatsSnapshotPropertyConverter.stringToMap(staged.get(IDS));
+        boolean integrated = integrated(msTbl);
+        applied = fieldIds.stream().allMatch(id -> {
+          String key = IcebergStatsFingerprint.key(id);
+          String expected = integrated ? msTbl.getParameters().get(key) : null;
+          return Objects.equals(actualIds.get(id), expectedIds.get(id))
+              && Objects.equals(props.get(key), expected);
+        });
+        if (staged.containsKey(LIVE_ROWS)) {
+          applied &= Objects.equals(staged.get(LIVE_ROWS), props.get(LIVE_ROWS));
+        }
+      } else {
+        Map<String, String> traces = staged.containsKey(LIVE_ROWS)
+            ? Collections.singletonMap(LIVE_ROWS, staged.get(LIVE_ROWS)) : staged;
+        applied = traces.entrySet().stream().allMatch(
+            p -> Objects.equals(p.getValue(), props.get(p.getKey())));
+      }
     }
     if (applied) {
       LOG.warn("Statistics of table {} snapshot {} were committed despite the failure",
@@ -299,14 +348,16 @@ public class IcebergStatsUpdater {
   private static void compensate(IcebergTable table, org.apache.iceberg.Table fresh,
       org.apache.hadoop.hive.metastore.api.Table msTbl,
       @Nullable Map<Integer, Long> newIds, Set<Integer> fieldIds, long s1,
-      boolean integrated, HmsStatsWriter hms) {
+      boolean integrated, HmsStatsWriter hms, Map<String, String> icebergBaseline) {
     if (newIds == null) return;
-    Map<Integer, Long> ids = new TreeMap<>(newIds);
-    ids.keySet().removeAll(fieldIds);
-    if (ids.equals(newIds)) return;
+    Map<Integer, Long> ids = ComputeStatsSnapshotPropertyConverter.stringToMap(
+        msTbl.getParameters().get(IDS));
+    if (!ids.keySet().removeAll(fieldIds)) return;
     runUninterrupted(() -> {
       try {
-        writeIds(table, fresh, msTbl, ids, integrated, hms);
+        FieldUpdate fields = new FieldUpdate(msTbl.getParameters(), fieldIds);
+        writeIds(table, fresh, msTbl, ids, integrated, hms, fields,
+            new FieldUpdate(icebergBaseline, fieldIds), false);
       } catch (ImpalaException | UnknownOutcomeException | RuntimeException e) {
         LOG.error("Failed to remove the failed columns from the snapshot ids of table {} "
             + "snapshot {}: run COMPUTE STATS", table.getFullName(), s1, e);
@@ -316,30 +367,41 @@ public class IcebergStatsUpdater {
 
   /**
    * Removes the columns 'colNames' from the snapshot ids before HMS statistics that
-   * come without Iceberg statistics parameters are written for them. Records the ids
-   * in 'msTbl', which the caller writes afterwards; writes no column statistics.
+   * come without Iceberg statistics parameters are written for them. Invalidates the
+   * exact row count if the request supplies replacement table stats without provenance.
+   * Records the ids in 'msTbl', which the caller writes afterwards.
    */
   public void detachColumns(IcebergTable table,
       org.apache.hadoop.hive.metastore.api.Table msTbl, Collection<String> colNames,
-      HmsStatsWriter hms) throws ImpalaException {
+      boolean replaceTableStats, HmsStatsWriter hms) throws ImpalaException {
     Preconditions.checkState(table.isWriteLockedByCurrentThread());
     org.apache.iceberg.Table fresh = load(table);
     takeStoredIds(fresh, msTbl, integrated(msTbl), hms);
     Map<Integer, Long> ids =
         ComputeStatsSnapshotPropertyConverter.stringToMap(msTbl.getParameters().get(IDS));
     Map<Integer, Long> detached = new TreeMap<>(ids);
+    Set<Integer> fieldIds = new HashSet<>();
     for (String colName : colNames) {
       Types.NestedField field = fresh.schema().caseInsensitiveFindField(colName);
-      if (field != null) detached.remove(field.fieldId());
+      if (field != null) {
+        fieldIds.add(field.fieldId());
+        detached.remove(field.fieldId());
+      }
     }
     boolean integrated = integrated(msTbl);
     // Without HMS integration a copy left in the Iceberg properties is stale.
-    if (detached.equals(ids) && (integrated || !fresh.properties().containsKey(IDS))) {
+    boolean dropLiveRows = replaceTableStats
+        && fresh.properties().containsKey(LIVE_ROWS);
+    if (detached.equals(ids) && !dropLiveRows
+        && (integrated || !fresh.properties().containsKey(IDS))) {
       takeHmsMetadataLocation(msTbl, integrated, hms);
       return;
     }
     try {
-      writeIds(table, fresh, msTbl, detached, integrated, hms);
+      writeIds(table, fresh, msTbl, detached, integrated, hms,
+          new FieldUpdate(msTbl.getParameters(), fieldIds),
+          new FieldUpdate(fresh.properties(), integrated ? fieldIds : null),
+          dropLiveRows);
     } catch (UnknownOutcomeException e) {
       LOG.error("Commit state of statistics of table {} is unknown: run COMPUTE STATS",
           table.getFullName(), e.failure);
@@ -368,7 +430,10 @@ public class IcebergStatsUpdater {
     boolean integrated = integrated(msTbl);
     takeStoredIds(fresh, msTbl, integrated, hms);
     if (impalaBlobs.isEmpty() && !msTbl.getParameters().containsKey(IDS)
-        && !fresh.properties().containsKey(IDS)) {
+        && !fresh.properties().containsKey(IDS)
+        && !fresh.properties().containsKey(LIVE_ROWS)
+        && IcebergStatsFingerprint.properties(fresh.properties()).isEmpty()
+        && IcebergStatsFingerprint.properties(msTbl.getParameters()).isEmpty()) {
       takeHmsMetadataLocation(msTbl, integrated, hms);
       return;
     }
@@ -383,29 +448,64 @@ public class IcebergStatsUpdater {
       }
     }
     try {
-      Transaction txn = stageDrop(table, fresh, msTbl, impalaBlobs, integrated, copies);
+      Transaction txn = stageDrop(table, fresh, impalaBlobs,
+          integrated ? catalogIds(msTbl) : Collections.emptyMap(), copies);
       if (txn != null) commit(txn::commitTransaction);
     } catch (UnknownOutcomeException e) {
       if (!dropCommitted(table, copies, e)) {
-        throw dropFailed(table, fresh, copies, e.failure);
+        throw dropUnknown(table, e.failure);
       }
     } catch (ImpalaException | RuntimeException e) {
       throw dropFailed(table, fresh, copies, e);
     }
-    msTbl.getParameters().remove(IDS);
-    if (!integrated) hms.alterTableProperties(msTbl);
+    FieldUpdate hmsFields = new FieldUpdate(msTbl.getParameters(), null);
+    takeBaseProperties(msTbl, Collections.emptyMap());
+    if (!integrated) hms.alterTableProperties(msTbl, hmsFields);
   }
 
   /**
-   * Stages in a transaction on 'fresh' the removal of 'impalaBlobs' and of the snapshot
-   * ids property. Copies of the files with blobs of other engines are written before
-   * and added to 'copies'. Returns null if there is nothing to commit.
+   * Commits the changes staged by 'stage' in one Iceberg transaction with the removal of
+   * the Impala blobs of all snapshots and the statistics properties, the same removal
+   * as DROP STATS makes. The transaction is built on a fresh load and is refused if a
+   * touched registration changed meanwhile. HMS is not written. On failure the copies
+   * written for the removal are deleted, unless the commit may have been applied.
+   */
+  public void truncateWithImpalaStatistics(IcebergTable table, Stager stage)
+      throws ImpalaException {
+    Preconditions.checkState(table.isWriteLockedByCurrentThread());
+    org.apache.iceberg.Table fresh = load(table);
+    List<StatisticsFile> copies = new ArrayList<>();
+    try {
+      Transaction txn = stageDrop(table, fresh, impalaBlobs(fresh),
+          Collections.emptyMap(), copies);
+      if (txn == null) txn = fresh.newTransaction();
+      stage.stage(txn);
+      commit(txn::commitTransaction);
+    } catch (UnknownOutcomeException e) {
+      LOG.error("Commit state of the truncation of table {} is unknown",
+          table.getFullName(), e.failure);
+      throw new ImpalaRuntimeException(String.format(
+          "Commit state of the truncation of table %s is unknown; check the table and "
+          + "run TRUNCATE again.", table.getFullName()), e.failure);
+    } catch (ImpalaException | RuntimeException e) {
+      LOG.warn("Failed to truncate table {}", table.getFullName(), e);
+      deleteCopies(fresh, copies);
+      throw new ImpalaRuntimeException(String.format(
+          "Failed to truncate table %s: %s", table.getFullName(), e.getMessage()), e);
+    }
+  }
+
+  /**
+   * Stages the removal of 'impalaBlobs' and the statistics properties in a transaction
+   * on 'fresh', and sets 'catalogIds'. Copies of the files with blobs of other engines
+   * are written before and added to 'copies'. Returns null if there is nothing to
+   * commit.
    */
   @Nullable
   private static Transaction stageDrop(IcebergTable table,
-      org.apache.iceberg.Table fresh, org.apache.hadoop.hive.metastore.api.Table msTbl,
-      Map<StatisticsFile, Set<BlobMetadata>> impalaBlobs, boolean integrated,
-      List<StatisticsFile> copies) throws ImpalaRuntimeException {
+      org.apache.iceberg.Table fresh, Map<StatisticsFile, Set<BlobMetadata>> impalaBlobs,
+      Map<String, String> catalogIds, List<StatisticsFile> copies)
+      throws ImpalaRuntimeException {
     Map<Long, String> guarded = new HashMap<>();
     Map<Long, Optional<StatisticsFile>> replacements = new LinkedHashMap<>();
     for (Map.Entry<StatisticsFile, Set<BlobMetadata>> e : impalaBlobs.entrySet()) {
@@ -419,8 +519,10 @@ public class IcebergStatsUpdater {
     Transaction txn = Transactions.newTransaction(fresh.name(),
         new RegistrationGuard(ops(fresh), table.getFullName(), guarded,
             Collections.emptySet()));
-    boolean dropIds = txn.table().properties().containsKey(IDS);
-    if (replacements.isEmpty() && !dropIds) return null;
+    List<String> dropProps = Stream.of(IDS, LIVE_ROWS)
+        .filter(txn.table().properties()::containsKey).collect(Collectors.toList());
+    dropProps.addAll(IcebergStatsFingerprint.properties(txn.table().properties()).keySet());
+    if (replacements.isEmpty() && dropProps.isEmpty()) return null;
     if (!replacements.isEmpty()) {
       UpdateStatistics update = txn.updateStatistics();
       replacements.forEach((snapshotId, copy) -> {
@@ -432,12 +534,8 @@ public class IcebergStatsUpdater {
       });
       update.commit();
     }
-    Map<String, String> catalogIds =
-        integrated ? catalogIds(msTbl) : Collections.emptyMap();
     if (!catalogIds.isEmpty()) IcebergCatalogOpExecutor.setTblProperties(txn, catalogIds);
-    if (dropIds) {
-      IcebergCatalogOpExecutor.unsetTblProperties(txn, Collections.singletonList(IDS));
-    }
+    if (!dropProps.isEmpty()) IcebergCatalogOpExecutor.unsetTblProperties(txn, dropProps);
     return txn;
   }
 
@@ -460,7 +558,9 @@ public class IcebergStatsUpdater {
         .map(StatisticsFile::path).collect(Collectors.toSet());
     boolean applied = copies.stream().anyMatch(c -> registered.contains(c.path()))
         || (copies.isEmpty() && impalaBlobs(reloaded).isEmpty()
-            && !reloaded.properties().containsKey(IDS));
+            && !reloaded.properties().containsKey(IDS)
+            && !reloaded.properties().containsKey(LIVE_ROWS)
+            && IcebergStatsFingerprint.properties(reloaded.properties()).isEmpty());
     if (applied) {
       LOG.warn("Puffin statistics of table {} were dropped despite the failure",
           table.getFullName(), e.failure);
@@ -486,12 +586,17 @@ public class IcebergStatsUpdater {
   private static ImpalaRuntimeException dropFailed(IcebergTable table,
       org.apache.iceberg.Table fresh, List<StatisticsFile> copies, Exception cause) {
     LOG.warn("Failed to drop Puffin statistics of table {}", table.getFullName(), cause);
-    runUninterrupted(() -> {
-      for (StatisticsFile copy : copies) PUFFIN_WRITER.deleteQuietly(fresh, copy.path());
-    });
+    deleteCopies(fresh, copies);
     return new ImpalaRuntimeException(String.format(
         "Failed to drop Puffin statistics of table %s: %s", table.getFullName(),
         cause.getMessage()), cause);
+  }
+
+  private static void deleteCopies(org.apache.iceberg.Table fresh,
+      List<StatisticsFile> copies) {
+    runUninterrupted(() -> {
+      for (StatisticsFile copy : copies) PUFFIN_WRITER.deleteQuietly(fresh, copy.path());
+    });
   }
 
   private static ImpalaRuntimeException dropUnknown(IcebergTable table,
@@ -507,16 +612,22 @@ public class IcebergStatsUpdater {
    */
   private static void writeIds(IcebergTable table, org.apache.iceberg.Table fresh,
       org.apache.hadoop.hive.metastore.api.Table msTbl, Map<Integer, Long> ids,
-      boolean integrated, HmsStatsWriter hms)
+      boolean integrated, HmsStatsWriter hms, FieldUpdate hmsFields,
+      FieldUpdate icebergFields, boolean dropLiveRows)
       throws ImpalaException, UnknownOutcomeException {
-    if (integrated && ids.isEmpty()) commit(() -> setIdsKnownToHms(fresh, msTbl));
+    if (integrated && ids.isEmpty() && !icebergFields.seen_.containsKey(IDS)
+        && !fresh.properties().containsKey(IDS)) {
+      commit(() -> setIdsKnownToHms(fresh, msTbl));
+      icebergFields = new FieldUpdate(fresh.properties(), icebergFields.fields_);
+    }
     Transaction txn = Transactions.newTransaction(fresh.name(),
         new RegistrationGuard(ops(fresh), table.getFullName(), Collections.emptyMap(),
-            Collections.emptySet()));
-    if (!stageProperties(txn, msTbl, ids, integrated).isEmpty()) {
-      commit(txn::commitTransaction);
-    }
-    if (!integrated) hms.alterTableProperties(msTbl);
+            Collections.emptySet(), integrated ? icebergFields
+                : new FieldUpdate(fresh.properties(), null)));
+    Map<String, String> staged = stageProperties(txn, msTbl, ids, integrated);
+    if (dropLiveRows) stageLiveRowCount(txn, null, staged);
+    if (!staged.isEmpty()) commit(txn::commitTransaction);
+    if (!integrated) hms.alterTableProperties(msTbl, hmsFields);
   }
 
   /**
@@ -537,13 +648,61 @@ public class IcebergStatsUpdater {
     } else if (ids != null) {
       msTbl.getParameters().remove(IDS);
     }
+    List<String> removed = new ArrayList<>();
+    if (ids != null) {
+      // The digest and the snapshot id of a field must be published or detached
+      // together. Preserve digests of columns omitted from a partial COMPUTE.
+      Map<String, String> stored = IcebergStatsFingerprint.properties(
+          txn.table().properties());
+      Set<String> retained = ids.keySet().stream().map(IcebergStatsFingerprint::key)
+          .collect(Collectors.toSet());
+      msTbl.getParameters().keySet().removeIf(k ->
+          k.startsWith(IcebergStatsFingerprint.PREFIX) && !retained.contains(k));
+      Map<String, String> wanted = integrated
+          ? IcebergStatsFingerprint.properties(msTbl.getParameters())
+          : Collections.emptyMap();
+      wanted.forEach((key, digest) -> {
+        if (!digest.equals(stored.get(key))) staged.put(key, digest);
+      });
+      for (String key : stored.keySet()) {
+        if (!wanted.containsKey(key)) removed.add(key);
+      }
+    }
     if (!staged.isEmpty()) IcebergCatalogOpExecutor.setTblProperties(txn, staged);
     if (ids != null && (!integrated || value == null)
         && txn.table().properties().containsKey(IDS)) {
-      IcebergCatalogOpExecutor.unsetTblProperties(txn, Collections.singletonList(IDS));
-      staged.put(IDS, null);
+      removed.add(IDS);
+    }
+    if (!removed.isEmpty()) {
+      IcebergCatalogOpExecutor.unsetTblProperties(txn, removed);
+      for (String key : removed) staged.put(key, null);
     }
     return staged;
+  }
+
+  /** Stages the exact row count independently of the column statistics. */
+  private static void stageComputedLiveRowCount(Transaction txn,
+      TAlterTableUpdateStatsParams params, Map<String, String> staged) {
+    TIcebergPuffinStatsParams p = params.getIceberg_puffin_stats();
+    if (!p.isSampled() && !params.isSetTable_stats()) return;
+    long rows = params.isSetTable_stats() ? params.getTable_stats().getNum_rows() : -1;
+    long snapshotId = p.getCalc_snapshot_id();
+    String next = p.isSampled() || rows < 0 || snapshotId == -1 ? null
+        : snapshotId + ":" + rows;
+    stageLiveRowCount(txn, next, staged);
+  }
+
+  private static void stageLiveRowCount(Transaction txn, @Nullable String next,
+      Map<String, String> staged) {
+    if (Objects.equals(txn.table().properties().get(LIVE_ROWS), next)) return;
+    UpdateProperties update = txn.updateProperties();
+    if (next != null) {
+      update.set(LIVE_ROWS, next);
+    } else {
+      update.remove(LIVE_ROWS);
+    }
+    update.commit();
+    staged.put(LIVE_ROWS, next);
   }
 
   /**
@@ -630,13 +789,40 @@ public class IcebergStatsUpdater {
 
   /**
    * Called when a command commits nothing. Without HMS integration the caller writes
-   * 'msTbl' afterwards; a HiveCatalog table must get the metadata location from HMS
-   * first, since the cache may miss an Iceberg commit whose HMS write failed.
+   * 'msTbl' afterwards, if it has anything to change; a HiveCatalog table must get the
+   * metadata location from HMS first, since the cache may miss an Iceberg commit whose
+   * HMS write failed.
    */
   private static void takeHmsMetadataLocation(
       org.apache.hadoop.hive.metastore.api.Table msTbl, boolean integrated,
       HmsStatsWriter hms) throws ImpalaException {
-    if (!integrated && IcebergUtil.isHiveCatalog(msTbl)) hms.alterTableProperties(msTbl);
+    if (!integrated && IcebergUtil.isHiveCatalog(msTbl)) {
+      takeMetadataLocations(hms.readTableParameters(msTbl), msTbl);
+    }
+  }
+
+  /**
+   * Sets the current and previous metadata locations of 'msTbl' to those in 'hmsParams',
+   * removing a location missing there. Returns the current one.
+   */
+  static String takeMetadataLocations(@Nullable Map<String, String> hmsParams,
+      org.apache.hadoop.hive.metastore.api.Table msTbl) {
+    Map<String, String> from =
+        hmsParams == null ? Collections.emptyMap() : hmsParams;
+    putParameter(msTbl, IcebergTable.PREVIOUS_METADATA_LOCATION,
+        from.get(IcebergTable.PREVIOUS_METADATA_LOCATION));
+    putParameter(msTbl, IcebergTable.METADATA_LOCATION,
+        from.get(IcebergTable.METADATA_LOCATION));
+    return from.get(IcebergTable.METADATA_LOCATION);
+  }
+
+  private static void putParameter(org.apache.hadoop.hive.metastore.api.Table msTbl,
+      String key, @Nullable String value) {
+    if (value != null) {
+      msTbl.putToParameters(key, value);
+    } else {
+      msTbl.getParameters().remove(key);
+    }
   }
 
   /**
@@ -646,9 +832,9 @@ public class IcebergStatsUpdater {
   private static void takeStoredIds(org.apache.iceberg.Table fresh,
       org.apache.hadoop.hive.metastore.api.Table msTbl, boolean integrated,
       HmsStatsWriter hms) throws ImpalaException {
-    String value = integrated ? fresh.properties().get(IDS) : null;
-    if (value == null) value = hms.readTableParameters(msTbl).get(IDS);
-    putIds(msTbl, value);
+    Map<String, String> stored = integrated && fresh.properties().containsKey(IDS)
+        ? fresh.properties() : hms.readTableParameters(msTbl);
+    takeBaseProperties(msTbl, stored);
   }
 
   /**
@@ -662,21 +848,24 @@ public class IcebergStatsUpdater {
     Preconditions.checkState(table.isWriteLockedByCurrentThread());
     org.apache.hadoop.hive.metastore.api.Table msTbl = table.getMetaStoreTable();
     try {
-      putIds(msTbl, hms.readTableParameters(msTbl).get(IDS));
+      Map<String, String> stored = hms.readTableParameters(msTbl);
+      table.retainVerifiedMetricBases(stored);
+      takeBaseProperties(msTbl, stored);
     } catch (ImpalaException | RuntimeException e) {
-      putIds(msTbl, null);
+      table.retainVerifiedMetricBases(Collections.emptyMap());
+      takeBaseProperties(msTbl, Collections.emptyMap());
       LOG.warn("Failed to read the snapshot ids of table {} from HMS; they are removed "
           + "from the cached table until REFRESH", table.getFullName(), e);
     }
   }
 
-  private static void putIds(org.apache.hadoop.hive.metastore.api.Table msTbl,
-      @Nullable String value) {
-    if (value != null) {
-      msTbl.putToParameters(IDS, value);
-    } else {
-      msTbl.getParameters().remove(IDS);
-    }
+  private static void takeBaseProperties(
+      org.apache.hadoop.hive.metastore.api.Table msTbl, Map<String, String> stored) {
+    Map<String, String> digests = IcebergStatsFingerprint.properties(stored);
+    putParameter(msTbl, IDS, stored.get(IDS));
+    msTbl.getParameters().keySet().removeIf(
+        k -> k.startsWith(IcebergStatsFingerprint.PREFIX));
+    msTbl.getParameters().putAll(digests);
   }
 
   private static boolean integrated(org.apache.hadoop.hive.metastore.api.Table msTbl)
@@ -686,7 +875,7 @@ public class IcebergStatsUpdater {
 
   /**
    * LEGACY and FULL overwrite the statistics of their snapshot. An incremental request
-   * whose base does not match HMS removes the columns of the command from the stored
+   * whose base does not match HMS removes the mismatched columns from the stored
    * snapshot ids, so that the next analysis does not pick the same base, and fails.
    */
   Reconcile reconcile(IcebergTable table, org.apache.iceberg.Table fresh,
@@ -706,8 +895,10 @@ public class IcebergStatsUpdater {
     Map<Integer, Long> storedIds = ComputeStatsSnapshotPropertyConverter.stringToMap(
         msTbl.getParameters().get(IDS));
     boolean integrated = integrated(msTbl);
+    Set<Integer> mismatched = outcome.mismatchedColumns.stream()
+        .map(p.getColumn_field_ids()::get).collect(Collectors.toSet());
     compensate(table, fresh, idsOnlyTable(table, msTbl, integrated), storedIds,
-        fieldIds, p.getCalc_snapshot_id(), integrated, hms);
+        mismatched, p.getCalc_snapshot_id(), integrated, hms, fresh.properties());
     throw new IcebergStatsBaseMismatchException(
         table.getFullName(), outcome.mismatchedColumns);
   }
@@ -723,7 +914,7 @@ public class IcebergStatsUpdater {
       boolean integrated) {
     org.apache.hadoop.hive.metastore.api.Table res =
         table.getMetaStoreTable().deepCopy();
-    putIds(res, msTbl.getParameters().get(IDS));
+    takeBaseProperties(res, msTbl.getParameters());
     catalogIds(msTbl).forEach(res::putToParameters);
     if (integrated) {
       res.getParameters().remove(HdfsTable.TBL_PROP_LAST_COMPUTE_STATS_TIME);
@@ -790,7 +981,7 @@ public class IcebergStatsUpdater {
     } else {
       ndv = ndvOf(data);
     }
-    return new ColumnResult(colName, stats, sketch, ndv, obj);
+    return new ColumnResult(colName, type, stats, sketch, ndv, obj);
   }
 
   private static void checkInput(IcebergTable table, TAlterTableUpdateStatsParams params)
@@ -906,11 +1097,19 @@ public class IcebergStatsUpdater {
    */
   private static void setIdsKnownToHms(org.apache.iceberg.Table fresh,
       org.apache.hadoop.hive.metastore.api.Table msTbl) {
+    Map<String, String> missing = IcebergStatsFingerprint.properties(msTbl.getParameters());
     String value = msTbl.getParameters().get(IDS);
-    if (value == null || fresh.properties().containsKey(IDS)) return;
-    UpdateProperties update = fresh.updateProperties();
+    if (value != null) missing.put(IDS, value);
+    missing.keySet().removeAll(fresh.properties().keySet());
+    if (missing.isEmpty()) return;
+    Transaction txn = Transactions.newTransaction(fresh.name(),
+        new RegistrationGuard(ops(fresh), fresh.name(), Collections.emptyMap(),
+            Collections.emptySet()));
+    UpdateProperties update = txn.updateProperties();
     commitProperties(msTbl).forEach(update::set);
-    update.set(IDS, value).commit();
+    missing.forEach(update::set);
+    update.commit();
+    txn.commitTransaction();
   }
 
   @Nullable
@@ -1011,6 +1210,73 @@ public class IcebergStatsUpdater {
   }
 
   /**
+   * Expected per-field state of a command. Reapply changes to untouched fields from
+   * the latest authoritative map. A null field set guards a whole-map operation.
+   */
+  static final class FieldUpdate {
+    private final Map<String, String> seen_;
+    @Nullable private final Set<Integer> fields_;
+
+    FieldUpdate(Map<String, String> parameters, @Nullable Set<Integer> fields) {
+      seen_ = baseProperties(parameters);
+      fields_ = fields == null ? null : new HashSet<>(fields);
+    }
+
+    private static Map<String, String> baseProperties(Map<String, String> parameters) {
+      Map<String, String> result = IcebergStatsFingerprint.properties(parameters);
+      if (parameters.containsKey(IDS)) result.put(IDS, parameters.get(IDS));
+      return result;
+    }
+
+    void rebase(Map<String, String> latest, Map<String, String> desired, String table) {
+      Map<String, String> current = baseProperties(latest);
+      if (current.equals(seen_)) return;
+      ValidationException conflict = new ValidationException(
+          "Statistics of table %s changed concurrently; run COMPUTE STATS again", table);
+      if (fields_ == null) throw conflict;
+      Map<Integer, Long> oldIds =
+          ComputeStatsSnapshotPropertyConverter.stringToMap(seen_.get(IDS));
+      Map<Integer, Long> currentIds =
+          ComputeStatsSnapshotPropertyConverter.stringToMap(current.get(IDS));
+      TreeMap<Integer, Long> desiredIds =
+          ComputeStatsSnapshotPropertyConverter.stringToMap(desired.get(IDS));
+      Set<Integer> changed = new HashSet<>(currentIds.keySet());
+      changed.addAll(oldIds.keySet());
+      for (Integer field : changed) {
+        if (Objects.equals(oldIds.get(field), currentIds.get(field))) continue;
+        if (fields_.contains(field)) throw conflict;
+        if (currentIds.containsKey(field)) {
+          desiredIds.put(field, currentIds.get(field));
+        } else {
+          desiredIds.remove(field);
+        }
+      }
+      if (desiredIds.size() > ComputeStatsSnapshotPropertyConverter.MAX_FIELD_IDS) {
+        throw conflict;
+      }
+      if (desiredIds.isEmpty()) {
+        desired.remove(IDS);
+      } else {
+        desired.put(IDS, ComputeStatsSnapshotPropertyConverter.mapToString(desiredIds));
+      }
+      Set<String> touched = fields_.stream().map(IcebergStatsFingerprint::key)
+          .collect(Collectors.toSet());
+      Set<String> keys = new HashSet<>(current.keySet());
+      keys.addAll(seen_.keySet());
+      keys.remove(IDS);
+      for (String key : keys) {
+        if (Objects.equals(current.get(key), seen_.get(key))) continue;
+        if (touched.contains(key)) throw conflict;
+        if (current.containsKey(key)) {
+          desired.put(key, current.get(key));
+        } else {
+          desired.remove(key);
+        }
+      }
+    }
+  }
+
+  /**
    * Table operations that refuse a commit if the statistics file registered for a
    * guarded snapshot is no longer the one read before the command wrote anything:
    * another engine replaced it, and committing would silently drop its blobs. It also
@@ -1025,9 +1291,17 @@ public class IcebergStatsUpdater {
     private final Map<Long, String> guarded_;
     /** Snapshots that must still exist. */
     private final Set<Long> required_;
+    private final FieldUpdate fields_;
 
     RegistrationGuard(TableOperations delegate, String tableName,
         Map<Long, String> guarded, Set<Long> required) {
+      this(delegate, tableName, guarded, required,
+          new FieldUpdate(delegate.current().properties(), null));
+    }
+
+    RegistrationGuard(TableOperations delegate, String tableName,
+        Map<Long, String> guarded, Set<Long> required, FieldUpdate fields) {
+      fields_ = fields;
       delegate_ = delegate;
       tableName_ = tableName;
       guarded_ = new HashMap<>(guarded);
@@ -1051,7 +1325,10 @@ public class IcebergStatsUpdater {
               tableName_);
         }
       }
-      delegate_.commit(base, metadata);
+      Map<String, String> properties = new HashMap<>(metadata.properties());
+      fields_.rebase(base.properties(), properties, tableName_);
+      delegate_.commit(base, properties.equals(metadata.properties()) ? metadata
+          : metadata.replaceProperties(properties));
     }
 
     @Override

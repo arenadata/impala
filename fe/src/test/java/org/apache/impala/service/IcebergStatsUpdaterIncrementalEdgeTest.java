@@ -37,6 +37,7 @@ import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.service.FakeHmsStatsWriter.Method;
 import org.apache.impala.thrift.TAlterTableUpdateStatsParams;
 import org.apache.impala.thrift.TColumnStats;
+import org.apache.impala.thrift.TColumnValue;
 import org.apache.impala.thrift.TIcebergNdvBase;
 import org.apache.impala.thrift.TIcebergStatsMode;
 import org.apache.impala.util.IcebergUtil;
@@ -48,6 +49,35 @@ import org.junit.Test;
  */
 public class IcebergStatsUpdaterIncrementalEdgeTest
     extends IcebergStatsUpdaterIncrementalTestBase {
+  @Test
+  public void firstNonNullAppendSuppliesBothHmsBounds() throws Exception {
+    IcebergTestTables t = create();
+    IcebergTable tbl = ifx.addPathB(t, Collections.emptyMap());
+    List<String> cols = Collections.singletonList("i");
+    long base = t.append(t.file(100, null));
+    TAlterTableUpdateStatsParams full = params(TIcebergStatsMode.FULL, base, 1, cols);
+    full.putToColumn_stats("i", new TColumnStats(4, 4, 0, 1, -1, -1));
+    full.getIceberg_puffin_stats().putToTheta_sketches(fieldId("i"),
+        ByteBuffer.wrap(sketch("i", Collections.emptyList())));
+    apply(tbl, full);
+    syncFromHms(tbl);
+
+    long current = t.append(t.file(100, null));
+    TAlterTableUpdateStatsParams added =
+        incremental(current, base, 3, cols, bases(t, base, cols));
+    TColumnStats gap = added.getColumn_stats().get("i");
+    gap.setNum_distinct_values(2);
+    gap.setNum_nulls(0);
+    gap.setLow_value(new TColumnValue().setInt_val(7));
+    gap.setHigh_value(new TColumnValue().setInt_val(42));
+    added.getIceberg_puffin_stats().putToTheta_sketches(fieldId("i"),
+        ByteBuffer.wrap(sketch("i", Arrays.asList(7, 42))));
+    apply(tbl, added);
+
+    assertEquals(7, hmsStats().get("i").getStatsData().getLongStats().getLowValue());
+    assertEquals(42, hmsStats().get("i").getStatsData().getLongStats().getHighValue());
+  }
+
   @Test
   public void metricsBaseAtS1WithNdvBasesAtOlderSnapshotRepeatsSameResult()
       throws Exception {

@@ -67,7 +67,7 @@ public class IcebergIncrementalCatalogOpTest extends FrontendTestBase {
   private static final String DB = "iceberg_incremental_catalog_op";
   private static final String IDS = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
   private static final List<String> REQUEST_COLS = Arrays.asList("i", "s");
-  private static final List<String> OTHER_COLS = Arrays.asList("b", "d", "userid");
+  private static final List<String> HEALTHY_COLS = Arrays.asList("s", "b", "d", "userid");
   /**
    * Table statistics in HMS before the failed request, whose own row count and
    * statistics time differ.
@@ -92,8 +92,8 @@ public class IcebergIncrementalCatalogOpTest extends FrontendTestBase {
 
     IcebergTable tbl = cached(t);
     assertTrue(tbl.getCatalogVersion() > version);
-    assertEquals(idsOf(OTHER_COLS, b), cachedIds(tbl));
-    assertEquals(idsOf(OTHER_COLS, b), hmsIds(t));
+    assertEquals(idsOf(HEALTHY_COLS, b), cachedIds(tbl));
+    assertEquals(idsOf(HEALTHY_COLS, b), hmsIds(t));
     assertEquals(OLD_TABLE_STATS, hmsTableStats(t));
   }
 
@@ -110,8 +110,8 @@ public class IcebergIncrementalCatalogOpTest extends FrontendTestBase {
 
     IcebergTable tbl = cached(t);
     assertEquals(version, tbl.getCatalogVersion());
-    assertEquals(idsOf(OTHER_COLS, b), cachedIds(tbl));
-    assertEquals(idsOf(OTHER_COLS, b), hmsIds(t));
+    assertEquals(idsOf(HEALTHY_COLS, b), cachedIds(tbl));
+    assertEquals(idsOf(HEALTHY_COLS, b), hmsIds(t));
   }
 
   private IcebergTestTables newTable() throws Exception {

@@ -17,56 +17,34 @@
 
 package org.apache.impala.service;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Proxy;
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Set;
+import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.MetaException;
 import org.apache.impala.catalog.Catalog;
-import org.apache.impala.catalog.MetaStoreClientPool;
 
 /**
  * Makes the HMS clients of 'catalog' fail a call that follows a successful
- * updateTableColumnStatistics, until close(). The clients come from a pool of their own
- * whose Hive client is replaced through reflection, since MetaStoreClient cannot be
- * built outside its pool.
+ * updateTableColumnStatistics, until close().
  */
-final class HmsFailureAfterColumnStats implements AutoCloseable {
+final class HmsFailureAfterColumnStats extends HmsClientProxy {
   /** Which HMS calls fail once the column statistics are written. */
   private enum Mode { TAIL_ALTER_TABLE, RELOAD, TAIL_ALTER_TABLE_AND_READS, READS }
 
-  private final Catalog catalog_;
   private final Mode mode_;
-  private final MetaStoreClientPool original_;
-  private final MetaStoreClientPool failing_;
   private final AtomicBoolean columnStatsWritten_ = new AtomicBoolean();
   private final AtomicBoolean tableWritten_ = new AtomicBoolean();
   private final AtomicInteger failures_ = new AtomicInteger();
-  private final Set<MetaStoreClientPool.MetaStoreClient> wrapped_ =
-      Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
 
   private HmsFailureAfterColumnStats(Catalog catalog, Mode mode) {
-    catalog_ = catalog;
+    super(catalog);
     mode_ = mode;
-    original_ = catalog.getMetaStoreClientPool();
-    failing_ = new MetaStoreClientPool(0, 0) {
-      @Override
-      public MetaStoreClient getClient() {
-        MetaStoreClient client = super.getClient();
-        wrap(client);
-        return client;
-      }
-    };
   }
 
   /**
-   * Every alter_table fails: the final table write of a statistics update without
+   * Every alter_table* call fails: the final table write of a statistics update without
    * Iceberg parameters fails after its column statistics were written.
    */
   static HmsFailureAfterColumnStats failTailAlterTable(Catalog catalog) {
@@ -82,8 +60,8 @@ final class HmsFailureAfterColumnStats implements AutoCloseable {
   }
 
   /**
-   * Every alter_table and getTable fails: HMS goes down after the column statistics, so
-   * the table write and the reads that follow it fail together.
+   * Every alter_table* and getTable call fails: HMS goes down after the column
+   * statistics, so the table write and the reads that follow it fail together.
    */
   static HmsFailureAfterColumnStats failTailAlterTableAndReads(Catalog catalog) {
     return install(new HmsFailureAfterColumnStats(catalog,
@@ -99,60 +77,44 @@ final class HmsFailureAfterColumnStats implements AutoCloseable {
   }
 
   private static HmsFailureAfterColumnStats install(HmsFailureAfterColumnStats res) {
-    res.catalog_.setMetaStoreClientPool(res.failing_);
+    res.install();
     return res;
   }
 
   int failures() { return failures_.get(); }
 
-  @Override
-  public void close() {
-    catalog_.setMetaStoreClientPool(original_);
-    failing_.close();
-  }
-
   private boolean shouldFail(String method) {
     if (!columnStatsWritten_.get()) return false;
     switch (mode_) {
-      case TAIL_ALTER_TABLE: return method.equals("alter_table");
+      case TAIL_ALTER_TABLE: return isTableWrite(method);
       case RELOAD:
         return method.equals("getTable") && tableWritten_.get() && failures_.get() == 0;
       case TAIL_ALTER_TABLE_AND_READS:
-        return method.equals("alter_table") || method.equals("getTable");
+        return isTableWrite(method) || method.equals("getTable");
       case READS: return method.equals("getTable");
       default: throw new IllegalStateException(mode_.toString());
     }
   }
 
-  private void wrap(MetaStoreClientPool.MetaStoreClient client) {
-    if (!wrapped_.add(client)) return;
-    try {
-      Field field = MetaStoreClientPool.MetaStoreClient.class
-          .getDeclaredField("hiveClient_");
-      field.setAccessible(true);
-      IMetaStoreClient hive = (IMetaStoreClient) field.get(client);
-      field.set(client, Proxy.newProxyInstance(IMetaStoreClient.class.getClassLoader(),
-          new Class<?>[] {IMetaStoreClient.class}, (proxy, method, args) -> {
-            String name = method.getName();
-            if (shouldFail(name)) {
-              failures_.incrementAndGet();
-              throw new MetaException("injected " + name + " failure");
-            }
-            Object res;
-            try {
-              res = method.invoke(hive, args);
-            } catch (InvocationTargetException e) {
-              throw e.getCause();
-            }
-            if (name.equals("updateTableColumnStatistics")) {
-              columnStatsWritten_.set(true);
-            } else if (name.equals("alter_table") && columnStatsWritten_.get()) {
-              tableWritten_.set(true);
-            }
-            return res;
-          }));
-    } catch (ReflectiveOperationException e) {
-      throw new IllegalStateException(e);
+  /** Conditional statistics writes go through alter_table_with_environmentContext. */
+  private static boolean isTableWrite(String method) {
+    return method.startsWith("alter_table");
+  }
+
+  @Override
+  protected Object intercept(IMetaStoreClient hive, Method method, Object[] args)
+      throws Throwable {
+    String name = method.getName();
+    if (shouldFail(name)) {
+      failures_.incrementAndGet();
+      throw new MetaException("injected " + name + " failure");
     }
+    Object res = delegate(hive, method, args);
+    if (name.equals("updateTableColumnStatistics")) {
+      columnStatsWritten_.set(true);
+    } else if (isTableWrite(name) && columnStatsWritten_.get()) {
+      tableWritten_.set(true);
+    }
+    return res;
   }
 }

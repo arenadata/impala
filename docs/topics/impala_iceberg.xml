@@ -964,11 +964,14 @@ COMPUTE INCREMENTAL STATS on Iceberg table db.t computes full statistics: &lt;re
       for a new column or a column whose type changed, when the base snapshot is not an
       ancestor of the current one (after a rollback or when it expired), when data files
       added after the base were rewritten by a compaction, or when writing Puffin stats
-      is disabled.
+      is disabled. Impala also recomputes column statistics when their values in the
+      Hive Metastore differ from those recorded by the last statistics command, or when
+      an older Impala version wrote the statistics without recording that information.
       </p>
       <p>
-      If no data files were added and no rows were deleted since the stats were computed,
-      nothing is written and the result is
+      When only rows were deleted, Impala can reuse the column sketches. If needed, it
+      counts the live rows once and saves the count with its snapshot ID. A repeat on
+      the same snapshot with valid column statistics returns
       <codeblock>
 No new data files since the last COMPUTE STATS; statistics are up to date.
       </codeblock>

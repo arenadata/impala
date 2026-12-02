@@ -20,6 +20,7 @@ package org.apache.impala.analysis;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,7 +36,6 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.iceberg.BlobMetadata;
-import org.apache.iceberg.HistoryEntry;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
@@ -65,7 +65,6 @@ import org.apache.impala.catalog.iceberg.IcebergPuffinStatsWriter;
 import org.apache.impala.common.AnalysisException;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.util.IcebergSchemaConverter;
-import org.apache.impala.util.IcebergUtil;
 import org.apache.impala.util.IcebergUtil.ComputeStatsSnapshotPropertyConverter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +112,8 @@ final class IcebergIncrementalBaseRules {
     @Nullable final Long bn;
     /** Keyed by the theta field ids in NOOP and INCREMENTAL; empty in FULL. */
     final Map<Integer, NdvBase> ndvBases;
+    /** Fields already current and therefore omitted from a partial FULL repair. */
+    final Set<Integer> currentFields;
     final List<String> warnings;
     /** Insertion-ordered. */
     final Map<String, String> profileInfo;
@@ -122,7 +123,7 @@ final class IcebergIncrementalBaseRules {
     private Decision(Mode mode, @Nullable Reason reason, boolean deletesOnly,
         @Nullable Long bh, @Nullable Long bn, Map<Integer, NdvBase> ndvBases,
         List<String> warnings, Map<String, String> profileInfo,
-        Map<String, Long> profileCounters) {
+        Map<String, Long> profileCounters, Set<Integer> currentFields) {
       this.mode = mode;
       this.reason = reason;
       this.deletesOnly = deletesOnly;
@@ -132,6 +133,7 @@ final class IcebergIncrementalBaseRules {
       this.warnings = ImmutableList.copyOf(warnings);
       this.profileInfo = ImmutableMap.copyOf(profileInfo);
       this.profileCounters = ImmutableMap.copyOf(profileCounters);
+      this.currentFields = ImmutableSet.copyOf(currentFields);
     }
   }
 
@@ -148,6 +150,10 @@ final class IcebergIncrementalBaseRules {
     Rules(FeIcebergTable t) { this.t = t; }
 
     Decision full(ReasonKind kind, List<String> args) {
+      return full(kind, args, Collections.emptySet());
+    }
+
+    Decision full(ReasonKind kind, List<String> args, Set<Integer> currentFields) {
       Reason reason = new Reason(kind, args);
       List<String> allWarnings = new ArrayList<>(warnings);
       allWarnings.add(fullStatsWarning(t, reason));
@@ -155,7 +161,7 @@ final class IcebergIncrementalBaseRules {
       info.put(PROFILE_REASON, kind.name());
       if (deletedRatio != null) info.put(PROFILE_DELETED_RATIO, deletedRatio);
       return new Decision(Mode.FULL, reason, false, null, null, Collections.emptyMap(),
-          allWarnings, info, Collections.emptyMap());
+          allWarnings, info, Collections.emptyMap(), currentFields);
     }
 
     Decision full(ReasonKind kind, long snapshotId) {
@@ -181,7 +187,7 @@ final class IcebergIncrementalBaseRules {
         counters.put(PROFILE_THETA_GAP_BYTES, gn.bytes);
       }
       return new Decision(mode, null, deletesOnly, bh, bn, ndvBases, warnings, info,
-          counters);
+          counters, Collections.emptySet());
     }
 
     /** Reads the threshold property; an invalid value turns it off with a warning. */
@@ -216,7 +222,8 @@ final class IcebergIncrementalBaseRules {
     // Only the table query remains.
     if (metricCols.isEmpty()) {
       return new Decision(Mode.FULL, null, false, null, null, Collections.emptyMap(),
-          Collections.emptyList(), Collections.emptyMap(), Collections.emptyMap());
+          Collections.emptyList(), Collections.emptyMap(), Collections.emptyMap(),
+          Collections.emptySet());
     }
     try {
       return decideBases(new Rules(t), metricCols, thetaFieldIds, s1);
@@ -230,12 +237,16 @@ final class IcebergIncrementalBaseRules {
       List<Integer> thetaFieldIds, long s1) {
     FeIcebergTable t = rules.t;
     rules.readMaxDeletedRatio();
-    Map<Integer, Long> ids = metricBaseIds(t);
+    Map<Integer, Long> storedIds = ComputeStatsSnapshotPropertyConverter.stringToMap(
+        IcebergStatsBaseResolver.tableParam(t, IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS));
+    boolean onlyCurrentIds = true;
     List<String> withoutBase = new ArrayList<>();
     Set<Long> metricBases = new LinkedHashSet<>();
     for (MetricColumn c : metricCols) {
-      Long base = metricBase(ids, c);
-      if (base == null) {
+      Long stored = storedIds.get(c.fieldId());
+      onlyCurrentIds &= stored == null || stored == s1;
+      Long base = metricBase(t.getVerifiedMetricBases(), c);
+      if (base == null || !base.equals(stored)) {
         withoutBase.add(c.col().getName());
       } else {
         metricBases.add(base);
@@ -245,7 +256,10 @@ final class IcebergIncrementalBaseRules {
       return rules.full(ReasonKind.NO_BASE, Collections.emptyList());
     }
     if (!withoutBase.isEmpty()) {
-      return rules.full(ReasonKind.COLUMNS_WITHOUT_BASE, withoutBase);
+      Set<Integer> current = onlyCurrentIds
+          ? currentFields(t, metricCols, new HashSet<>(thetaFieldIds),
+              new HashSet<>(withoutBase), s1) : Collections.emptySet();
+      return rules.full(ReasonKind.COLUMNS_WITHOUT_BASE, withoutBase, current);
     }
     if (metricBases.size() > 1) {
       return rules.full(ReasonKind.BASES_DIFFER, Collections.emptyList());
@@ -254,15 +268,16 @@ final class IcebergIncrementalBaseRules {
 
     Table api = t.getIcebergApiTable();
     // One read: a metadata refresh between the rules must not change the files.
-    List<StatisticsFile> files = api.statisticsFiles();
+    ThetaBlobIndex blobs = new ThetaBlobIndex(api.statisticsFiles());
     if (!isInChain(api, s1, bh)) {
       return rules.full(ReasonKind.BASE_NOT_ANCESTOR,
           ImmutableList.of(Long.toString(bh), Long.toString(s1)));
     }
 
+    Map<Long, Integer> chain = chainPositions(api, s1);
     List<String> ndvMismatch = new ArrayList<>();
     for (MetricColumn c : metricCols) {
-      if (hmsNdvDiffersFromSketch(api, files, c, bh)) {
+      if (hmsNdvDiffersFromSketch(chain, blobs, c, bh)) {
         ndvMismatch.add(c.col().getName());
       }
     }
@@ -272,14 +287,13 @@ final class IcebergIncrementalBaseRules {
       return rules.full(ReasonKind.BASE_NDV_MISMATCH, args);
     }
 
-    Map<Long, Integer> chain = chainPositions(api, s1);
     Set<Integer> thetaFields = new HashSet<>(thetaFieldIds);
     Map<Integer, NdvBase> ndvBases = new LinkedHashMap<>();
     List<String> withoutNdvBase = new ArrayList<>();
     Long bn = null;
     for (MetricColumn c : metricCols) {
       if (!thetaFields.contains(c.fieldId())) continue;
-      NdvBase base = ndvBase(files, c.fieldId(), chain);
+      NdvBase base = ndvBase(blobs, c.fieldId(), chain);
       if (base == null) {
         withoutNdvBase.add(c.col().getName());
         continue;
@@ -299,7 +313,6 @@ final class IcebergIncrementalBaseRules {
 
     AddedFiles gh;
     AddedFiles gn;
-    boolean hasDeletes;
     try {
       // Read once: sub-gaps of this read give the same files as the child scans.
       Gap gap = IcebergAddedFiles.read(api, b, s1);
@@ -313,7 +326,6 @@ final class IcebergIncrementalBaseRules {
       if (all.rewrittenByReplace) {
         return rules.full(ReasonKind.REPLACE_REWROTE_NEW_FILES, b);
       }
-      hasDeletes = all.hasDeletes;
       gh = gap.after(bh);
       gn = bn == null ? null : gap.after(bn);
     } catch (GapException e) {
@@ -321,7 +333,7 @@ final class IcebergIncrementalBaseRules {
     }
     // Statistics of an unchanged set of files stay valid whatever the types are now.
     if (gh.paths.isEmpty() && (gn == null || gn.paths.isEmpty())) {
-      if (hasDeletes || !rowCountMatches(t, api, s1)) {
+      if (t.getComputedLiveRowCount() < 0) {
         return rules.onGap(Mode.FULL, true, bh, bn, Collections.emptyMap(), gh, gn);
       }
       return rules.onGap(Mode.NOOP, false, bh, bn, ndvBases, gh, gn);
@@ -339,30 +351,28 @@ final class IcebergIncrementalBaseRules {
   }
 
   /**
-   * Whether the row count in HMS is that of 's1' when no files were added since the
-   * bases. The HiveCatalog sets it on every commit; otherwise 's1' must have become
-   * current before the last COMPUTE STATS, whose time has only seconds: a rollback to
-   * the base after statistics of a later snapshot leaves their row count. A missing or
-   * invalid time counts as not before.
+   * Once all remaining metric bases are at the target, a full scan can be restricted
+   * to fields that need repair. Check the NDV bases before omitting a column: a
+   * verified HMS row alone does not establish that its sketch is usable at the target.
+   * If any verified column still needs an older sketch advanced, keep the full fallback.
    */
-  private static boolean rowCountMatches(FeIcebergTable t, Table api, long s1) {
-    org.apache.hadoop.hive.metastore.api.Table msTbl = t.getMetaStoreTable();
-    if (msTbl != null && IcebergUtil.isHmsIntegrated(msTbl)) return true;
-    String text = IcebergStatsBaseResolver.tableParam(
-        t, org.apache.impala.catalog.Table.TBL_PROP_LAST_COMPUTE_STATS_TIME);
-    if (text == null) return false;
-    long computedSeconds;
-    try {
-      computedSeconds = Long.parseLong(text.trim());
-    } catch (NumberFormatException e) {
-      return false;
+  private static Set<Integer> currentFields(FeIcebergTable table,
+      List<MetricColumn> columns, Set<Integer> theta, Set<String> missing, long s1) {
+    Table api = table.getIcebergApiTable();
+    if (api.snapshot(s1) == null) return Collections.emptySet();
+    ThetaBlobIndex blobs = new ThetaBlobIndex(api.statisticsFiles());
+    Map<Long, Integer> chain = chainPositions(api, s1);
+    Set<Integer> current = new HashSet<>();
+    for (MetricColumn c : columns) {
+      if (missing.contains(c.col().getName())) continue;
+      if (theta.contains(c.fieldId())) {
+        NdvBase base = ndvBase(blobs, c.fieldId(), chain);
+        if (base == null) continue;
+        if (base.blobSnapshotId() != s1) return Collections.emptySet();
+      }
+      if (!hmsNdvDiffersFromSketch(chain, blobs, c, s1)) current.add(c.fieldId());
     }
-    Long currentSince = null;
-    for (HistoryEntry e : api.history()) {
-      if (e.snapshotId() == s1) currentSince = e.timestampMillis();
-    }
-    return currentSince != null
-        && Math.floorDiv(currentSince, 1000L) < computedSeconds;
+    return current;
   }
 
   /**
@@ -441,7 +451,7 @@ final class IcebergIncrementalBaseRules {
     Table api = t.getIcebergApiTable();
     if (!isInChain(api, s, bh)) return false;
     Map<Long, Integer> chain = chainPositions(api, s);
-    List<StatisticsFile> files = api.statisticsFiles();
+    ThetaBlobIndex blobs = new ThetaBlobIndex(api.statisticsFiles());
     Map<Integer, NdvBase> ndvBases = new LinkedHashMap<>();
     boolean emptyGap = bh == s;
     for (MetricColumn c : cols) {
@@ -449,7 +459,7 @@ final class IcebergIncrementalBaseRules {
           c.col().getType().getPrimitiveType())) {
         continue;
       }
-      NdvBase base = ndvBase(files, c.fieldId(), chain);
+      NdvBase base = ndvBase(blobs, c.fieldId(), chain);
       if (base == null) return false;
       ndvBases.put(c.fieldId(), base);
       emptyGap &= base.blobSnapshotId() == s;
@@ -460,8 +470,10 @@ final class IcebergIncrementalBaseRules {
   }
 
   private static Map<Integer, Long> metricBaseIds(FeIcebergTable t) {
-    return ComputeStatsSnapshotPropertyConverter.stringToMap(
+    Map<Integer, Long> ids = ComputeStatsSnapshotPropertyConverter.stringToMap(
         IcebergStatsBaseResolver.tableParam(t, IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS));
+    ids.entrySet().retainAll(t.getVerifiedMetricBases().entrySet());
+    return ids;
   }
 
   /**
@@ -539,21 +551,22 @@ final class IcebergIncrementalBaseRules {
   /**
    * Whether the HMS NDV of 'c' cannot come from the Impala sketch of base 'bh': it
    * differs from the "ndv" of that blob and of every theta blob of the field that table
-   * loading may have put in its place, that is one of a live snapshot not older than
-   * 'bh'. False when 'bh' has no Impala blob of the field or the type has no HMS NDV.
+   * loading may have put in its place, that is one whose source snapshot is 'bh' or a
+   * younger snapshot of 'chain'. False when 'bh' has no Impala blob of the field or the
+   * type has no HMS NDV.
    */
-  private static boolean hmsNdvDiffersFromSketch(Table api,
-      List<StatisticsFile> files, MetricColumn c, long bh) {
+  private static boolean hmsNdvDiffersFromSketch(Map<Long, Integer> chain,
+      ThetaBlobIndex blobs, MetricColumn c, long bh) {
     if (!ColumnStats.supportsNdv(c.col().getType())) return false;
-    int fieldId = c.fieldId();
-    Long impalaNdv = IcebergPuffinStatsWriter.impalaNdv(files, fieldId, bh);
+    List<BlobMetadata> fieldBlobs = thetaBlobs(blobs, c.fieldId());
+    Long impalaNdv = IcebergPuffinStatsWriter.impalaNdv(fieldBlobs, bh);
     if (impalaNdv == null) return false;
     long hmsNdv = c.col().getStats().getNumDistinctValues();
     if (hmsNdv == impalaNdv) return false;
-    long bhMillis = api.snapshot(bh).timestampMillis();
-    for (BlobMetadata blob : thetaBlobs(files, fieldId)) {
-      Snapshot source = api.snapshot(blob.sourceSnapshotId());
-      if (source == null || source.timestampMillis() < bhMillis) continue;
+    int bhPosition = chain.get(bh);
+    for (BlobMetadata blob : fieldBlobs) {
+      Integer position = chain.get(blob.sourceSnapshotId());
+      if (position == null || position > bhPosition) continue;
       Long ndv = IcebergPuffinStatsWriter.ndvOf(blob);
       if (ndv != null && ndv == hmsNdv) return false;
     }
@@ -567,25 +580,26 @@ final class IcebergIncrementalBaseRules {
    * rejects such a file.
    */
   @Nullable
-  private static NdvBase ndvBase(List<StatisticsFile> files, int fieldId,
+  private static NdvBase ndvBase(ThetaBlobIndex blobs, int fieldId,
       Map<Long, Integer> chain) {
+    List<FileBlob> fieldBlobs = blobs.blobsOf(fieldId);
     Long newest = null;
-    for (BlobMetadata blob : thetaBlobs(files, fieldId)) {
-      Integer pos = chain.get(blob.sourceSnapshotId());
+    for (FileBlob fb : fieldBlobs) {
+      Integer pos = chain.get(fb.blob.sourceSnapshotId());
       if (pos != null && (newest == null || pos < chain.get(newest))) {
-        newest = blob.sourceSnapshotId();
+        newest = fb.blob.sourceSnapshotId();
       }
     }
     if (newest == null) return null;
-    for (StatisticsFile file : files) {
-      int count = 0;
-      for (BlobMetadata blob : file.blobMetadata()) {
-        if (isThetaBlobOf(blob, fieldId) && blob.sourceSnapshotId() == newest) ++count;
-      }
-      if (count == 1) return new NdvBase(newest, file.path());
-      if (count > 1) return null;
+    StatisticsFile first = null;
+    int count = 0;
+    for (FileBlob fb : fieldBlobs) {
+      if (fb.blob.sourceSnapshotId() != newest) continue;
+      if (first != null && fb.file != first) break;
+      first = fb.file;
+      ++count;
     }
-    throw new IllegalStateException("blob of snapshot " + newest + " vanished");
+    return count == 1 ? new NdvBase(newest, first.path()) : null;
   }
 
   /** Position of each snapshot in the chain of 's1': 0 for 's1', older is greater. */
@@ -597,19 +611,51 @@ final class IcebergIncrementalBaseRules {
     return res;
   }
 
-  private static List<BlobMetadata> thetaBlobs(List<StatisticsFile> files, int fieldId) {
+  private static List<BlobMetadata> thetaBlobs(ThetaBlobIndex blobs, int fieldId) {
     List<BlobMetadata> res = new ArrayList<>();
-    for (StatisticsFile file : files) {
-      for (BlobMetadata blob : file.blobMetadata()) {
-        if (isThetaBlobOf(blob, fieldId)) res.add(blob);
-      }
-    }
+    for (FileBlob fb : blobs.blobsOf(fieldId)) res.add(fb.blob);
     return res;
   }
 
-  private static boolean isThetaBlobOf(BlobMetadata blob, int fieldId) {
+  private static boolean isThetaBlob(BlobMetadata blob) {
     return THETA_BLOB_TYPE.equals(blob.type()) && blob.fields() != null
-        && blob.fields().size() == 1 && blob.fields().get(0) == fieldId;
+        && blob.fields().size() == 1;
+  }
+
+  /** Theta blob of one field with the statistics file that holds it. */
+  static final class FileBlob {
+    final StatisticsFile file;
+    final BlobMetadata blob;
+
+    FileBlob(StatisticsFile file, BlobMetadata blob) {
+      this.file = file;
+      this.blob = blob;
+    }
+  }
+
+  /**
+   * Theta blobs of each field in the statistics files of a table, read with one call of
+   * blobMetadata() per file, so that deciding on many columns does not read the blobs of
+   * every file once per column.
+   */
+  static final class ThetaBlobIndex {
+    private final Map<Integer, List<FileBlob>> byField = new HashMap<>();
+
+    ThetaBlobIndex(List<StatisticsFile> files) {
+      for (StatisticsFile file : files) {
+        for (BlobMetadata blob : file.blobMetadata()) {
+          if (!isThetaBlob(blob)) continue;
+          byField.computeIfAbsent(blob.fields().get(0), f -> new ArrayList<>())
+              .add(new FileBlob(file, blob));
+        }
+      }
+    }
+
+    /** Theta blobs of 'fieldId' in the order of the files, then of blobs in a file. */
+    List<FileBlob> blobsOf(int fieldId) {
+      List<FileBlob> res = byField.get(fieldId);
+      return res == null ? Collections.emptyList() : res;
+    }
   }
 
   /**

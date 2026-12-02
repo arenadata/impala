@@ -93,6 +93,7 @@ import org.junit.rules.TestName;
 public class IcebergStatsCatalogOpTest extends FrontendTestBase {
   private static final String DB = "iceberg_stats_catalog_op";
   private static final String IDS = IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS;
+  private static final String LIVE_ROWS = IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT;
   private static final long LEGACY_NDV = 7;
 
   @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -249,6 +250,7 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     assertEquals(2L, (long) blobNdv.get(fieldId("b")));
     assertTrue(hms.get("b").getStatsData().isSetBooleanStats());
     assertEquals(idsOf(COLUMNS, s1), hmsIds(t));
+    assertEquals(s1 + ":" + NUM_ROWS, t.table().properties().get(LIVE_ROWS));
     assertEquals(String.valueOf(NUM_ROWS),
         hmsTable(t).getParameters().get(StatsSetupConst.ROW_COUNT));
 
@@ -290,7 +292,9 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     }
     assertEquals(idsOf(COLUMNS, s1), hmsIds(t));
 
-    // A sample cannot be a base: its columns leave the ids.
+    assertEquals(s1 + ":" + NUM_ROWS, t.table().properties().get(LIVE_ROWS));
+
+    // A sample cannot supply exact statistics.
     long s2 = t.append(t.file(100, null));
     ifx.reloadPathA(t);
     TAlterTableUpdateStatsParams sampled = params(t.name(), TIcebergStatsMode.LEGACY, s2,
@@ -301,6 +305,7 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     assertEquals(idsOf(Arrays.asList("b", "d", "userid"), s1), hmsIds(t));
     assertEquals(3L, hmsNdv(hmsStats(t).get("s")));
     assertTrue(t.table().statisticsFiles().isEmpty());
+    assertFalse(t.table().properties().containsKey(LIVE_ROWS));
   }
 
   @Test
@@ -344,12 +349,14 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     setColumn.setTable_name(new TTableName(DB, t.name()));
     setColumn.putToColumn_stats("i", columnStats("i", 42));
     updateStats(setColumn);
+    assertEquals(s1 + ":" + NUM_ROWS, t.table().properties().get(LIVE_ROWS));
     // COMPUTE STATS of a coordinator that sends no Iceberg parameters.
     TAlterTableUpdateStatsParams oldCoordinator = new TAlterTableUpdateStatsParams();
     oldCoordinator.setTable_name(new TTableName(DB, t.name()));
     oldCoordinator.setTable_stats(new TTableStats(99));
     oldCoordinator.putToColumn_stats("s", columnStats("s", 3));
     updateStats(oldCoordinator);
+    assertFalse(t.table().properties().containsKey(LIVE_ROWS));
 
     List<String> untouched = Arrays.asList("b", "d", "userid");
     assertEquals(idsOf(untouched, s1), hmsIds(t));
@@ -446,17 +453,18 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     assertEquals(idsOf(rest, s1), hmsIds(t));
   }
 
-  /** TRUNCATE removes the HMS stats but leaves the Puffin blobs of older snapshots. */
+  /** TRUNCATE removes the HMS stats and the Puffin blobs of Impala. */
   @Test
-  public void truncateDeletingStatsKeepsImpalaBlobs() throws Exception {
+  public void truncateDeletingStatsDropsImpalaBlobs() throws Exception {
     IcebergTestTables t = newTable();
     long s1 = t.table().currentSnapshot().snapshotId();
     ifx.reloadPathA(t);
     updateStats(params(t.name(), TIcebergStatsMode.FULL, s1, COLUMNS, -1));
-    Map<Integer, Long> blobNdv = blobNdvs(t, s1);
+    assertEquals(COLUMNS.size(), blobNdvs(t, s1).size());
     assertEquals("true", incrementalStats(ifx.reloadPathA(t)));
 
     truncateDeletingStats(t);
+    assertFalse(t.table().properties().containsKey(LIVE_ROWS));
 
     Snapshot current = t.table().currentSnapshot();
     assertNotEquals(s1, current.snapshotId());
@@ -465,7 +473,7 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     assertFalse(hmsParams.containsKey(IDS));
     assertFalse(hmsParams.containsKey(StatsSetupConst.ROW_COUNT));
     assertTrue(hmsStats(t).isEmpty());
-    assertEquals(blobNdv, blobNdvs(t, s1));
+    assertTrue(t.table().statisticsFiles().isEmpty());
     assertEquals("false", incrementalStats(ifx.reloadPathA(t)));
   }
 
@@ -486,6 +494,7 @@ public class IcebergStatsCatalogOpTest extends FrontendTestBase {
     assertEquals("true", incrementalStats(ifx.reloadPathA(t)));
 
     dropStats(t);
+    assertFalse(t.table().properties().containsKey(LIVE_ROWS));
 
     t.table().refresh();
     List<StatisticsFile> files = t.table().statisticsFiles();

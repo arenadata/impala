@@ -72,6 +72,7 @@ import org.apache.hadoop.hive.metastore.api.ColumnStatisticsDesc;
 import org.apache.hadoop.hive.metastore.api.ColumnStatisticsObj;
 import org.apache.hadoop.hive.metastore.api.DataOperationType;
 import org.apache.hadoop.hive.metastore.api.Database;
+import org.apache.hadoop.hive.metastore.api.EnvironmentContext;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
 import org.apache.hadoop.hive.metastore.api.InsertEventRequestData;
 import org.apache.hadoop.hive.metastore.api.MetaException;
@@ -111,6 +112,7 @@ import org.apache.impala.catalog.Db;
 import org.apache.impala.catalog.FeCatalogUtils;
 import org.apache.impala.catalog.FileMetadataLoadOpts;
 import org.apache.impala.catalog.IcebergTable;
+import org.apache.impala.catalog.iceberg.IcebergStatsFingerprint;
 import org.apache.impala.catalog.IcebergTableLoadingException;
 import org.apache.impala.catalog.FeFsPartition;
 import org.apache.impala.catalog.FeFsTable;
@@ -414,6 +416,10 @@ public class CatalogOpExecutor {
   // catalog_ and the corresponding RPC to apply the change in HMS are atomic.
   private final ReentrantLock metastoreDdlLock_ = new ReentrantLock();
 
+  // Loads the Iceberg tables that the statistics DDL commits to.
+  private volatile IcebergStatsUpdater.FreshTableLoader icebergStatsLoader_ =
+      IcebergUtil::loadTable;
+
   public CatalogOpExecutor(CatalogServiceCatalog catalog, AuthorizationConfig authzConfig,
       AuthorizationManager authzManager,
       HiveJavaFunctionFactory hiveJavaFuncFactory) throws ImpalaException {
@@ -425,6 +431,15 @@ public class CatalogOpExecutor {
   }
 
   public CatalogServiceCatalog getCatalog() { return catalog_; }
+
+  @VisibleForTesting
+  void setIcebergStatsLoader(IcebergStatsUpdater.FreshTableLoader loader) {
+    icebergStatsLoader_ = Preconditions.checkNotNull(loader);
+  }
+
+  private IcebergStatsUpdater icebergStatsUpdater() {
+    return new IcebergStatsUpdater(icebergStatsLoader_);
+  }
 
   public AuthorizationManager getAuthzManager() { return authzManager_; }
 
@@ -1979,7 +1994,7 @@ public class CatalogOpExecutor {
       }
       msTbl.getParameters().remove(StatsSetupConst.COLUMN_STATS_ACCURATE);
       // The updater writes the column stats and the table properties itself.
-      long numColumns = new IcebergStatsUpdater().apply((IcebergTable) table, msTbl,
+      long numColumns = icebergStatsUpdater().apply((IcebergTable) table, msTbl,
           params, hmsWriter(catalogTimeline), catalogTimeline);
       numUpdatedColumns.setRef(numColumns);
       numUpdatedPartitions.setRef(params.isSetTable_stats() ? 1L : 0L);
@@ -1989,10 +2004,10 @@ public class CatalogOpExecutor {
       // Stats without Iceberg parameters do not describe the snapshot in the ids. Even
       // without columns the updater takes the metadata location of the Iceberg commit
       // that a failed HMS write may have left unseen by the cache.
-      new IcebergStatsUpdater().detachColumns((IcebergTable) table, msTbl,
+      icebergStatsUpdater().detachColumns((IcebergTable) table, msTbl,
           params.isSetColumn_stats() ? params.getColumn_stats().keySet()
               : Collections.emptySet(),
-          hmsWriter(catalogTimeline));
+          params.isSetTable_stats(), hmsWriter(catalogTimeline));
     }
     // Update column stats.
     numUpdatedColumns.setRef(0L);
@@ -2041,7 +2056,14 @@ public class CatalogOpExecutor {
     } else {
       // Apply property changes like numRows.
       msTbl.getParameters().remove(StatsSetupConst.COLUMN_STATS_ACCURATE);
-      applyAlterTable(msTbl, false, tblTxn, catalogTimeline);
+      if (table instanceof IcebergTable) {
+        // detachColumns already published its field changes. Keep any later changes.
+        hmsWriter(catalogTimeline).alterTableProperties(msTbl,
+            new IcebergStatsUpdater.FieldUpdate(msTbl.getParameters(),
+                Collections.emptySet()));
+      } else {
+        applyAlterTable(msTbl, false, tblTxn, catalogTimeline);
+      }
     }
     numUpdatedPartitions.setRef(0L);
     if (modifiedParts != null) {
@@ -2053,7 +2075,7 @@ public class CatalogOpExecutor {
 
   private IcebergStatsUpdater.HmsStatsWriter hmsWriter(EventSequence timeline) {
     return new CatalogHmsStatsWriter(catalog_, timeline,
-        m -> applyAlterTable(m, false, null, timeline));
+        (m, ctx) -> applyAlterTable(m, false, null, timeline, null, ctx));
   }
 
   /**
@@ -2780,7 +2802,7 @@ public class CatalogOpExecutor {
       if (params.getPartition_set() == null) {
         if (table instanceof IcebergTable) {
           // Fails before anything in HMS is dropped.
-          new IcebergStatsUpdater().dropImpalaStatistics((IcebergTable) table,
+          icebergStatsUpdater().dropImpalaStatistics((IcebergTable) table,
               table.getMetaStoreTable(), hmsWriter(catalogTimeline));
         }
         // TODO: Report the number of updated partitions/columns to the user?
@@ -2878,6 +2900,14 @@ public class CatalogOpExecutor {
     boolean isIntegratedIcebergTbl =
         IcebergTable.isIcebergTable(msTbl) && isIcebergHmsIntegrationEnabled(msTbl);
     Preconditions.checkState(!isIntegratedIcebergTbl);
+    // A conditional write fails on concurrent commits of other engines. Operate on a
+    // copy so that the cached table keeps the statistics and a retry of the command
+    // drops them.
+    IcebergStatsUpdater.FieldUpdate fields = null;
+    if (table instanceof IcebergTable) {
+      fields = new IcebergStatsUpdater.FieldUpdate(msTbl.getParameters(), null);
+      msTbl = msTbl.deepCopy();
+    }
     // Delete the ROW_COUNT from the table (if it was set).
     int numTargetedPartitions = 0;
     boolean droppedRowCount =
@@ -2889,9 +2919,17 @@ public class CatalogOpExecutor {
     boolean droppedIcebergComputeStatsSnapshotIds =
         msTbl.getParameters().remove(IcebergTable.COMPUTE_STATS_SNAPSHOT_IDS) != null;
 
+    boolean droppedIcebergFingerprints = table instanceof IcebergTable
+        && msTbl.getParameters().keySet().removeIf(k ->
+            k.startsWith(IcebergStatsFingerprint.PREFIX));
     if (droppedRowCount || droppedTotalSize || droppedLastCompute
-        || droppedIcebergComputeStatsSnapshotIds) {
-      applyAlterTable(msTbl, false, null, catalogTimeline);
+        || droppedIcebergComputeStatsSnapshotIds || droppedIcebergFingerprints) {
+      if (fields != null) {
+        hmsWriter(catalogTimeline).alterTableProperties(msTbl, fields);
+        table.setMetaStoreTable(msTbl);
+      } else {
+        applyAlterTable(msTbl, false, null, catalogTimeline);
+      }
       ++numTargetedPartitions;
     }
 
@@ -3611,26 +3649,26 @@ public class CatalogOpExecutor {
     catalog_.getLock().writeLock().unlock();
     modification.addCatalogServiceIdentifiersToTable();
     try {
-      FeIcebergTable iceTbl = (FeIcebergTable) table;
-      org.apache.iceberg.Transaction iceTxn = IcebergUtil.getIcebergTransaction(iceTbl);
       if (params.isDelete_stats()) {
         // TODO: The following methods could already generate events. Investigate if
         // calling modification.registerInflightEvent() here is necessary ahead of them.
         modification.registerInflightEvent();
         dropColumnStats(table, catalogTimeline);
-        if (isIcebergHmsIntegrationEnabled(table.getMetaStoreTable())) {
-          dropIntegratedIcebergTableStats(table, iceTxn);
-        } else {
-          dropTableStats(table, catalogTimeline);
-        }
+        boolean integrated = isIcebergHmsIntegrationEnabled(table.getMetaStoreTable());
+        if (!integrated) dropTableStats(table, catalogTimeline);
+        // Puffin statistics of Impala that outlive the truncation would describe the
+        // removed data, so they are dropped in the same Iceberg commit.
+        icebergStatsUpdater().truncateWithImpalaStatistics((IcebergTable) table,
+            iceTxn -> {
+              if (integrated) dropIntegratedIcebergTableStats(table, iceTxn);
+              stageTruncation(iceTxn, table, modification);
+            });
+      } else {
+        org.apache.iceberg.Transaction iceTxn =
+            IcebergUtil.getIcebergTransaction((FeIcebergTable) table);
+        stageTruncation(iceTxn, table, modification);
+        iceTxn.commitTransaction();
       }
-      IcebergCatalogOpExecutor.truncateTable(iceTxn);
-      if (isIcebergHmsIntegrationEnabled(iceTbl.getMetaStoreTable())) {
-        modification.registerInflightEvent();
-        IcebergCatalogOpExecutor.addCatalogVersionToTxn(
-            iceTxn, catalog_.getCatalogServiceId(), modification.newVersionNumber());
-      }
-      iceTxn.commitTransaction();
       modification.markInflightEventRegistrationComplete();
       modification.validateInProgressModificationComplete();
     } catch (ImpalaException ex) {
@@ -3638,6 +3676,16 @@ public class CatalogOpExecutor {
       throw ex;
     }
     return modification.newVersionNumber();
+  }
+
+  private void stageTruncation(org.apache.iceberg.Transaction iceTxn, Table table,
+      InProgressTableModification modification) throws ImpalaException {
+    IcebergCatalogOpExecutor.truncateTable(iceTxn);
+    if (isIcebergHmsIntegrationEnabled(table.getMetaStoreTable())) {
+      modification.registerInflightEvent();
+      IcebergCatalogOpExecutor.addCatalogVersionToTxn(
+          iceTxn, catalog_.getCatalogServiceId(), modification.newVersionNumber());
+    }
   }
 
   private long truncateNonTransactionalTable(TTruncateParams params, Table table,
@@ -4447,6 +4495,7 @@ public class CatalogOpExecutor {
     }
     // Set the row count of this table to unknown.
     tbl.putToParameters(StatsSetupConst.ROW_COUNT, "-1");
+    tbl.getParameters().remove(IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT);
     setDefaultTableCapabilities(tbl);
     LOG.trace(String.format("Creating table %s LIKE %s", tblName, srcTblName));
 
@@ -4458,6 +4507,7 @@ public class CatalogOpExecutor {
       tableProperties.remove(Catalogs.LOCATION);
       tableProperties.remove(IcebergTable.ICEBERG_CATALOG);
       tableProperties.remove(IcebergTable.ICEBERG_TABLE_IDENTIFIER);
+      tableProperties.remove(IcebergTable.COMPUTE_STATS_LIVE_ROW_COUNT);
 
       // The table identifier of the new table will be 'database.table'
       TableIdentifier identifier = IcebergUtil
@@ -6763,6 +6813,19 @@ public class CatalogOpExecutor {
       boolean overwriteLastDdlTime, @Nullable TblTransaction tblTxn,
       EventSequence catalogTimeline, @Nullable InProgressTableModification modification)
       throws ImpalaRuntimeException {
+    applyAlterTable(msTbl, overwriteLastDdlTime, tblTxn, catalogTimeline, modification,
+        null);
+  }
+
+  /**
+   * applyAlterTable(5) that passes 'envContext' to alter_table, e.g. a condition that
+   * HMS checks before the write. Not supported with 'tblTxn'.
+   */
+  private void applyAlterTable(org.apache.hadoop.hive.metastore.api.Table msTbl,
+      boolean overwriteLastDdlTime, @Nullable TblTransaction tblTxn,
+      EventSequence catalogTimeline, @Nullable InProgressTableModification modification,
+      @Nullable EnvironmentContext envContext) throws ImpalaRuntimeException {
+    Preconditions.checkArgument(tblTxn == null || envContext == null);
     if (modification != null) modification.registerInflightEvent();
     try (MetaStoreClient msClient = catalog_.getMetaStoreClient(catalogTimeline)) {
       if (overwriteLastDdlTime) {
@@ -6780,6 +6843,14 @@ public class CatalogOpExecutor {
 
       if (tblTxn != null) {
         MetastoreShim.alterTableWithTransaction(msClient.getHiveClient(), msTbl, tblTxn);
+      } else if (envContext != null) {
+        try {
+          msClient.getHiveClient().alter_table_with_environmentContext(
+              msTbl.getDbName(), msTbl.getTableName(), msTbl, envContext);
+        } catch (TException e) {
+          throw new ImpalaRuntimeException(String.format(HMS_RPC_ERROR_FORMAT_STR,
+              "alter_table_with_environmentContext"), e);
+        }
       } else {
         try {
           msClient.getHiveClient().alter_table(

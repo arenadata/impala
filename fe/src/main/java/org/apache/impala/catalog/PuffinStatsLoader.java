@@ -39,6 +39,7 @@ import org.apache.iceberg.puffin.FileMetadata;
 import org.apache.iceberg.puffin.Puffin;
 import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.StatisticsFile;
+import org.apache.iceberg.util.SnapshotUtil;
 
 import org.apache.impala.common.FileSystemUtil;
 import org.apache.impala.common.Pair;
@@ -49,9 +50,11 @@ import org.slf4j.LoggerFactory;
 /**
  * A class for loading NDV statistics from Puffin files that belong to an Iceberg table.
  *
- * When stats are available for multiple snapshots, the most recent one is chosen for each
- * column. Note that this also means that the values for the columns may come from
- * different snapshots.
+ * Only blobs of the current snapshot or one of its ancestors are used: a blob of a
+ * rolled-back branch describes data that is no longer in the table. When stats are
+ * available for multiple ancestors, the one closest to the current snapshot in the
+ * ancestor chain is chosen for each column. Note that this also means that the values
+ * for the columns may come from different snapshots.
  *
  * Note:
  * In Iceberg, 'org.apache.iceberg.BlobMetadata' is an interface for metadata blobs.
@@ -70,6 +73,10 @@ public class PuffinStatsLoader {
   // Map of fields that have HMS stats - the values are the snapshot IDs. Puffin NDVs will
   // only be loaded if they are more recent than existing HMS stats.
   private final Map<Integer, Long> fieldIdsWithHmsStats_;
+
+  // Position of the current snapshot (0) and each of its ancestors in the ancestor chain.
+  // A smaller position is more recent.
+  private Map<Long, Integer> ancestorPositions_;
 
   // The blobs to read from Puffin files. Initialised in 'initBlobsToRead()'. The keys of
   // the inner map are fieldIds and its values are snapshotIds - together they identify
@@ -103,11 +110,13 @@ public class PuffinStatsLoader {
 
   /**
    * Loads NDV stats from Iceberg Puffin statistics belonging to the table. For each
-   * column, the most recent available NDV value is chosen.
+   * column, the NDV of the blob closest to the current snapshot in its ancestor chain is
+   * chosen; blobs of other snapshots are ignored.
    *
-   * Stats for columns in 'fieldIdsWithHmsStats' are only loaded if they belong to a
-   * snapshot that is more recent than the corresponding snapshot id in the map, i.e. if
-   * the Puffin NDV is more recent than the HMS one.
+   * Stats for columns in 'fieldIdsWithHmsStats' are not loaded if the corresponding
+   * snapshot id in the map is a more recent ancestor than the snapshot of the blob, i.e.
+   * if the HMS NDV is more recent than the Puffin one. If that snapshot is not in the
+   * ancestor chain, its age is unknown and the blob is used.
    *
    * If it is detected that there are multiple blobs for a given fieldId-snapshotId pair,
    * a warning log is issued, but no attempt is made to detect all such cases.
@@ -123,6 +132,7 @@ public class PuffinStatsLoader {
     // There is no snapshot in the table yet.
     if (iceApiTable_.currentSnapshot() == null) return new HashMap<>();
 
+    ancestorPositions_ = ancestorPositions();
     initBlobsToRead();
 
     for (StatisticsFile statsFile : blobsToRead_.keySet()) {
@@ -134,6 +144,15 @@ public class PuffinStatsLoader {
     }
 
     return result_;
+  }
+
+  private Map<Long, Integer> ancestorPositions() {
+    Map<Long, Integer> res = new HashMap<>();
+    for (Snapshot snapshot : SnapshotUtil.ancestorsOf(
+        iceApiTable_.currentSnapshot().snapshotId(), iceApiTable_::snapshot)) {
+      res.put(snapshot.snapshotId(), res.size());
+    }
+    return res;
   }
 
   private void initBlobsToRead() {
@@ -155,6 +174,7 @@ public class PuffinStatsLoader {
         int fieldId = mBlob.fields().get(0);
         long snapshotId = mBlob.sourceSnapshotId();
 
+        if (!ancestorPositions_.containsKey(snapshotId)) continue;
         if (hmsHasMoreRecentStats(fieldId, snapshotId)) continue;
 
         Pair<Long, StatisticsFile> oldValue = fieldIdToSnapshotId.get(fieldId);
@@ -185,23 +205,23 @@ public class PuffinStatsLoader {
     return res;
   }
 
+  // Both snapshots must be in the ancestor chain.
   private boolean isMoreRecentSnapshot(long snapshotIdToCheck, long baseSnapshotId) {
-    long baseTs = iceApiTable_.snapshot(baseSnapshotId).timestampMillis();
-    long toCheckTs = iceApiTable_.snapshot(snapshotIdToCheck).timestampMillis();
-    return toCheckTs > baseTs;
+    return ancestorPositions_.get(snapshotIdToCheck)
+        < ancestorPositions_.get(baseSnapshotId);
   }
 
   // Returns true if there are HMS stats for the column referenced by 'fieldId' whose
-  // snapshot is strictly more recent than the snapshot referenced by 'snapshotId'
+  // snapshot is a strictly more recent ancestor than 'snapshotId', which must be in the
+  // ancestor chain.
   private boolean hmsHasMoreRecentStats(int fieldId, long snapshotId) {
     Long hmsSnapshotId = fieldIdsWithHmsStats_.get(fieldId);
     if (hmsSnapshotId == null) return false;
-    // The snapshot of the HMS stats may have expired, or be -1 if the table had no
-    // snapshot at COMPUTE STATS time: then its time is unknown and the blob is used.
-    Snapshot hmsSnapshot = iceApiTable_.snapshot(hmsSnapshotId);
-    if (hmsSnapshot == null) return false;
-    return hmsSnapshot.timestampMillis()
-        > iceApiTable_.snapshot(snapshotId).timestampMillis();
+    // The snapshot of the HMS stats may have expired, be on a rolled-back branch, or be
+    // -1 if the table had no snapshot at COMPUTE STATS time: then its age is unknown and
+    // the blob is used.
+    if (!ancestorPositions_.containsKey(hmsSnapshotId)) return false;
+    return isMoreRecentSnapshot(hmsSnapshotId, snapshotId);
   }
 
   // Checks the metadata of 'statsFile' and loads NDV values where available.
