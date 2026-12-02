@@ -11,7 +11,7 @@ functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
 CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
-source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
+source.* FROM functional_parquet.iceberg_v2_no_deletes target RIGHT OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
 F00:PLAN FRAGMENT [UNPARTITIONED] hosts=1 instances=1
@@ -28,8 +28,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  tuple-ids=0N,1N,2 row-size=60B cardinality=23
 |  in pipelines: 00(GETNEXT)
 |
-02:HASH JOIN [FULL OUTER JOIN]
+02:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  fk/pk conjuncts: assumed fk/pk
 |  mem-estimate=1.94MB mem-reservation=1.94MB spill-buffer=64.00KB thread-reservation=0
 |  tuple-ids=0N,1N row-size=60B cardinality=23
@@ -48,6 +49,7 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
    HDFS partitions=1/1 files=1 size=625B
+   runtime filters: RF000 -> target.i
    Iceberg snapshot id: 728158873687794725
    stored statistics:
      table: rows=3 size=625B
@@ -64,7 +66,7 @@ functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
 CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
-source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
+source.* FROM functional_parquet.iceberg_v2_no_deletes target RIGHT OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
 F02:PLAN FRAGMENT [RANDOM] hosts=1 instances=1
@@ -81,8 +83,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  tuple-ids=0N,1N,2 row-size=60B cardinality=23
 |  in pipelines: 00(GETNEXT)
 |
-02:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+02:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  fk/pk conjuncts: assumed fk/pk
 |  mem-estimate=1.94MB mem-reservation=1.94MB spill-buffer=64.00KB thread-reservation=0
 |  tuple-ids=0N,1N row-size=60B cardinality=23
@@ -139,7 +142,7 @@ functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
 CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
-source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
+source.* FROM functional_parquet.iceberg_v2_no_deletes target RIGHT OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
 F00:PLAN FRAGMENT [UNPARTITIONED] hosts=1 instances=1
@@ -164,8 +167,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  tuple-ids=0N,1N,2 row-size=60B cardinality=23
 |  in pipelines: 00(GETNEXT)
 |
-02:HASH JOIN [FULL OUTER JOIN]
+02:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  fk/pk conjuncts: assumed fk/pk
 |  mem-estimate=1.94MB mem-reservation=1.94MB spill-buffer=64.00KB thread-reservation=0
 |  tuple-ids=0N,1N row-size=60B cardinality=23
@@ -184,6 +188,7 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
    HDFS partitions=1/1 files=1 size=625B
+   runtime filters: RF000 -> target.i
    Iceberg snapshot id: 728158873687794725
    stored statistics:
      table: rows=3 size=625B
@@ -200,7 +205,7 @@ functional_parquet.iceberg_partitioned, functional_parquet.iceberg_v2_no_deletes
 Analyzed query: SELECT /* +straight_join */ CAST(CAST(CAST(TupleIsNull(0) AS
 TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
 CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.i, target.s, target.input__file__name, target.file__position,
-source.* FROM functional_parquet.iceberg_v2_no_deletes target FULL OUTER JOIN
+source.* FROM functional_parquet.iceberg_v2_no_deletes target RIGHT OUTER JOIN
 functional_parquet.iceberg_partitioned source ON target.i = source.id
 
 F02:PLAN FRAGMENT [RANDOM] hosts=1 instances=1
@@ -225,8 +230,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  tuple-ids=0N,1N,2 row-size=60B cardinality=23
 |  in pipelines: 00(GETNEXT)
 |
-02:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+02:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  fk/pk conjuncts: assumed fk/pk
 |  mem-estimate=1.94MB mem-reservation=1.94MB spill-buffer=64.00KB thread-reservation=0
 |  tuple-ids=0N,1N row-size=60B cardinality=23
@@ -284,7 +290,7 @@ TINYINT) AS INT) + CAST(CAST(CAST(TupleIsNull(1) AS TINYINT) AS SMALLINT) *
 CAST(2 AS SMALLINT) AS INT) AS TINYINT) row_present, target.ts, target.s,
 target.i, target.j, target.partition__spec__id,
 target.iceberg__partition__serialized, source.* FROM
-functional_parquet.iceberg_partition_transforms_zorder target FULL OUTER JOIN
+functional_parquet.iceberg_partition_transforms_zorder target RIGHT OUTER JOIN
 (SELECT ts, s, CAST(CAST(i AS BIGINT) + CAST(10 AS BIGINT) AS INT) i, j FROM
 functional_parquet.iceberg_partition_transforms_zorder) source ON target.i =
 source.i
@@ -314,7 +320,7 @@ WRITE TO HDFS [functional_parquet.iceberg_partition_transforms_zorder, OVERWRITE
 |  tuple-ids=0N,1N,3 row-size=88B cardinality=2
 |  in pipelines: 00(GETNEXT)
 |
-02:HASH JOIN [FULL OUTER JOIN]
+02:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.i = CAST(i + 10 AS INT)
 |  fk/pk conjuncts: assumed fk/pk
 |  mem-estimate=1.94MB mem-reservation=1.94MB spill-buffer=64.00KB thread-reservation=0
