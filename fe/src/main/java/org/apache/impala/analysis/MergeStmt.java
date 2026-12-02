@@ -179,6 +179,16 @@ public class MergeStmt extends DmlStatementBase {
         TMergeMatchType.MATCHED));
   }
 
+  public boolean hasNotMatchedByTargetCase() {
+    return cases_.stream().anyMatch(
+        mergeCase -> mergeCase.matchType() == TMergeMatchType.NOT_MATCHED_BY_TARGET);
+  }
+
+  public boolean hasNotMatchedBySourceCase() {
+    return cases_.stream().anyMatch(
+        mergeCase -> mergeCase.matchType() == TMergeMatchType.NOT_MATCHED_BY_SOURCE);
+  }
+
   public boolean hasOnlyInsertCases() {
     return cases_.stream().allMatch(
         mergeCase -> mergeCase.caseType().equals(TMergeCaseType.INSERT));

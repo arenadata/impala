@@ -1330,6 +1330,10 @@ Status impala::SetQueryOption(TImpalaQueryOptions::type option, const string& va
         query_options->__set_estimate_duplicate_in_preagg(IsTrue(value));
         break;
       }
+      case TImpalaQueryOptions::ICEBERG_MERGE_OPTIMIZE_JOIN: {
+        query_options->__set_iceberg_merge_optimize_join(IsTrue(value));
+        break;
+      }
       default:
         string key = to_string(option);
         if (IsRemovedQueryOption(key)) {

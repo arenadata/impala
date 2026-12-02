@@ -246,6 +246,11 @@ class TestBloomFiltersOnParquet(ImpalaTestSuite):
     self.run_test_case('QueryTest/iceberg-partition-runtime-filter', vector,
       unique_database, test_file_vars=DEFAULT_VARS)
 
+  def test_iceberg_merge_runtime_filter(self, vector, unique_database):
+    # To be verified on a minicluster.
+    self.run_test_case('QueryTest/iceberg-merge-runtime-filter', vector,
+      unique_database, test_file_vars=DEFAULT_VARS)
+
 
 @SkipIfLocal.multiple_impalad
 class TestMinMaxFilters(ImpalaTestSuite):

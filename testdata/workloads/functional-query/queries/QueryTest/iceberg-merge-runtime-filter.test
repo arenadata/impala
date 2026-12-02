@@ -1,0 +1,16 @@
+# To be verified on a minicluster.
+# A right-outer MERGE must reject target files that cannot match the source.
+====
+---- QUERY
+create table tgt_part (id int, p int, v string)
+  partitioned by spec (identity(p))
+  stored by iceberg tblproperties('format-version'='2');
+insert into tgt_part values (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (4, 4, 'd');
+create table src_few as select 1 id, 1 p, 'z' v;
+SET RUNTIME_FILTER_WAIT_TIME_MS=$RUNTIME_FILTER_WAIT_TIME_MS;
+merge into tgt_part t using src_few s on t.p = s.p and t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.p, s.v);
+---- RUNTIME_PROFILE
+row_regex: .*Files rejected: [1-9].*
+====
