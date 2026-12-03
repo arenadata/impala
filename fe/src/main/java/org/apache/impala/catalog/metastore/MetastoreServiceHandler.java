@@ -525,7 +525,10 @@ public abstract class MetastoreServiceHandler extends AbstractThriftHiveMetastor
     catalogOpExecutor_.getMetastoreDdlLock().lock();
     try (MetaStoreClient client = catalog_.getMetaStoreClient()) {
       currentEventId = getCurrentEventId(client);
-      resp = client.getHiveClient().getThriftClient().getClient().drop_database_req(dropDatabaseRequest);
+      resp = HmsLegacyMode.isLegacy()
+          ? dropDatabaseOfHive3(client, dropDatabaseRequest)
+          : client.getHiveClient().getThriftClient().getClient()
+              .drop_database_req(dropDatabaseRequest);
       // TODO: We should add TException to method signature in hive and we can remove
       // following two catch blocks.
     } catch (NoSuchObjectException|InvalidOperationException|MetaException e) {
@@ -541,6 +544,16 @@ public abstract class MetastoreServiceHandler extends AbstractThriftHiveMetastor
     }
     dropDbIfExists(dropDatabaseRequest.getName(), dropDatabaseRequest.isIgnoreUnknownDb(),
         currentEventId, "drop_database");
+    return resp;
+  }
+
+  // A metastore older than Hive 4 drops the database in the call and has no
+  // drop_database_req. The metastore client serves the request.
+  private static AsyncOperationResp dropDatabaseOfHive3(MetaStoreClient client,
+      DropDatabaseRequest req) throws TException {
+    client.getHiveClient().dropDatabase(req);
+    AsyncOperationResp resp = new AsyncOperationResp("");
+    resp.setFinished(true);
     return resp;
   }
 
