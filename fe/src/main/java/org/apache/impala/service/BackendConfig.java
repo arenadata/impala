@@ -23,6 +23,7 @@ import static org.apache.hadoop.fs.CommonConfigurationKeysPublic
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.authentication.util.KerberosName;
 import org.apache.impala.analysis.SqlScanner;
+import org.apache.impala.catalog.metastore.HmsLegacyMode;
 import org.apache.impala.thrift.TBackendGflags;
 import org.apache.impala.thrift.TGeospatialLibrary;
 
@@ -56,6 +57,7 @@ public class BackendConfig {
   public static void create(TBackendGflags cfg, boolean initialize) {
     Preconditions.checkNotNull(cfg);
     INSTANCE = new BackendConfig(cfg);
+    HmsLegacyMode.init(HmsLegacyMode.parseMode(INSTANCE.getHmsLegacyFallback()));
     if (initialize) {
       SqlScanner.init(cfg.getReserved_words_version());
       initAuthToLocal();
@@ -63,6 +65,7 @@ public class BackendConfig {
   }
 
   public TBackendGflags getBackendCfg() { return backendCfg_; }
+  public String getHmsLegacyFallback() { return backendCfg_.hms_legacy_fallback; }
   public long getReadSize() { return backendCfg_.read_size; }
   public boolean getComputeLineage() {
     // Lineage is computed in the fe if --lineage_event_log_dir is configured or

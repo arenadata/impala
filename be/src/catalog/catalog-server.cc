@@ -68,6 +68,23 @@ DEFINE_validator(catalog_topic_mode, [](const char* name, const string& val) {
   return false;
 });
 
+DEFINE_string(hms_legacy_fallback, "auto",
+    "How a Hive Metastore older than Hive 4 is served. Valid values are 'auto', 'on', "
+    "or 'off'.\n"
+    "\n"
+    "An older metastore lacks the thrift methods that the Hive 4 metastore client "
+    "calls. In 'auto' mode a metastore client asks the metastore for one of them when "
+    "it connects and sends the thrift methods of Hive 3 instead when the metastore "
+    "lacks it. In 'on' mode the client takes the metastore for an older one without "
+    "asking. In 'off' mode the client sends the thrift methods of Hive 4 only.");
+
+DEFINE_validator(hms_legacy_fallback, [](const char* name, const string& val) {
+  if (val == "auto" || val == "on" || val == "off") return true;
+  LOG(ERROR) << "Invalid value for --" << name << ": must be one of "
+      << "'auto', 'on', or 'off'";
+  return false;
+});
+
 DEFINE_int32_hidden(catalog_max_parallel_partial_fetch_rpc, 32, "Maximum number of "
     "partial catalog object fetch RPCs that can run in parallel. Applicable only when "
     "local catalog mode is configured.");

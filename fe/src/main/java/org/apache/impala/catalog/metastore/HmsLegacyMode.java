@@ -18,6 +18,7 @@
 package org.apache.impala.catalog.metastore;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.Locale;
 
 /**
  * Whether the Hive Metastore of this process predates Hive 4. A client sets it with
@@ -44,6 +45,17 @@ public final class HmsLegacyMode {
     // AUTO leaves the mark the clients set: the backend configuration is created more
     // than once on a coordinator, after the first clients connected.
     if (mode != Mode.AUTO) legacy_ = mode == Mode.ON;
+  }
+
+  /** Reads the value of the hms_legacy_fallback flag, an empty value means AUTO. */
+  public static Mode parseMode(String value) {
+    if (value == null || value.isEmpty()) return Mode.AUTO;
+    try {
+      return Mode.valueOf(value.toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(
+          "hms_legacy_fallback must be one of 'auto', 'on', 'off', got: " + value);
+    }
   }
 
   public static Mode getMode() {

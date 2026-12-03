@@ -51,6 +51,7 @@ DECLARE_string(server_name);
 DECLARE_string(authorized_proxy_group_config);
 DECLARE_bool(enable_shell_based_groups_mapping_support);
 DECLARE_string(catalog_topic_mode);
+DECLARE_string(hms_legacy_fallback);
 DECLARE_string(kudu_master_hosts);
 DECLARE_bool(enable_kudu_impala_hms_check);
 DECLARE_string(reserved_words_version);
@@ -360,6 +361,7 @@ Status PopulateThriftBackendGflags(TBackendGflags& cfg) {
   cfg.__set_disable_catalog_data_ops_debug_only(
       FLAGS_disable_catalog_data_ops_debug_only);
   cfg.__set_catalog_topic_mode(FLAGS_catalog_topic_mode);
+  cfg.__set_hms_legacy_fallback(FLAGS_hms_legacy_fallback);
   cfg.__set_invalidate_tables_timeout_s(FLAGS_invalidate_tables_timeout_s);
   cfg.__set_invalidate_tables_on_memory_pressure(
       FLAGS_invalidate_tables_on_memory_pressure);
