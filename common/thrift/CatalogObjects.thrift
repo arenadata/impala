@@ -674,6 +674,10 @@ struct TIcebergTable {
   8: optional i64 parquet_plain_page_size;
   9: optional i64 parquet_dict_page_size;
   10: optional map<string, TIcebergPartitionStats> partition_stats;
+  // Metric bases verified against HMS column stats before loading Puffin NDVs.
+  11: optional map<i32, i64> verified_metric_bases;
+  // The snapshot and exact live row count recorded in the loaded Iceberg metadata.
+  12: optional string compute_stats_live_row_count;
 }
 
 // System Table identifiers.
