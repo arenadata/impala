@@ -474,6 +474,15 @@ under the License.
       <scope>test</scope>
     </dependency>
 
+    <!-- Declared for ImpalaThriftHiveMetaStoreClientCoverageTest. Not test-scoped:
+         that would drop the jar ranger-plugins-audit gets transitively from the
+         runtime classpath. -->
+    <dependency>
+      <groupId>org.ow2.asm</groupId>
+      <artifactId>asm</artifactId>
+      <version>9.3</version>
+    </dependency>
+
     <dependency>
       <groupId>org.apache.directory.server</groupId>
       <artifactId>apacheds-test-framework</artifactId>
