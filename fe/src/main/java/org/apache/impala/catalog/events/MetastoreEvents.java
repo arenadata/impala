@@ -1449,7 +1449,7 @@ public class MetastoreEvents {
       Preconditions
           .checkNotNull(event.getMessage(), debugString("Event message is null"));
       CreateTableMessage createTableMessage =
-          MetastoreEventsProcessor.getMessageDeserializer()
+          MetastoreEventsProcessor.getMessageDeserializer(event)
               .getCreateTableMessage(event.getMessage());
       try {
         msTbl_ = createTableMessage.getTableObj();
@@ -1567,7 +1567,7 @@ public class MetastoreEvents {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkArgument(MetastoreEventType.INSERT.equals(getEventType()));
       InsertMessage insertMessage =
-          MetastoreEventsProcessor.getMessageDeserializer()
+          MetastoreEventsProcessor.getMessageDeserializer(event)
               .getInsertMessage(event.getMessage());
       try {
         msTbl_ = Preconditions.checkNotNull(insertMessage.getTableObj());
@@ -1727,7 +1727,8 @@ public class MetastoreEvents {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkArgument(MetastoreEventType.ALTER_TABLE.equals(getEventType()));
       JSONAlterTableMessage alterTableMessage =
-          (JSONAlterTableMessage) MetastoreEventsProcessor.getMessageDeserializer()
+          (JSONAlterTableMessage) MetastoreEventsProcessor
+              .getMessageDeserializer(event)
               .getAlterTableMessage(event.getMessage());
       try {
         msTbl_ = Preconditions.checkNotNull(alterTableMessage.getTableObjBefore());
@@ -2132,7 +2133,8 @@ public class MetastoreEvents {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkArgument(MetastoreEventType.DROP_TABLE.equals(getEventType()));
       JSONDropTableMessage dropTableMessage =
-          (JSONDropTableMessage) MetastoreEventsProcessor.getMessageDeserializer()
+          (JSONDropTableMessage) MetastoreEventsProcessor
+              .getMessageDeserializer(event)
               .getDropTableMessage(event.getMessage());
       try {
         msTbl_ = Preconditions.checkNotNull(dropTableMessage.getTableObj());
@@ -2206,7 +2208,8 @@ public class MetastoreEvents {
       Preconditions.checkArgument(
           MetastoreEventType.CREATE_DATABASE.equals(getEventType()));
       JSONCreateDatabaseMessage createDatabaseMessage =
-          (JSONCreateDatabaseMessage) MetastoreEventsProcessor.getMessageDeserializer()
+          (JSONCreateDatabaseMessage) MetastoreEventsProcessor
+              .getMessageDeserializer(event)
               .getCreateDatabaseMessage(event.getMessage());
       try {
         createdDatabase_ =
@@ -2266,7 +2269,8 @@ public class MetastoreEvents {
       Preconditions.checkArgument(
           MetastoreEventType.ALTER_DATABASE.equals(getEventType()));
       JSONAlterDatabaseMessage alterDatabaseMessage =
-          (JSONAlterDatabaseMessage) MetastoreEventsProcessor.getMessageDeserializer()
+          (JSONAlterDatabaseMessage) MetastoreEventsProcessor
+              .getMessageDeserializer(event)
               .getAlterDatabaseMessage(event.getMessage());
       try {
         alteredDatabase_ =
@@ -2355,7 +2359,8 @@ public class MetastoreEvents {
       Preconditions.checkArgument(
           MetastoreEventType.DROP_DATABASE.equals(getEventType()));
       JSONDropDatabaseMessage dropDatabaseMessage =
-          (JSONDropDatabaseMessage) MetastoreEventsProcessor.getMessageDeserializer()
+          (JSONDropDatabaseMessage) MetastoreEventsProcessor
+              .getMessageDeserializer(event)
               .getDropDatabaseMessage(event.getMessage());
       try {
         droppedDatabase_ =
@@ -2459,7 +2464,7 @@ public class MetastoreEvents {
       }
       try {
         AddPartitionMessage addPartitionMessage_ =
-            MetastoreEventsProcessor.getMessageDeserializer()
+            MetastoreEventsProcessor.getMessageDeserializer(event)
                 .getAddPartitionMessage(event.getMessage());
         addedPartitions_ =
             Lists.newArrayList(addPartitionMessage_.getPartitionObjs());
@@ -2574,7 +2579,7 @@ public class MetastoreEvents {
       Preconditions.checkState(getEventType().equals(MetastoreEventType.ALTER_PARTITION));
       Preconditions.checkNotNull(event.getMessage());
       AlterPartitionMessage alterPartitionMessage =
-          MetastoreEventsProcessor.getMessageDeserializer()
+          MetastoreEventsProcessor.getMessageDeserializer(event)
               .getAlterPartitionMessage(event.getMessage());
 
       try {
@@ -2933,7 +2938,7 @@ public class MetastoreEvents {
       Preconditions.checkState(getEventType().equals(MetastoreEventType.DROP_PARTITION));
       Preconditions.checkNotNull(event.getMessage());
       DropPartitionMessage dropPartitionMessage =
-          MetastoreEventsProcessor.getMessageDeserializer()
+          MetastoreEventsProcessor.getMessageDeserializer(event)
               .getDropPartitionMessage(event.getMessage());
       try {
         msTbl_ = Preconditions.checkNotNull(dropPartitionMessage.getTableObj());
@@ -3020,9 +3025,9 @@ public class MetastoreEvents {
       Preconditions.checkState(
           getEventType().equals(MetastoreEventType.ALLOC_WRITE_ID_EVENT));
       Preconditions.checkNotNull(event.getMessage());
-      AllocWriteIdMessage allocWriteIdMessage =
-          MetastoreEventsProcessor.getMessageDeserializer().getAllocWriteIdMessage(
-              event.getMessage());
+      AllocWriteIdMessage allocWriteIdMessage = MetastoreEventsProcessor
+          .getMessageDeserializer(event)
+          .getAllocWriteIdMessage(event.getMessage());
       txnToWriteIdList_ = allocWriteIdMessage.getTxnToWriteIdList();
     }
 
@@ -3242,9 +3247,9 @@ public class MetastoreEvents {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkState(getEventType().equals(MetastoreEventType.ABORT_TXN));
       Preconditions.checkNotNull(event.getMessage());
-      AbortTxnMessage abortTxnMessage =
-          MetastoreEventsProcessor.getMessageDeserializer().getAbortTxnMessage(
-              event.getMessage());
+      AbortTxnMessage abortTxnMessage = MetastoreEventsProcessor
+          .getMessageDeserializer(event)
+          .getAbortTxnMessage(event.getMessage());
       txnId_ = abortTxnMessage.getTxnId();
       infoLog("Received AbortTxnEvent for transaction " + txnId_);
     }

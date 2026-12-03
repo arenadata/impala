@@ -221,6 +221,11 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     return eventMessageEncoder_.getDeserializer();
   }
 
+  // Hive 3 writes its events in the only message format it has.
+  public static MessageDeserializer getMessageDeserializer(String messageFormat) {
+    return eventMessageEncoder_.getDeserializer();
+  }
+
   /**
    * Wrapper around HMS-3 message encoder to get the serializer
    * @return
@@ -563,7 +568,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
   public static Map<String, Object> getFieldsFromReloadEvent(NotificationEvent event)
       throws MetastoreNotificationException{
     ReloadMessage reloadMessage =
-        MetastoreEventsProcessor.getMessageDeserializer()
+        MetastoreEventsProcessor.getMessageDeserializer(event)
             .getReloadMessage(event.getMessage());
     Map<String, Object> updatedFields = new HashMap<>();
     try {
@@ -590,7 +595,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
   public static String getPartitionNameFromCommitCompactionEvent(
       NotificationEvent event) {
     CommitCompactionMessage commitCompactionMessage = MetastoreEventsProcessor.
-        getMessageDeserializer().getCommitCompactionMessage(event.getMessage());
+        getMessageDeserializer(event).getCommitCompactionMessage(event.getMessage());
     return commitCompactionMessage.getPartName();
   }
 
@@ -841,7 +846,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkState(getEventType().equals(MetastoreEventType.COMMIT_TXN));
       Preconditions.checkNotNull(event.getMessage());
-      commitTxnMessage_ = MetastoreEventsProcessor.getMessageDeserializer()
+      commitTxnMessage_ = MetastoreEventsProcessor.getMessageDeserializer(event)
           .getCommitTxnMessage(event.getMessage());
       txnId_ = commitTxnMessage_.getTxnId();
       LOG.info("EventId: {} EventType: COMMIT_TXN transaction id: {}", getEventId(),

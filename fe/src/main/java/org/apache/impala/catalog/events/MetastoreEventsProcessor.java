@@ -1478,6 +1478,11 @@ public class MetastoreEventsProcessor implements ExternalEventsProcessor {
     return MESSAGE_DESERIALIZER;
   }
 
+  /** The deserializer of the format the metastore wrote the event in. */
+  public static MessageDeserializer getMessageDeserializer(NotificationEvent event) {
+    return MetastoreShim.getMessageDeserializer(event.getMessageFormat());
+  }
+
   public static class MetaDataFilter {
     public NotificationFilter filter_;
     public String catName_;

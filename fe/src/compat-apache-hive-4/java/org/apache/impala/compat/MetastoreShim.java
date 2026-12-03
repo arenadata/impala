@@ -35,12 +35,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.apache.hadoop.hive.common.ValidWriteIdList;
@@ -113,6 +117,7 @@ import org.apache.impala.catalog.local.MetaProvider.PartitionMetadata;
 import org.apache.impala.catalog.local.MetaProvider.PartitionRef;
 import org.apache.impala.catalog.local.MetaProvider.TableMetaRef;
 import org.apache.impala.catalog.metastore.CatalogMetastoreServer;
+import org.apache.impala.catalog.metastore.HmsLegacyMode;
 import org.apache.impala.catalog.metastore.ICatalogMetastoreServer;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.common.Metrics;
@@ -120,6 +125,7 @@ import org.apache.impala.common.PrintUtils;
 import org.apache.impala.hive.common.MutableValidWriteIdList;
 import org.apache.impala.service.BackendConfig;
 import org.apache.impala.service.CatalogOpExecutor;
+import org.apache.impala.util.AcidUtils;
 import org.apache.impala.util.AcidUtils.TblTransaction;
 import org.apache.impala.util.MetaStoreUtil.TableInsertEventInfo;
 import org.apache.thrift.TException;
@@ -133,6 +139,31 @@ import org.slf4j.LoggerFactory;
  */
 public class MetastoreShim extends Hive3MetastoreShimBase {
   private static final Logger LOG = LoggerFactory.getLogger(MetastoreShim.class);
+
+  // Table property that carries the access type of a table created by an older Impala.
+  private static final String ACCESSTYPE_PROPERTY = "accessType";
+
+  // The capabilities Impala registers at the metastore (setHiveClientCapabilities()).
+  // Every part of the frontend derives the access type of a table with them, whether
+  // it registered them or not.
+  private static final String[] PROCESSOR_CAPABILITIES = new String[] {
+      EXTWRITE, // External table write
+      EXTREAD,  // External table read
+      HIVEMANAGEDINSERTREAD, // Insert-only table read
+      HIVEMANAGEDINSERTWRITE, // Insert-only table write
+      HIVEFULLACIDREAD,
+      HIVEFULLACIDWRITE,
+      HIVESQL,
+      HIVEMQT,
+      HIVEBUCKET2 // Includes the capability to get the correct bucket number.
+      // Currently, without this capability, for an external bucketed
+      // table, Hive will return the table as Read-only with bucket
+      // number -1. It makes clients unable to know it is a bucketed table.
+      // TODO: will remove this capability when Hive can provide
+      // API calls to tell the changing of bucket number.
+  };
+  private static final Set<String> PROCESSOR_CAPABILITY_SET =
+      Collections.unmodifiableSet(new HashSet<>(Arrays.asList(PROCESSOR_CAPABILITIES)));
 
   // Impala DataSource object is saved in HMS as DataConnector with type
   // as 'impalaDataSource'
@@ -215,6 +246,31 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
    */
   public static MessageDeserializer getMessageDeserializer() {
     return eventMessageEncoder_.getDeserializer();
+  }
+
+  private static final Map<String, MessageDeserializer> DESERIALIZERS_BY_FORMAT =
+      new ConcurrentHashMap<>();
+
+  /**
+   * The deserializer of the format the metastore wrote an event in. A metastore older
+   * than Hive 4 writes plain JSON, Hive 4 gzips it. An event without a format, or of an
+   * unknown one, gets the configured deserializer.
+   */
+  public static MessageDeserializer getMessageDeserializer(String messageFormat) {
+    if (messageFormat == null || messageFormat.isEmpty()
+        || messageFormat.equals(eventMessageEncoder_.getMessageFormat())) {
+      return eventMessageEncoder_.getDeserializer();
+    }
+    return DESERIALIZERS_BY_FORMAT.computeIfAbsent(
+        messageFormat.toLowerCase(Locale.ROOT), format -> {
+          try {
+            return MessageFactory.getInstance(format).getDeserializer();
+          } catch (ReflectiveOperationException | RuntimeException e) {
+            LOG.warn("No deserializer for metastore events of format " + format
+                + ", the configured one is used", e);
+            return eventMessageEncoder_.getDeserializer();
+          }
+        });
   }
 
   /**
@@ -308,25 +364,8 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     if (buildVersion == null) buildVersion = String.valueOf(MAJOR_VERSION);
 
     String impalaId = String.format("Impala%s@%s", buildVersion, hostName);
-    String[] capabilities = new String[] {
-        EXTWRITE, // External table write
-        EXTREAD,  // External table read
-        HIVEMANAGEDINSERTREAD, // Insert-only table read
-        HIVEMANAGEDINSERTWRITE, // Insert-only table write
-        HIVEFULLACIDREAD,
-        HIVEFULLACIDWRITE,
-        HIVESQL,
-        HIVEMQT,
-        HIVEBUCKET2 // Includes the capability to get the correct bucket number.
-        // Currently, without this capability, for an external bucketed
-        // table, Hive will return the table as Read-only with bucket
-        // number -1. It makes clients unable to know it is a bucketed table.
-        // TODO: will remove this capability when Hive can provide
-        // API calls to tell the changing of bucket number.
-    };
-
     HiveMetaStoreClient.setProcessorIdentifier(impalaId);
-    HiveMetaStoreClient.setProcessorCapabilities(capabilities);
+    HiveMetaStoreClient.setProcessorCapabilities(PROCESSOR_CAPABILITIES);
     capabilitiestSet_ = true;
   }
 
@@ -342,7 +381,132 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     // ACCESSTYPE_WRITEONLY: 00000100
     // ACCESSTYPE_READWRITE: 00001000
     return requiredCapability != ACCESSTYPE_NONE
-        && ((msTbl.getAccessType() & requiredCapability) != 0);
+        && ((accessTypeOf(msTbl) & requiredCapability) != 0);
+  }
+
+  /**
+   * Access type of the table: the one the metastore computed, or the one derived from
+   * the table properties when the metastore is older than Hive 4.
+   */
+  @VisibleForTesting
+  static byte accessTypeOf(Table msTbl) {
+    byte accessType = msTbl.getAccessType();
+    if (accessType == 0 && HmsLegacyMode.isLegacy()) accessType = getAccessType(msTbl);
+    return accessType;
+  }
+
+  /**
+   * Access type of a table from its properties, with the rules of the table transformer
+   * of the metastore for a processor with the capabilities of Impala.
+   */
+  private static byte getAccessType(Table msTbl) {
+    Map<String, String> params = msTbl.getParameters();
+    if (params == null) return ACCESSTYPE_NONE;
+    String stored = params.get(ACCESSTYPE_PROPERTY);
+    if (stored != null) return (byte) Integer.parseInt(stored);
+    String tableType = msTbl.getTableType();
+    int numBuckets = msTbl.isSetSd() ? msTbl.getSd().getNumBuckets() : 0;
+    String required = params.get(CatalogOpExecutor.CAPABILITIES_KEY);
+    if (required == null) {
+      return accessTypeOfPlainTable(tableType, numBuckets, params);
+    }
+    return accessTypeOfTableWithRequirements(tableType, numBuckets, params,
+        Arrays.asList(required.replaceAll("\\s", "").toUpperCase(Locale.ROOT)
+            .split(",")));
+  }
+
+  private static byte accessTypeOfPlainTable(String tableType, int numBuckets,
+      Map<String, String> params) {
+    switch (tableType) {
+      case "EXTERNAL_TABLE":
+        if (numBuckets > 0) {
+          return PROCESSOR_CAPABILITY_SET.contains(HIVEBUCKET2)
+              ? ACCESSTYPE_READWRITE : ACCESSTYPE_READONLY;
+        }
+        if (PROCESSOR_CAPABILITY_SET.contains(EXTWRITE)
+            && PROCESSOR_CAPABILITY_SET.contains(EXTREAD)) {
+          return ACCESSTYPE_READWRITE;
+        }
+        return PROCESSOR_CAPABILITY_SET.contains(EXTREAD)
+            ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      case "MANAGED_TABLE":
+        String transactional = params.get(AcidUtils.TABLE_IS_TRANSACTIONAL);
+        if (transactional == null || transactional.equalsIgnoreCase("false")) {
+          return ACCESSTYPE_READWRITE;
+        }
+        boolean insertOnly = isInsertOnly(params);
+        if (insertOnly) {
+          if (PROCESSOR_CAPABILITY_SET.contains(HIVEMANAGEDINSERTWRITE)) {
+            return ACCESSTYPE_READWRITE;
+          }
+          return PROCESSOR_CAPABILITY_SET.contains(HIVEMANAGEDINSERTREAD)
+              ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+        }
+        if (PROCESSOR_CAPABILITY_SET.contains(HIVEFULLACIDWRITE)) {
+          return ACCESSTYPE_READWRITE;
+        }
+        return PROCESSOR_CAPABILITY_SET.contains(HIVEFULLACIDREAD)
+            ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      case "VIRTUAL_VIEW":
+        return PROCESSOR_CAPABILITY_SET.contains(HIVESQL)
+            ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      case "MATERIALIZED_VIEW":
+        return PROCESSOR_CAPABILITY_SET.contains(HIVEMQT)
+            ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      default:
+        return ACCESSTYPE_NONE;
+    }
+  }
+
+  private static byte accessTypeOfTableWithRequirements(String tableType,
+      int numBuckets, Map<String, String> params, List<String> required) {
+    List<String> writes = capabilitiesEndingWith(required, "WRITE", "STATS",
+        "INVALIDATE");
+    switch (tableType) {
+      case "EXTERNAL_TABLE":
+        if (PROCESSOR_CAPABILITY_SET.containsAll(required)) return ACCESSTYPE_READWRITE;
+        // A metastore older than Hive 4 marks a table without buckets with -1.
+        if (numBuckets <= 0 && required.contains(EXTWRITE)) return ACCESSTYPE_READWRITE;
+        return required.contains(EXTREAD) ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      case "MANAGED_TABLE":
+        if (PROCESSOR_CAPABILITY_SET.isEmpty()) return ACCESSTYPE_NONE;
+        if (PROCESSOR_CAPABILITY_SET.containsAll(required)) return ACCESSTYPE_READWRITE;
+        String transactional = params.get(AcidUtils.TABLE_IS_TRANSACTIONAL);
+        if (transactional == null || transactional.equalsIgnoreCase("false")) {
+          return ACCESSTYPE_READONLY;
+        }
+        // HIVEFULLACIDWRITE is enough to write a transactional table, whatever else it
+        // requires, an insert-only table included.
+        if (PROCESSOR_CAPABILITY_SET.containsAll(writes)
+            || PROCESSOR_CAPABILITY_SET.contains(HIVEFULLACIDWRITE)) {
+          return ACCESSTYPE_READWRITE;
+        }
+        return PROCESSOR_CAPABILITY_SET.contains(isInsertOnly(params)
+            ? HIVEMANAGEDINSERTREAD : HIVEFULLACIDREAD)
+                ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      case "VIRTUAL_VIEW":
+      case "MATERIALIZED_VIEW":
+        return PROCESSOR_CAPABILITY_SET.containsAll(required)
+            ? ACCESSTYPE_READONLY : ACCESSTYPE_NONE;
+      default:
+        return ACCESSTYPE_NONE;
+    }
+  }
+
+  private static boolean isInsertOnly(Map<String, String> params) {
+    String properties = params.get(AcidUtils.TABLE_TRANSACTIONAL_PROPERTIES);
+    return properties != null && properties.equalsIgnoreCase("insert_only");
+  }
+
+  private static List<String> capabilitiesEndingWith(List<String> capabilities,
+      String... suffixes) {
+    List<String> result = new ArrayList<>();
+    for (String capability : capabilities) {
+      for (String suffix : suffixes) {
+        if (capability.endsWith(suffix)) result.add(capability);
+      }
+    }
+    return result;
   }
 
   /**
@@ -351,7 +515,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
    */
   public static String getTableAccessType(Table msTbl) {
     Preconditions.checkNotNull(msTbl);
-    switch (msTbl.getAccessType()) {
+    switch (accessTypeOf(msTbl)) {
       case ACCESSTYPE_READONLY:
         return "READONLY";
       case ACCESSTYPE_WRITEONLY:
@@ -483,6 +647,16 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     LOG.debug(String.format(
         "Firing %s insert event(s) for %s.%s", insertEventDataList.size(), dbName,
         tableName));
+    if (HmsLegacyMode.isLegacy()) {
+      // The metastore has no bulk insert event, every insert gets its own event.
+      List<Long> eventIds = new ArrayList<>();
+      for (InsertEventRequestData insertEventData : insertEventDataList) {
+        FireEventResponse response = msClient.fireListenerEvent(
+            insertEventOf(insertEventData, dbName, tableName));
+        if (response.isSetEventIds()) eventIds.addAll(response.getEventIds());
+      }
+      return eventIds;
+    }
     FireEventRequestData data = new FireEventRequestData();
     FireEventRequest rqst = new FireEventRequest(true, data);
     rqst.setDbName(dbName);
@@ -509,6 +683,19 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     return response.getEventIds();
   }
 
+  private static FireEventRequest insertEventOf(InsertEventRequestData insertEventData,
+      String dbName, String tableName) {
+    FireEventRequestData data = new FireEventRequestData();
+    data.setInsertData(insertEventData);
+    FireEventRequest rqst = new FireEventRequest(true, data);
+    rqst.setDbName(dbName);
+    rqst.setTableName(tableName);
+    if (insertEventData.getPartitionVal() != null) {
+      rqst.setPartitionVals(insertEventData.getPartitionVal());
+    }
+    return rqst;
+  }
+
   /**
    *  Fires a reload event to HMS notification log. In Hive-3 the relaod event
    *  in HMS corresponds to refresh table or invalidate metadata of table in impala.
@@ -529,6 +716,11 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     Preconditions.checkNotNull(msClient);
     Preconditions.checkNotNull(dbName);
     Preconditions.checkNotNull(tableName);
+    if (HmsLegacyMode.isLegacy()) {
+      LOG.warn("The metastore has no reload events before Hive 4, {}.{} is not "
+          + "announced to the other Impala coordinators", dbName, tableName);
+      return Collections.emptyList();
+    }
     FireEventRequestData data = new FireEventRequestData();
     data.setRefreshEvent(isRefresh);
     FireEventRequest rqst = new FireEventRequest(true, data);
@@ -556,7 +748,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
   public static Map<String, Object> getFieldsFromReloadEvent(NotificationEvent event)
       throws MetastoreNotificationException{
     ReloadMessage reloadMessage =
-        MetastoreEventsProcessor.getMessageDeserializer()
+        MetastoreEventsProcessor.getMessageDeserializer(event)
             .getReloadMessage(event.getMessage());
     Map<String, Object> updatedFields = new HashMap<>();
     try {
@@ -583,7 +775,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
   public static String getPartitionNameFromCommitCompactionEvent(
       NotificationEvent event) {
     CommitCompactionMessage commitCompactionMessage = MetastoreEventsProcessor.
-        getMessageDeserializer().getCommitCompactionMessage(event.getMessage());
+        getMessageDeserializer(event).getCommitCompactionMessage(event.getMessage());
     return commitCompactionMessage.getPartName();
   }
 
@@ -819,6 +1011,32 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
     return new CatalogMetastoreServer(catalogOpExecutor);
   }
 
+  private static final AtomicBoolean WARNED_ABOUT_COMMITS_OF_OTHER_ENGINES =
+      new AtomicBoolean();
+
+  /**
+   * A metastore before Hive 4 has no write event log: a commit tells which tables it
+   * wrote only for the write ids of this catalogd. Tables that other engines wrote in
+   * the transaction are not refreshed.
+   */
+  private static void warnOnceAboutCommitsOfOtherEngines() {
+    if (WARNED_ABOUT_COMMITS_OF_OTHER_ENGINES.compareAndSet(false, true)) {
+      LOG.warn("The metastore has no write event log before Hive 4: tables that other "
+          + "engines wrote in a committed transaction are not refreshed, run REFRESH "
+          + "on them");
+    }
+  }
+
+  @VisibleForTesting
+  static void resetWarningsForTests() {
+    WARNED_ABOUT_COMMITS_OF_OTHER_ENGINES.set(false);
+  }
+
+  @VisibleForTesting
+  static boolean commitsOfOtherEnginesWarned() {
+    return WARNED_ABOUT_COMMITS_OF_OTHER_ENGINES.get();
+  }
+
   /**
    * Metastore event handler for COMMIT_TXN events. Handles commit event for transactional
    * tables.
@@ -833,7 +1051,7 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
       super(catalogOpExecutor, metrics, event);
       Preconditions.checkState(getEventType().equals(MetastoreEventType.COMMIT_TXN));
       Preconditions.checkNotNull(event.getMessage());
-      commitTxnMessage_ = MetastoreEventsProcessor.getMessageDeserializer()
+      commitTxnMessage_ = MetastoreEventsProcessor.getMessageDeserializer(event)
           .getCommitTxnMessage(event.getMessage());
       txnId_ = commitTxnMessage_.getTxnId();
       LOG.info("EventId: {} EventType: COMMIT_TXN transaction id: {}", getEventId(),
@@ -863,6 +1081,9 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
         if (writeEventInfoList != null && !writeEventInfoList.isEmpty()) {
           commitTxnMessage_.addWriteEventInfo(writeEventInfoList);
           addCommittedWriteIdsAndRefreshPartitions();
+        } else if (HmsLegacyMode.isLegacy()) {
+          if (tableWriteIds_.isEmpty()) warnOnceAboutCommitsOfOtherEngines();
+          refreshTablesOfTheTransaction();
         }
         // committed write ids for DDL need to be added here
         addCommittedWriteIdsToTables(committedWriteIds);
@@ -892,6 +1113,35 @@ public class MetastoreShim extends Hive3MetastoreShimBase {
         catalog_.invalidateTableIfExists(tableName.getDb(), tableName.getTbl());
       }
       return true;
+    }
+
+    /**
+     * A metastore older than Hive 4 has no write event log: nothing tells which
+     * partitions the transaction wrote, so the tables of the transaction are refreshed as
+     * a whole. A table that knows its write id as committed was written through this
+     * catalogd, which refreshed it already.
+     */
+    private void refreshTablesOfTheTransaction() throws CatalogException {
+      Set<TableName> refreshed = new HashSet<>();
+      for (TableWriteId tableWriteId : tableWriteIds_) {
+        TableName tableName =
+            new TableName(tableWriteId.getDbName(), tableWriteId.getTblName());
+        if (!refreshed.add(tableName)) continue;
+        org.apache.impala.catalog.Table table =
+            catalog_.getTable(tableName.getDb(), tableName.getTbl());
+        if (table == null) continue;
+        ValidWriteIdList writeIds = table.getValidWriteIds();
+        if (writeIds != null && writeIds.isWriteIdValid(tableWriteId.getWriteId())) {
+          continue;
+        }
+        // The write id is committed before the refresh, the file metadata is loaded
+        // for the committed write ids.
+        catalog_.addWriteIdsToTable(tableName.getDb(), tableName.getTbl(), getEventId(),
+            Collections.singletonList(tableWriteId.getWriteId()),
+            MutableValidWriteIdList.WriteIdStatus.COMMITTED);
+        catalog_.reloadTableIfExists(tableName.getDb(), tableName.getTbl(),
+            "CommitTxnEvent", getEventId(), false);
+      }
     }
 
     private void addCommittedWriteIdsToTables(Set<TableWriteId> tableWriteIds)
