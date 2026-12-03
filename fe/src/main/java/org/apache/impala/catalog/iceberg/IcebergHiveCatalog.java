@@ -31,6 +31,7 @@ import org.apache.iceberg.hadoop.ConfigProperties;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.impala.catalog.FeIcebergTable;
 import org.apache.impala.catalog.IcebergTableLoadingException;
+import org.apache.impala.catalog.MetaStoreClientPool;
 import org.apache.impala.catalog.TableLoadingException;
 import org.apache.impala.thrift.TIcebergCatalog;
 import org.apache.impala.util.IcebergUtil;
@@ -54,12 +55,19 @@ public class IcebergHiveCatalog implements IcebergCatalog {
 
   private IcebergHiveCatalog() {
     setContextClassLoader();
-    HiveConf conf = new HiveConf(IcebergHiveCatalog.class);
-    conf.setBoolean(ConfigProperties.ENGINE_HIVE_ENABLED, true);
     hiveCatalog_ = new HiveCatalog();
-    hiveCatalog_.setConf(conf);
+    hiveCatalog_.setConf(hiveCatalogConf());
     Map<String, String> properties = IcebergUtil.composeCatalogProperties();
     hiveCatalog_.initialize("ImpalaHiveCatalog", properties);
+  }
+
+  /** The configuration of the Hive catalog of Iceberg. */
+  static HiveConf hiveCatalogConf() {
+    HiveConf conf = new HiveConf(IcebergHiveCatalog.class);
+    conf.setBoolean(ConfigProperties.ENGINE_HIVE_ENABLED, true);
+    // The catalog talks to the metastore through its own clients.
+    MetaStoreClientPool.useFallbackClient(conf);
+    return conf;
   }
 
   @Override
