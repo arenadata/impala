@@ -22,7 +22,9 @@ org/apache/impala/authorization/ranger/**
 
 # Need HMS notification events or a catalogd-hosted metastore.
 org/apache/impala/catalog/events/**
-org/apache/impala/catalog/metastore/**
+org.apache.impala.catalog.metastore.CatalogHmsFileMetadataTest
+org.apache.impala.catalog.metastore.CatalogHmsSyncToLatestEventIdTest
+org.apache.impala.catalog.metastore.EnableCatalogdHmsCacheFlagTest
 
 # Need Kudu.
 org.apache.impala.analysis.AnalyzeKuduDDLTest
