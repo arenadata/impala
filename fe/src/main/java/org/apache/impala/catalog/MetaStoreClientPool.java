@@ -28,6 +28,9 @@ import org.apache.hadoop.hive.metastore.HiveMetaStoreClient;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.MetaException;
 import org.apache.hadoop.hive.metastore.RetryingMetaStoreClient;
+import org.apache.hadoop.hive.metastore.conf.MetastoreConf;
+import org.apache.impala.catalog.metastore.HmsLegacyMode;
+import org.apache.impala.catalog.metastore.ImpalaThriftHiveMetaStoreClient;
 import org.apache.log4j.Logger;
 
 import com.google.common.base.Preconditions;
@@ -163,9 +166,36 @@ public class MetaStoreClientPool {
     this(initialSize, initialCnxnTimeoutSec, new HiveConf(MetaStoreClientPool.class));
   }
 
+  /**
+   * Points a Hive configuration at the metastore client with the fallback for metastores
+   * older than Hive 4, when the fallback is used. A client implementation that is not
+   * the default one is kept unless the fallback is switched on.
+   */
+  public static void useFallbackClient(HiveConf hiveConf) {
+    if (!HmsLegacyMode.isFallbackEnabled()) return;
+    // HiveMetaStoreClient builds the client of this setting and exposes it through
+    // getThriftClient().
+    String fallbackClient = ImpalaThriftHiveMetaStoreClient.class.getName();
+    String clientImpl =
+        MetastoreConf.getVar(hiveConf, MetastoreConf.ConfVars.METASTORE_CLIENT_IMPL);
+    if (clientImpl.equals(fallbackClient)) return;
+    boolean replace =
+        clientImpl.equals(MetastoreConf.ConfVars.METASTORE_CLIENT_IMPL.getDefaultVal())
+        || HmsLegacyMode.getMode() == HmsLegacyMode.Mode.ON;
+    if (replace) {
+      MetastoreConf.setVar(hiveConf, MetastoreConf.ConfVars.METASTORE_CLIENT_IMPL,
+          fallbackClient);
+    } else {
+      LOG.warn("The Hive metastore client implementation " + clientImpl + " is kept, "
+          + "the fallback for metastores older than Hive 4 is not used with it; "
+          + "hms_legacy_fallback=on replaces it");
+    }
+  }
+
   public MetaStoreClientPool(int initialSize, int initialCnxnTimeoutSec,
       HiveConf hiveConf) {
     hiveConf_ = hiveConf;
+    useFallbackClient(hiveConf);
     clientCreationDelayMs_ = hiveConf_.getInt(HIVE_METASTORE_CNXN_DELAY_MS_CONF,
         DEFAULT_HIVE_METASTORE_CNXN_DELAY_MS_CONF);
     initClients(initialSize, initialCnxnTimeoutSec);
