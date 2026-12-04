@@ -456,6 +456,11 @@ public class BackendConfig {
     return backendCfg_.enable_json_scanner;
   }
 
+  /** Unset means enabled, matching {@code --enable_tsql}'s default. */
+  public boolean isTsqlEnabled() {
+    return !backendCfg_.isSetEnable_tsql() || backendCfg_.enable_tsql;
+  }
+
   public double getMaxFilterErrorRateFromFullScan() {
     return backendCfg_.max_filter_error_rate_from_full_scan;
   }

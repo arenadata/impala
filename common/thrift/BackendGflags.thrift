@@ -316,4 +316,7 @@ struct TBackendGflags {
   142: required bool enable_reading_puffin_stats
 
   143: required string injected_group_members_debug_only
+
+  // ADH-TSQL. Default true so an unset test stub does not disable procedures.
+  144: required bool enable_tsql = true
 }
