@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include "gen-cpp/TCLIService_types.h"
 #include "service/client-request-state.h"
@@ -78,12 +79,247 @@ bool NullBit(const string& nulls, uint32_t row_idx) {
   return (nulls[row_idx / 8] & (1 << (row_idx % 8))) != 0;
 }
 
+using HiveColumn = ::apache::hive::service::cli::thrift::TColumn;
+using HiveCell = ::apache::hive::service::cli::thrift::TColumnValue;
+using HiveTypeEntry = ::apache::hive::service::cli::thrift::TPrimitiveTypeEntry;
+using HiveTypeId = ::apache::hive::service::cli::thrift::TTypeId;
+
+// One HS2 cell, before it is stored as text or as a typed TColumnValue.
+struct FetchedCell {
+  bool is_null = true;
+  bool has_bool = false;
+  bool bool_val = false;
+  bool has_i64 = false;
+  int64_t i64_val = 0;
+  bool has_double = false;
+  double double_val = 0;
+  bool has_text = false;
+  string text;
+};
+
+int QualifierI32(const HiveTypeEntry& entry, const char* key, int fallback) {
+  if (!entry.__isset.typeQualifiers) return fallback;
+  const auto& quals = entry.typeQualifiers.qualifiers;
+  auto it = quals.find(key);
+  if (it == quals.end() || !it->second.__isset.i32Value) return fallback;
+  return it->second.i32Value;
+}
+
+// HS2 TTypeDesc -> Impala TColumnType. DATE, TIMESTAMP, DECIMAL, CHAR and
+// VARCHAR stay those types. The client writer reads string_val for all of them.
+// Anything unmapped, including complex types, becomes STRING.
+TColumnType ColumnTypeFromHs2(
+    const ::apache::hive::service::cli::thrift::TTypeDesc& desc) {
+  TColumnType column;
+  TTypeNode node;
+  node.type = TTypeNodeType::SCALAR;
+  TScalarType scalar;
+  scalar.type = TPrimitiveType::STRING;
+  if (!desc.types.empty() && desc.types[0].__isset.primitiveEntry) {
+    const HiveTypeEntry& entry = desc.types[0].primitiveEntry;
+    switch (entry.type) {
+      case HiveTypeId::BOOLEAN_TYPE:
+      case HiveTypeId::NULL_TYPE:
+        scalar.type = TPrimitiveType::BOOLEAN;
+        break;
+      case HiveTypeId::TINYINT_TYPE:
+        scalar.type = TPrimitiveType::TINYINT;
+        break;
+      case HiveTypeId::SMALLINT_TYPE:
+        scalar.type = TPrimitiveType::SMALLINT;
+        break;
+      case HiveTypeId::INT_TYPE:
+        scalar.type = TPrimitiveType::INT;
+        break;
+      case HiveTypeId::BIGINT_TYPE:
+        scalar.type = TPrimitiveType::BIGINT;
+        break;
+      case HiveTypeId::FLOAT_TYPE:
+        scalar.type = TPrimitiveType::FLOAT;
+        break;
+      case HiveTypeId::DOUBLE_TYPE:
+        scalar.type = TPrimitiveType::DOUBLE;
+        break;
+      case HiveTypeId::DATE_TYPE:
+        scalar.type = TPrimitiveType::DATE;
+        break;
+      case HiveTypeId::TIMESTAMP_TYPE:
+        scalar.type = TPrimitiveType::TIMESTAMP;
+        break;
+      case HiveTypeId::DECIMAL_TYPE:
+        scalar.type = TPrimitiveType::DECIMAL;
+        scalar.__set_precision(QualifierI32(entry, "precision", 38));
+        scalar.__set_scale(QualifierI32(entry, "scale", 0));
+        break;
+      case HiveTypeId::CHAR_TYPE:
+      case HiveTypeId::VARCHAR_TYPE: {
+        int len = QualifierI32(entry, "characterMaximumLength", -1);
+        if (len < 0) {
+          scalar.type = TPrimitiveType::STRING;
+        } else {
+          scalar.type = entry.type == HiveTypeId::CHAR_TYPE
+              ? TPrimitiveType::CHAR : TPrimitiveType::VARCHAR;
+          scalar.__set_len(len);
+        }
+        break;
+      }
+      case HiveTypeId::BINARY_TYPE:
+        scalar.type = TPrimitiveType::BINARY;
+        break;
+      default:
+        scalar.type = TPrimitiveType::STRING;
+        break;
+    }
+  }
+  node.__set_scalar_type(scalar);
+  column.types.push_back(node);
+  return column;
+}
+
+string CellText(const FetchedCell& cell) {
+  if (cell.is_null) return "";
+  if (cell.has_text) return cell.text;
+  if (cell.has_bool) return cell.bool_val ? "true" : "false";
+  if (cell.has_i64) return std::to_string(cell.i64_val);
+  if (cell.has_double) return DoubleText(cell.double_val);
+  return "";
+}
+
+// Numbers and booleans use the typed TColumnValue field the HS2 writer reads.
+// DATE, TIMESTAMP, DECIMAL, CHAR, VARCHAR, BINARY and STRING use string_val.
+TColumnValue TypedCell(const FetchedCell& cell, TPrimitiveType::type type) {
+  TColumnValue out;
+  if (cell.is_null) return out;
+  switch (type) {
+    case TPrimitiveType::BOOLEAN:
+      if (cell.has_bool) out.__set_bool_val(cell.bool_val);
+      else if (cell.has_i64) out.__set_bool_val(cell.i64_val != 0);
+      break;
+    case TPrimitiveType::TINYINT:
+      if (cell.has_i64) out.__set_byte_val(static_cast<int8_t>(cell.i64_val));
+      break;
+    case TPrimitiveType::SMALLINT:
+      if (cell.has_i64) out.__set_short_val(static_cast<int16_t>(cell.i64_val));
+      break;
+    case TPrimitiveType::INT:
+      if (cell.has_i64) out.__set_int_val(static_cast<int32_t>(cell.i64_val));
+      break;
+    case TPrimitiveType::BIGINT:
+      if (cell.has_i64) out.__set_long_val(cell.i64_val);
+      break;
+    case TPrimitiveType::FLOAT:
+    case TPrimitiveType::DOUBLE:
+      if (cell.has_double) out.__set_double_val(cell.double_val);
+      else if (cell.has_i64) out.__set_double_val(static_cast<double>(cell.i64_val));
+      break;
+    default: {
+      string text = CellText(cell);
+      if (!cell.is_null) out.__set_string_val(text);
+      break;
+    }
+  }
+  return out;
+}
+
+FetchedCell ReadColumnar(const HiveColumn& col, size_t r) {
+  FetchedCell cell;
+  if (col.__isset.stringVal) {
+    cell.is_null = NullBit(col.stringVal.nulls, r);
+    if (!cell.is_null && r < col.stringVal.values.size()) {
+      cell.has_text = true;
+      cell.text = col.stringVal.values[r];
+    }
+  } else if (col.__isset.i32Val) {
+    cell.is_null = NullBit(col.i32Val.nulls, r);
+    if (!cell.is_null && r < col.i32Val.values.size()) {
+      cell.has_i64 = true;
+      cell.i64_val = col.i32Val.values[r];
+    }
+  } else if (col.__isset.i64Val) {
+    cell.is_null = NullBit(col.i64Val.nulls, r);
+    if (!cell.is_null && r < col.i64Val.values.size()) {
+      cell.has_i64 = true;
+      cell.i64_val = col.i64Val.values[r];
+    }
+  } else if (col.__isset.i16Val) {
+    cell.is_null = NullBit(col.i16Val.nulls, r);
+    if (!cell.is_null && r < col.i16Val.values.size()) {
+      cell.has_i64 = true;
+      cell.i64_val = col.i16Val.values[r];
+    }
+  } else if (col.__isset.byteVal) {
+    cell.is_null = NullBit(col.byteVal.nulls, r);
+    if (!cell.is_null && r < col.byteVal.values.size()) {
+      cell.has_i64 = true;
+      cell.i64_val = col.byteVal.values[r];
+    }
+  } else if (col.__isset.doubleVal) {
+    cell.is_null = NullBit(col.doubleVal.nulls, r);
+    if (!cell.is_null && r < col.doubleVal.values.size()) {
+      cell.has_double = true;
+      cell.double_val = col.doubleVal.values[r];
+    }
+  } else if (col.__isset.boolVal) {
+    cell.is_null = NullBit(col.boolVal.nulls, r);
+    if (!cell.is_null && r < col.boolVal.values.size()) {
+      cell.has_bool = true;
+      cell.bool_val = col.boolVal.values[r];
+    }
+  } else if (col.__isset.binaryVal) {
+    cell.is_null = NullBit(col.binaryVal.nulls, r);
+    if (!cell.is_null && r < col.binaryVal.values.size()) {
+      cell.has_text = true;
+      cell.text = col.binaryVal.values[r];
+    }
+  }
+  return cell;
+}
+
+FetchedCell ReadRowCell(const HiveCell& cell) {
+  FetchedCell out;
+  if (cell.__isset.stringVal && cell.stringVal.__isset.value) {
+    out.is_null = false;
+    out.has_text = true;
+    out.text = cell.stringVal.value;
+  } else if (cell.__isset.i64Val && cell.i64Val.__isset.value) {
+    out.is_null = false;
+    out.has_i64 = true;
+    out.i64_val = cell.i64Val.value;
+  } else if (cell.__isset.i32Val && cell.i32Val.__isset.value) {
+    out.is_null = false;
+    out.has_i64 = true;
+    out.i64_val = cell.i32Val.value;
+  } else if (cell.__isset.i16Val && cell.i16Val.__isset.value) {
+    out.is_null = false;
+    out.has_i64 = true;
+    out.i64_val = cell.i16Val.value;
+  } else if (cell.__isset.byteVal && cell.byteVal.__isset.value) {
+    out.is_null = false;
+    out.has_i64 = true;
+    out.i64_val = cell.byteVal.value;
+  } else if (cell.__isset.doubleVal && cell.doubleVal.__isset.value) {
+    out.is_null = false;
+    out.has_double = true;
+    out.double_val = cell.doubleVal.value;
+  } else if (cell.__isset.boolVal && cell.boolVal.__isset.value) {
+    out.is_null = false;
+    out.has_bool = true;
+    out.bool_val = cell.boolVal.value;
+  }
+  return out;
+}
+
+TPrimitiveType::type ScalarType(const TColumnType& type) {
+  if (type.types.empty() || !type.types[0].__isset.scalar_type) return TPrimitiveType::STRING;
+  return type.types[0].scalar_type.type;
+}
+
 // Impala's normal HS2 session returns results column-wise. Row-wise results are
 // only used when the query has a parent id, which this child query does not set.
 void AppendColumnar(
-    const vector<::apache::hive::service::cli::thrift::TColumn>& cols, int max_rows,
-    int* fetched, bool* hit_cap, vector<vector<string>>* values,
-    vector<vector<bool>>* nulls) {
+    const vector<HiveColumn>& cols, const vector<TColumnType>& types, bool keep_types,
+    int max_rows, int* fetched, bool* hit_cap, vector<vector<string>>* values,
+    vector<vector<bool>>* nulls, vector<vector<TColumnValue>>* typed) {
   if (cols.empty()) return;
   size_t nrows = 0;
   if (cols[0].__isset.stringVal) nrows = cols[0].stringVal.values.size();
@@ -101,45 +337,23 @@ void AppendColumnar(
     }
     vector<string> vals;
     vector<bool> nils;
-    for (const ::apache::hive::service::cli::thrift::TColumn& col : cols) {
-      bool is_null = false;
-      string text;
-      if (col.__isset.stringVal) {
-        is_null = NullBit(col.stringVal.nulls, r);
-        if (!is_null && r < col.stringVal.values.size()) text = col.stringVal.values[r];
-      } else if (col.__isset.i32Val) {
-        is_null = NullBit(col.i32Val.nulls, r);
-        if (!is_null && r < col.i32Val.values.size()) text = std::to_string(col.i32Val.values[r]);
-      } else if (col.__isset.i64Val) {
-        is_null = NullBit(col.i64Val.nulls, r);
-        if (!is_null && r < col.i64Val.values.size()) text = std::to_string(col.i64Val.values[r]);
-      } else if (col.__isset.i16Val) {
-        is_null = NullBit(col.i16Val.nulls, r);
-        if (!is_null && r < col.i16Val.values.size()) text = std::to_string(col.i16Val.values[r]);
-      } else if (col.__isset.byteVal) {
-        is_null = NullBit(col.byteVal.nulls, r);
-        if (!is_null && r < col.byteVal.values.size()) text = std::to_string(col.byteVal.values[r]);
-      } else if (col.__isset.doubleVal) {
-        is_null = NullBit(col.doubleVal.nulls, r);
-        if (!is_null && r < col.doubleVal.values.size()) {
-          text = DoubleText(col.doubleVal.values[r]);
-        }
-      } else if (col.__isset.boolVal) {
-        is_null = NullBit(col.boolVal.nulls, r);
-        if (!is_null && r < col.boolVal.values.size()) {
-          text = col.boolVal.values[r] ? "true" : "false";
-        }
-      } else if (col.__isset.binaryVal) {
-        is_null = NullBit(col.binaryVal.nulls, r);
-        if (!is_null && r < col.binaryVal.values.size()) text = col.binaryVal.values[r];
+    vector<TColumnValue> typed_row;
+    for (size_t c = 0; c < cols.size(); ++c) {
+      FetchedCell cell = ReadColumnar(cols[c], r);
+      if (keep_types) {
+        TPrimitiveType::type kind = c < types.size()
+            ? ScalarType(types[c]) : TPrimitiveType::STRING;
+        typed_row.push_back(TypedCell(cell, kind));
       } else {
-        is_null = true;
+        nils.push_back(cell.is_null);
+        vals.push_back(CellText(cell));
       }
-      nils.push_back(is_null);
-      vals.push_back(is_null ? "" : text);
     }
-    values->push_back(vals);
-    nulls->push_back(nils);
+    if (keep_types) typed->push_back(std::move(typed_row));
+    else {
+      values->push_back(vals);
+      nulls->push_back(nils);
+    }
     ++(*fetched);
   }
 }
@@ -195,6 +409,7 @@ Status TsqlChildQuery::FetchInternal(int max_rows, bool* hit_cap) {
   RETURN_IF_ERROR(Status(meta_resp.status));
   for (const TColumnDesc& col : meta_resp.schema.columns) {
     columns_.push_back(col.columnName);
+    column_types_.push_back(ColumnTypeFromHs2(col.typeDesc));
     column_kinds_.push_back(ValueKindOf(col.typeDesc));
   }
 
@@ -217,40 +432,30 @@ Status TsqlChildQuery::FetchInternal(int max_rows, bool* hit_cap) {
       }
       vector<string> vals;
       vector<bool> nils;
-      for (const ::apache::hive::service::cli::thrift::TColumnValue& cell : row.colVals) {
-        if (cell.__isset.stringVal && cell.stringVal.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(cell.stringVal.value);
-        } else if (cell.__isset.i64Val && cell.i64Val.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(std::to_string(cell.i64Val.value));
-        } else if (cell.__isset.i32Val && cell.i32Val.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(std::to_string(cell.i32Val.value));
-        } else if (cell.__isset.i16Val && cell.i16Val.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(std::to_string(cell.i16Val.value));
-        } else if (cell.__isset.byteVal && cell.byteVal.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(std::to_string(cell.byteVal.value));
-        } else if (cell.__isset.doubleVal && cell.doubleVal.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(DoubleText(cell.doubleVal.value));
-        } else if (cell.__isset.boolVal && cell.boolVal.__isset.value) {
-          nils.push_back(false);
-          vals.push_back(cell.boolVal.value ? "true" : "false");
+      vector<TColumnValue> typed_row;
+      size_t c = 0;
+      for (const HiveCell& cell : row.colVals) {
+        FetchedCell fetched_cell = ReadRowCell(cell);
+        if (keep_types_) {
+          TPrimitiveType::type kind = c < column_types_.size()
+              ? ScalarType(column_types_[c]) : TPrimitiveType::STRING;
+          typed_row.push_back(TypedCell(fetched_cell, kind));
         } else {
-          nils.push_back(true);
-          vals.push_back("");
+          nils.push_back(fetched_cell.is_null);
+          vals.push_back(CellText(fetched_cell));
         }
+        ++c;
       }
-      values_.push_back(vals);
-      nulls_.push_back(nils);
+      if (keep_types_) typed_rows_.push_back(std::move(typed_row));
+      else {
+        values_.push_back(vals);
+        nulls_.push_back(nils);
+      }
       ++fetched;
     }
     if (fetch_resp.results.rows.empty() && fetch_resp.results.__isset.columns) {
-      AppendColumnar(fetch_resp.results.columns, max_rows, &fetched, hit_cap,
-          &values_, &nulls_);
+      AppendColumnar(fetch_resp.results.columns, column_types_, keep_types_, max_rows,
+          &fetched, hit_cap, &values_, &nulls_, &typed_rows_);
     }
     if (*hit_cap || !fetch_resp.hasMoreRows) break;
   }

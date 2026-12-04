@@ -89,23 +89,16 @@ public final class ShowProcedures {
   public static List<List<String>> rows(TsqlProcedureStore store, String database,
       Predicate<String> nameFilter) {
     if (store == null || database == null) return Collections.emptyList();
-    List<String> names = store.list(database);
-    if (names == null || names.isEmpty()) return Collections.emptyList();
+    List<TsqlProcedureStore.Entry> entries = store.describe(database);
+    if (entries == null || entries.isEmpty()) return Collections.emptyList();
     List<List<String>> out = new ArrayList<List<String>>();
-    for (String name : names) {
-      if (name == null) continue;
-      String listed = name.toLowerCase(Locale.ROOT);
-      if (nameFilter != null && !nameFilter.test(listed)) continue;
-      String source = store.getSource(database, listed);
-      String dialect = "";
-      if (DialectCheck.leadingIs(source, "LPSQL")) dialect = "LPSQL";
-      else if (DialectCheck.leadingIs(source, "TSQL")) dialect = "TSQL";
-      String owner = store.getOwner(database, listed);
-      if (owner == null) owner = "";
+    for (TsqlProcedureStore.Entry entry : entries) {
+      if (entry == null || entry.name == null) continue;
+      if (nameFilter != null && !nameFilter.test(entry.name)) continue;
       List<String> row = new ArrayList<String>(3);
-      row.add(listed);
-      row.add(dialect);
-      row.add(owner);
+      row.add(entry.name);
+      row.add(entry.dialect == null ? "" : entry.dialect);
+      row.add(entry.owner == null ? "" : entry.owner);
       out.add(row);
     }
     return out;

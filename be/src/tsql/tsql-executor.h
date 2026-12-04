@@ -42,12 +42,13 @@ class TsqlExecutor {
   void Cancel();
   // Reserves a slot against --tsql_max_concurrent_batches. Released when Run() ends.
   Status Admit();
+  // SHOW PROCEDURES rows already computed by the frontend. No JNI runtime.
+  // Safe to call on the Exec thread; does not start async work.
+  Status PublishPreparedRows(const TSqlRequest& request);
 
  private:
   Status RunInternal();
-  // SHOW PROCEDURES rows already computed by the frontend. No JNI runtime.
-  Status PublishPreparedRows(const TSqlRequest& request);
-  // One STRING cell per output column. Caller does not hold parent_->lock().
+  // Caller does not hold parent_->lock(). Column types come from the child query.
   void PublishClientResult(const TsqlChildQuery& child);
   ClientRequestState* parent_;
   ImpalaServer* server_;

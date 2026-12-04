@@ -23,10 +23,30 @@ import java.util.List;
  * In-memory or HMS-backed procedure catalog. Names are case-insensitive.
  */
 public interface TsqlProcedureStore {
+  /** One listed procedure. {@code dialect} is {@code TSQL} or {@code LPSQL}. */
+  final class Entry {
+    public final String name;
+    public final String dialect;
+    public final String owner;
+
+    public Entry(String name, String dialect, String owner) {
+      this.name = name;
+      this.dialect = dialect;
+      this.owner = owner;
+    }
+  }
+
   void upsert(String database, String name, String owner, String source);
 
   /** Procedure names in one database, lowercase and sorted. Empty when there are none. */
   List<String> list(String database);
+
+  /**
+   * Procedures whose source starts with {@code TSQL} or {@code LPSQL}, lowercase
+   * and sorted. One fetch supplies dialect and owner. A procedure that disappears
+   * between the list and the fetch is skipped. Empty when there are none.
+   */
+  List<Entry> describe(String database);
 
   /** The stored batch, starting with TSQL or LPSQL, or null when absent. */
   String getSource(String database, String name);

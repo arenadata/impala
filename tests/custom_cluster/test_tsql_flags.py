@@ -28,6 +28,8 @@ class TestTsqlFlags(CustomClusterTestSuite):
   def test_disabled(self):
     result = self.execute_query_expect_failure(self.client, "TSQL\nSELECT 1 AS n;")
     assert 'disabled' in str(result).lower() or 'enable_tsql' in str(result).lower()
+    listed = self.execute_query_expect_failure(self.client, "SHOW PROCEDURES")
+    assert 'disabled' in str(listed).lower() or 'enable_tsql' in str(listed).lower()
 
   @pytest.mark.execute_serially
   @CustomClusterTestSuite.with_args(impalad_args="--tsql_max_steps=5")

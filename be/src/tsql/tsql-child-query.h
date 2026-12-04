@@ -24,8 +24,10 @@
 #include <vector>
 
 #include "common/status.h"
+#include "gen-cpp/Data_types.h"
 #include "gen-cpp/TCLIService_types.h"
 #include "gen-cpp/Tsql_types.h"
+#include "gen-cpp/Types_types.h"
 #include "gutil/macros.h"
 
 namespace impala {
@@ -48,10 +50,18 @@ class TsqlChildQuery {
   const std::vector<TSqlValueKind::type>& column_kinds() const { return column_kinds_; }
   const std::vector<std::vector<std::string>>& values() const { return values_; }
   const std::vector<std::vector<bool>>& nulls() const { return nulls_; }
+  // Impala column types and cells for the client result. Empty unless
+  // set_keep_types(true) was called before Fetch().
+  const std::vector<TColumnType>& column_types() const { return column_types_; }
+  const std::vector<std::vector<TColumnValue>>& typed_rows() const { return typed_rows_; }
 
   void set_procedure_options(const std::map<std::string, std::string>& options) {
     options_ = options;
   }
+
+  // Keep HS2 types and TColumnValue cells instead of flattening the client result
+  // to strings. Cursor and SELECT INTO fetches leave this false.
+  void set_keep_types(bool keep) { keep_types_ = keep; }
 
  private:
   // Runs the statement and appends fetched rows. Does not close the operation.
@@ -70,9 +80,12 @@ class TsqlChildQuery {
   bool running_ = false;
   std::map<std::string, std::string> options_;
   std::vector<std::string> columns_;
+  std::vector<TColumnType> column_types_;
   std::vector<TSqlValueKind::type> column_kinds_;
   std::vector<std::vector<std::string>> values_;
   std::vector<std::vector<bool>> nulls_;
+  std::vector<std::vector<TColumnValue>> typed_rows_;
+  bool keep_types_ = false;
 
   DISALLOW_COPY_AND_ASSIGN(TsqlChildQuery);
 };

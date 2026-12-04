@@ -46,6 +46,7 @@ public final class LpsqlRuntimeTest {
     concatBuildsShowColumnStats();
     exceptionSkipsOneFailure();
     storedLpsqlRoundTrips();
+    qualifiedCallUsesTheNamedDatabase();
     storedTsqlStaysOnTsqlParser();
     bareSelectInTheMiddleFails();
     aliasKeepsTheVariableName();
@@ -194,6 +195,44 @@ public final class LpsqlRuntimeTest {
     TsqlRuntime.Step step = runUntilClient("LPSQL\nCALL p(3);", runner, store);
     check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "call result");
     check(step.sql.contains("3"), "arg substituted: " + step.sql);
+  }
+
+  private static void qualifiedCallUsesTheNamedDatabase() {
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("custom_db", "flight_lp_rows", "owner",
+        "LPSQL\nCREATE PROCEDURE flight_lp_rows (IN n INT)\nBEGIN\n"
+            + "  SELECT :n AS result;\nEND");
+    store.upsert("default", "flight_lp_rows", "owner",
+        "LPSQL\nCREATE PROCEDURE flight_lp_rows (IN n INT)\nBEGIN\n"
+            + "  SELECT 0 AS result;\nEND");
+    store.upsert("custom_db", "outer_p", "owner",
+        "LPSQL\nCREATE PROCEDURE outer_p\nBEGIN\n  CALL inner_q(4);\nEND");
+    store.upsert("default", "inner_q", "owner",
+        "LPSQL\nCREATE PROCEDURE inner_q (IN n INT)\nBEGIN\n"
+            + "  SELECT :n AS from_session;\nEND");
+    store.upsert("custom_db", "inner_q", "owner",
+        "LPSQL\nCREATE PROCEDURE inner_q (IN n INT)\nBEGIN\n"
+            + "  SELECT 0 AS from_proc;\nEND");
+    TsqlRuntime create = new TsqlRuntime(
+        "LPSQL\nCREATE OR REPLACE PROCEDURE custom_db.stored_p (IN n INT)\nBEGIN\n"
+            + "  SELECT :n AS result;\nEND",
+        "default", "owner", store);
+    TsqlRuntime.Step created = create.next(null);
+    check(created.kind == TsqlRuntime.Kind.FINISHED,
+        "qualified create: " + created.errorMessage);
+    check(store.getSource("custom_db", "stored_p") != null, "stored under the qualifier");
+    check(store.getSource("default", "stored_p") == null, "not stored in the session database");
+    RecordingRunner runner = new RecordingRunner();
+    TsqlRuntime.Step step = runUntilClient(
+        "LPSQL\nCALL custom_db.flight_lp_rows(3);", runner, store);
+    check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "qualified call");
+    check(step.sql.contains("3") && !step.sql.contains("SELECT 0"),
+        "named database, not the session database: " + step.sql);
+    TsqlRuntime.Step nested = runUntilClient(
+        "LPSQL\nCALL custom_db.outer_p;", runner, store);
+    check(nested.kind == TsqlRuntime.Kind.CLIENT_RESULT, "nested call");
+    check(nested.sql.contains("from_session") && !nested.sql.contains("from_proc"),
+        "unqualified call uses the session database: " + nested.sql);
   }
 
   private static void storedTsqlStaysOnTsqlParser() {

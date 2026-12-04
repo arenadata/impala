@@ -56,6 +56,13 @@ public final class TsqlAstTest {
     expect("EXECUTE(@sql);", "ExecString Var sql");
     expect("EXEC p @a = 1;", "ExecProc p\n  Arg a = Literal 1");
     expect("CALL p(1);", "ExecProc p\n  Arg Literal 1");
+    expect("TSQL\nCREATE PROCEDURE custom_db.p @x INT AS BEGIN RETURN; END",
+        "CreateProc custom_db.p tsql\n  Param x INT in\n  Block\n    ReturnStmt");
+    expect("EXEC custom_db.p @a = 1;", "ExecProc custom_db.p\n  Arg a = Literal 1");
+    TsqlAst.CreateProc qualified = (TsqlAst.CreateProc) TsqlParser.parse(
+        "CREATE PROCEDURE custom_db.p @x INT AS BEGIN RETURN; END").statements.get(0);
+    check("custom_db".equals(TsqlFrontend.procedureDatabase(qualified, "default")),
+        "CREATE privilege target is the qualifier");
     expect("OPEN c;", "OpenCursor c");
     expect("FETCH NEXT FROM c INTO @a;", "FetchCursor c a");
     expect("CLOSE c;", "CloseCursor c");

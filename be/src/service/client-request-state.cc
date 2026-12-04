@@ -379,6 +379,13 @@ Status ClientRequestState::Exec() {
       if (!FLAGS_enable_tsql) {
         return Status("T-SQL procedures are disabled (--enable_tsql=false)");
       }
+      // ADH-TSQL. SHOW PROCEDURES rows are already known. Publish them on this
+      // thread so HS2 does not race an async copy of result_metadata_.
+      if (exec_req.tsql_request.__isset.result_rows) {
+        TsqlExecutor show(this, parent_server_);
+        RETURN_IF_ERROR(show.PublishPreparedRows(exec_req.tsql_request));
+        break;
+      }
       {
         lock_guard<mutex> l(lock_);
         if (is_cancelled_) return Status::CANCELLED;

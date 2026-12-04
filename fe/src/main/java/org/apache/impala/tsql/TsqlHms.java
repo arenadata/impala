@@ -19,24 +19,29 @@ package org.apache.impala.tsql;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
+import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.ListStoredProcedureRequest;
-import org.apache.hadoop.hive.metastore.api.MetaException;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.hadoop.hive.metastore.api.StoredProcedure;
 import org.apache.hadoop.hive.metastore.api.StoredProcedureRequest;
 import org.apache.impala.catalog.MetaStoreClientPool;
 import org.apache.impala.catalog.MetaStoreClientPool.MetaStoreClient;
 import org.apache.thrift.TException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Reads and writes procedure source through the coordinator HMS pool.
  * Hive 4 {@code create_stored_procedure} is create-or-update. The stored text is
  * the client batch, which starts with {@code TSQL} or {@code LPSQL}.
+ * Calls go through {@link IMetaStoreClient}, which is the retrying proxy.
  */
 public final class TsqlHms implements TsqlProcedureStore {
+  private static final Logger LOG = LoggerFactory.getLogger(TsqlHms.class);
   private static final String CATALOG = "hive";
 
   private final MetaStoreClientPool pool;
@@ -55,32 +60,57 @@ public final class TsqlHms implements TsqlProcedureStore {
     proc.setOwnerName(owner == null ? "" : owner);
     proc.setSource(source == null ? "" : source);
     try (MetaStoreClient client = pool.getClient()) {
-      client.getHiveClient().getThriftClient().getClient().create_stored_procedure(proc);
+      client.getHiveClient().createStoredProcedure(proc);
+    } catch (NoSuchObjectException e) {
+      throw new TsqlParser.ParseException(
+          "Database '" + database + "' does not exist");
     } catch (TException e) {
-      throw new TsqlParser.ParseException("Could not store procedure " + name
-          + ": " + e.getMessage());
+      throw failure("Could not store procedure " + name, e);
     }
   }
 
   @Override
   public List<String> list(String database) {
+    List<String> names = new ArrayList<String>();
+    for (Entry entry : describe(database)) names.add(entry.name);
+    return names;
+  }
+
+  @Override
+  public List<Entry> describe(String database) {
     if (pool == null || database == null) return Collections.emptyList();
     ListStoredProcedureRequest request = new ListStoredProcedureRequest(CATALOG);
     request.setDbName(database);
     try (MetaStoreClient client = pool.getClient()) {
-      List<String> names = client.getHiveClient().getThriftClient().getClient()
-          .get_all_stored_procedures(request);
-      List<String> out = new ArrayList<String>();
-      if (names != null) {
-        for (String name : names) {
-          if (name != null) out.add(name.toLowerCase(Locale.ROOT));
+      IMetaStoreClient hive = client.getHiveClient();
+      List<String> names = hive.getAllStoredProcedures(request);
+      List<Entry> out = new ArrayList<Entry>();
+      if (names == null) return out;
+      for (String name : names) {
+        if (name == null) continue;
+        String listed = name.toLowerCase(Locale.ROOT);
+        StoredProcedure proc;
+        try {
+          proc = hive.getStoredProcedure(
+              new StoredProcedureRequest(CATALOG, database, listed));
+        } catch (NoSuchObjectException gone) {
+          continue;
         }
+        if (proc == null) continue;
+        String dialect = dialectOf(proc.getSource());
+        if (dialect.isEmpty()) continue;
+        String owner = proc.getOwnerName() == null ? "" : proc.getOwnerName();
+        out.add(new Entry(listed, dialect, owner));
       }
-      Collections.sort(out);
+      Collections.sort(out, new Comparator<Entry>() {
+        @Override
+        public int compare(Entry left, Entry right) {
+          return left.name.compareTo(right.name);
+        }
+      });
       return out;
     } catch (TException e) {
-      throw new TsqlParser.ParseException("Could not list procedures in " + database
-          + ": " + e.getMessage());
+      throw failure("Could not list procedures in " + database, e);
     }
   }
 
@@ -102,14 +132,11 @@ public final class TsqlHms implements TsqlProcedureStore {
     StoredProcedureRequest request =
         new StoredProcedureRequest(CATALOG, database, name.toLowerCase(Locale.ROOT));
     try (MetaStoreClient client = pool.getClient()) {
-      return client.getHiveClient().getThriftClient().getClient()
-          .get_stored_procedure(request);
+      return client.getHiveClient().getStoredProcedure(request);
     } catch (NoSuchObjectException e) {
       return null;
-    } catch (MetaException e) {
-      throw new TsqlParser.ParseException(e.getMessage());
     } catch (TException e) {
-      throw new TsqlParser.ParseException(e.getMessage());
+      throw failure("Could not read procedure " + name, e);
     }
   }
 
@@ -119,11 +146,24 @@ public final class TsqlHms implements TsqlProcedureStore {
     StoredProcedureRequest request =
         new StoredProcedureRequest(CATALOG, database, name.toLowerCase(Locale.ROOT));
     try (MetaStoreClient client = pool.getClient()) {
-      client.getHiveClient().getThriftClient().getClient().drop_stored_procedure(request);
+      client.getHiveClient().dropStoredProcedure(request);
     } catch (NoSuchObjectException e) {
       return;
     } catch (TException e) {
-      throw new TsqlParser.ParseException(e.getMessage());
+      throw failure("Could not drop procedure " + name, e);
     }
+  }
+
+  static String dialectOf(String source) {
+    if (DialectCheck.leadingIs(source, "LPSQL")) return "LPSQL";
+    if (DialectCheck.leadingIs(source, "TSQL")) return "TSQL";
+    return "";
+  }
+
+  private static TsqlStoreException failure(String message, TException cause) {
+    LOG.error(message, cause);
+    String detail = cause.getMessage();
+    String text = detail == null || detail.isEmpty() ? message : message + ": " + detail;
+    return new TsqlStoreException(text, cause);
   }
 }

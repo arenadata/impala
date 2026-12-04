@@ -89,6 +89,12 @@ public final class LpsqlAstTest {
             + "    SetStmt n = Literal 0");
     expect("CALL p(1, 2);",
         "ExecProc p\n  Arg Literal 1\n  Arg Literal 2");
+    expect("CALL custom_db.flight_lp_rows(3);",
+        "ExecProc custom_db.flight_lp_rows\n  Arg Literal 3");
+    expect("CREATE OR REPLACE PROCEDURE custom_db.p (IN x INT) BEGIN END;",
+        "CreateProc custom_db.p lpsql\n  Param x INT in");
+    expect("DROP PROCEDURE custom_db.p;", "DropProc custom_db.p");
+    expectFail("CALL a.b.c(1);");
     expect("RETURN;", "ReturnStmt");
     expect("IF SQLCODE <> 0 THEN LEAVE; END IF;",
         "IfStmt (Var @@sqlcode <> Literal 0)\n  then\n    BreakStmt");

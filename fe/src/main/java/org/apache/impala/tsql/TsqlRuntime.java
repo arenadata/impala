@@ -467,6 +467,16 @@ public final class TsqlRuntime {
       throw new TsqlParser.ParseException(
           "Procedure " + call.name + " expects " + found.params.size() + " arguments");
     }
+    for (TsqlAst.Arg arg : call.args) {
+      if (arg.paramName == null) continue;
+      boolean named = false;
+      for (TsqlAst.Param param : found.params) {
+        if (arg.paramName.equalsIgnoreCase(param.name)) named = true;
+      }
+      if (!named) {
+        throw new TsqlParser.ParseException("Argument " + arg.paramName + " does not match");
+      }
+    }
     boolean tsql = source == null ? scope().tsql : !LpsqlParser.looksLikeLpsql(source);
     Scope child = new Scope(tsql);
     child.returnTarget = call.returnTarget;
@@ -491,12 +501,15 @@ public final class TsqlRuntime {
     for (TsqlAst.Arg arg : call.args) {
       if (arg.paramName != null && arg.paramName.equalsIgnoreCase(param.name)) return arg;
     }
-    if (index >= call.args.size()) return null;
-    TsqlAst.Arg positional = call.args.get(index);
-    if (positional.paramName != null) {
-      throw new TsqlParser.ParseException("Argument " + positional.paramName + " does not match");
+    // Leading unnamed arguments are positional. A named argument belongs to
+    // the parameter of that name, so a skipped parameter keeps its default.
+    int positional = 0;
+    for (TsqlAst.Arg arg : call.args) {
+      if (arg.paramName != null) break;
+      if (positional == index) return arg;
+      positional++;
     }
-    return positional;
+    return null;
   }
 
   private void applyResult(TsqlSqlRunner.Result previous) {
@@ -1027,6 +1040,18 @@ public final class TsqlRuntime {
       }
       Collections.sort(names);
       return names;
+    }
+
+    public List<TsqlProcedureStore.Entry> describe(String database) {
+      List<TsqlProcedureStore.Entry> out = new ArrayList<TsqlProcedureStore.Entry>();
+      for (String name : list(database)) {
+        String source = getSource(database, name);
+        String dialect = TsqlHms.dialectOf(source);
+        if (dialect.isEmpty()) continue;
+        String owner = getOwner(database, name);
+        out.add(new TsqlProcedureStore.Entry(name, dialect, owner == null ? "" : owner));
+      }
+      return out;
     }
 
     public String getSource(String database, String name) {

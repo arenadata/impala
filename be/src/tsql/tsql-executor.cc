@@ -26,6 +26,7 @@
 #include <cctype>
 #include <exception>
 #include <mutex>
+#include <utility>
 
 #include "gen-cpp/Tsql_types.h"
 #include "rpc/thrift-util.h"
@@ -176,22 +177,30 @@ static TColumn StringResultColumn(const string& name) {
 
 void TsqlExecutor::PublishClientResult(const TsqlChildQuery& child) {
   vector<string> names = child.columns();
-  if (names.empty()) names.push_back("result");
+  const vector<TColumnType>& types = child.column_types();
   TResultSetMetadata meta;
-  for (const string& name : names) meta.columns.push_back(StringResultColumn(name));
+  if (names.empty()) {
+    names.push_back("result");
+    meta.columns.push_back(StringResultColumn("result"));
+  } else {
+    for (size_t c = 0; c < names.size(); ++c) {
+      TColumn col;
+      col.__set_columnName(names[c]);
+      if (c < types.size() && !types[c].types.empty()) col.__set_columnType(types[c]);
+      else col.__set_columnType(ColumnType(TYPE_STRING).ToThrift());
+      meta.columns.push_back(std::move(col));
+    }
+  }
 
+  const vector<vector<TColumnValue>>& typed = child.typed_rows();
   vector<TResultRow> rows;
-  rows.reserve(child.values().size());
-  for (size_t r = 0; r < child.values().size(); ++r) {
+  rows.reserve(typed.size());
+  for (size_t r = 0; r < typed.size(); ++r) {
     TResultRow row;
     row.__isset.colVals = true;
     row.colVals.resize(names.size());
-    for (size_t c = 0; c < names.size(); ++c) {
-      bool missing = c >= child.values()[r].size();
-      bool is_null = missing
-          || (r < child.nulls().size() && c < child.nulls()[r].size()
-              && child.nulls()[r][c]);
-      if (!is_null) row.colVals[c].__set_string_val(child.values()[r][c]);
+    for (size_t c = 0; c < names.size() && c < typed[r].size(); ++c) {
+      row.colVals[c] = typed[r][c];
     }
     rows.push_back(std::move(row));
   }
@@ -303,6 +312,7 @@ Status TsqlExecutor::RunInternal() {
         }
       }
       child->set_procedure_options(overlay);
+      if (step.kind != TSqlStepKind::SQL) child->set_keep_types(true);
       {
         lock_guard<mutex> l(lock_);
         if (cancelled_) return Status::CANCELLED;

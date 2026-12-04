@@ -22,9 +22,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
+import org.apache.impala.authorization.PrivilegeRequest;
+import org.apache.impala.authorization.PrivilegeRequestBuilder;
 import org.apache.impala.authorization.User;
+import org.apache.impala.catalog.Catalog;
 import org.apache.impala.catalog.FeDb;
 import org.apache.impala.common.ImpalaException;
+import org.apache.impala.common.InternalException;
+import org.apache.impala.service.BackendConfig;
 import org.apache.impala.service.Frontend;
 import org.apache.impala.service.MetadataOp;
 import org.apache.impala.thrift.TColumnValue;
@@ -56,6 +61,7 @@ public final class TsqlMetadata {
   public static void addProcedures(Frontend fe, String catalog, String schemaPattern,
       String functionPattern, User user, TResultSet result) {
     if (fe == null || fe.getMetaStoreClientPool() == null || result == null) return;
+    if (BackendConfig.INSTANCE != null && !BackendConfig.INSTANCE.isTsqlEnabled()) return;
     if (!MetadataOp.isEmptyPattern(catalog)) return;
     if (MetadataOp.isEmptyPattern(schemaPattern)) return;
     if (result.rows == null) result.rows = new ArrayList<TResultRow>();
@@ -67,22 +73,43 @@ public final class TsqlMetadata {
       PatternMatcher names = PatternMatcher.createJdbcPatternMatcher(function);
       TsqlHms store = new TsqlHms(fe.getMetaStoreClientPool());
       for (FeDb db : fe.getDbs(databases, user)) {
-        List<String> procs;
+        if (!proceduresVisible(fe, db, user)) continue;
+        List<TsqlProcedureStore.Entry> procs;
         try {
-          procs = store.list(db.getName());
+          procs = store.describe(db.getName());
         } catch (RuntimeException e) {
           LOG.warn("Could not list procedures in " + db.getName() + ": " + e.getMessage());
           continue;
         }
         if (procs == null) continue;
-        for (String name : procs) {
-          if (name == null || !names.matches(name.toLowerCase(Locale.ROOT))) continue;
-          result.rows.add(procedureRow(db.getName(), name.toLowerCase(Locale.ROOT)));
+        for (TsqlProcedureStore.Entry proc : procs) {
+          if (proc == null || proc.name == null
+              || !names.matches(proc.name.toLowerCase(Locale.ROOT))) continue;
+          result.rows.add(procedureRow(db.getName(), proc.name.toLowerCase(Locale.ROOT)));
         }
       }
     } catch (ImpalaException e) {
       LOG.warn("Could not list stored procedures: " + e.getMessage());
+    } catch (RuntimeException e) {
+      LOG.warn("Could not list stored procedures: " + e.getMessage());
     }
+  }
+
+  /**
+   * {@code getDbs} always returns {@code default}. Procedure names there still
+   * require ANY, the same privilege as SHOW PROCEDURES.
+   */
+  private static boolean proceduresVisible(Frontend fe, FeDb db, User user)
+      throws InternalException {
+    if (db == null || !db.getName().equalsIgnoreCase(Catalog.DEFAULT_DB)) return true;
+    if (user == null || fe.getAuthzFactory() == null
+        || !fe.getAuthzFactory().getAuthorizationConfig().isEnabled()) {
+      return true;
+    }
+    PrivilegeRequest request = new PrivilegeRequestBuilder(
+        fe.getAuthzFactory().getAuthorizableFactory())
+        .any().onAnyColumn(db.getName(), db.getOwnerUser()).build();
+    return fe.getAuthzChecker().hasAccess(user, request);
   }
 
   private static TResultRow procedureRow(String database, String name) {

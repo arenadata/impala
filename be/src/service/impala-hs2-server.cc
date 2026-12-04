@@ -652,7 +652,13 @@ void ImpalaServer::ExecuteStatementCommon(TExecuteStatementResp& return_val,
   if (!status.ok()) goto return_error;
   return_val.__isset.operationHandle = true;
   return_val.operationHandle.__set_operationType(TOperationType::EXECUTE_STATEMENT);
-  return_val.operationHandle.__set_hasResultSet(query_handle->returns_result_set());
+  // ADH-TSQL. The batch thread assigns result_metadata_ under this lock.
+  bool has_result_set;
+  {
+    lock_guard<mutex> l(*query_handle->lock());
+    has_result_set = query_handle->returns_result_set();
+  }
+  return_val.operationHandle.__set_hasResultSet(has_result_set);
   // Secret is inherited from session.
   TUniqueIdToTHandleIdentifier(query_handle->query_id(), secret,
                                &return_val.operationHandle.operationId);

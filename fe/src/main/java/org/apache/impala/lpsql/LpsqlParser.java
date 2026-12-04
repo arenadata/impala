@@ -139,7 +139,9 @@ public final class LpsqlParser {
       bump();
       drop.ifExists = true;
     }
-    drop.name = ident();
+    String[] name = qualifiedName();
+    drop.database = name[0];
+    drop.name = name[1];
     return drop;
   }
 
@@ -166,7 +168,9 @@ public final class LpsqlParser {
             "SECURITY DEFINER is not supported; procedures run with the caller's privileges");
       }
       TsqlAst.CreateProc proc = new TsqlAst.CreateProc();
-      proc.name = ident();
+      String[] name = qualifiedName();
+      proc.database = name[0];
+      proc.name = name[1];
       proc.source = MARKER;
       if (check("(")) parseParams(proc);
       while (check("DECLARE")) {
@@ -430,7 +434,9 @@ public final class LpsqlParser {
   private TsqlAst.Stmt parseCall() {
     bump();
     TsqlAst.ExecProc call = new TsqlAst.ExecProc();
-    call.name = ident();
+    String[] name = qualifiedName();
+    call.database = name[0];
+    call.name = name[1];
     if (check("(")) {
       bump();
       if (!check(")")) {
@@ -776,6 +782,21 @@ public final class LpsqlParser {
   private String ident() {
     if (!checkIdent()) throw new TsqlParser.ParseException("Expected identifier at " + peekText());
     return bump().text;
+  }
+
+  /** {@code [database.]name}. The database is null when the name is unqualified. */
+  private String[] qualifiedName() {
+    String first = ident();
+    if (check(".") && p + 1 < toks.size() && toks.get(p + 1).kind == Kind.IDENT) {
+      bump();
+      String second = ident();
+      if (check(".")) {
+        throw new TsqlParser.ParseException(
+            "Procedure names have at most one database qualifier");
+      }
+      return new String[] {first, second};
+    }
+    return new String[] {null, first};
   }
 
   private enum Kind { IDENT, AT, STRING, NUMBER, SYMBOL, EOF }

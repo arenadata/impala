@@ -86,6 +86,32 @@ class TestTsql(ImpalaTestSuite):
     assert '30' in snap.data[0]
     assert '35' in snap.data[0]
 
+  def test_client_result_keeps_column_types(self, vector):
+    self._batch(
+        "CREATE OR ALTER PROCEDURE typed_out AS BEGIN\n"
+        "  SELECT CAST(1 AS INT) AS i,\n"
+        "    CAST(2 AS BIGINT) AS b,\n"
+        "    CAST(1.50 AS DECIMAL(10, 2)) AS d,\n"
+        "    CAST(1.5 AS DOUBLE) AS f,\n"
+        "    true AS flag,\n"
+        "    CAST('2021-05-10' AS DATE) AS dt,\n"
+        "    CAST('2021-05-10 00:00:00' AS TIMESTAMP) AS ts,\n"
+        "    CAST(NULL AS INT) AS n;\n"
+        "END")
+    result = self._batch("EXEC typed_out;")
+    bases = [t.split('(')[0].strip() for t in result.column_types]
+    assert bases == [
+        'INT', 'BIGINT', 'DECIMAL', 'DOUBLE', 'BOOLEAN', 'DATE', 'TIMESTAMP', 'INT']
+    cols = result.data[0].split('\t')
+    assert cols[0] == '1'
+    assert cols[1] == '2'
+    assert cols[2] in ('1.50', '1.5')
+    assert cols[3] in ('1.5', '1.50')
+    assert cols[4].lower() == 'true'
+    assert cols[5] == '2021-05-10'
+    assert cols[6].startswith('2021-05-10')
+    assert cols[7] == 'NULL'
+
   def test_owner_cannot_be_replaced(self, vector):
     self._batch("CREATE PROCEDURE secret_proc AS BEGIN SELECT 'owner' AS who; END")
     failure = self.execute_query_expect_failure(

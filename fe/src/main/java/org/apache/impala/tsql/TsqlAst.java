@@ -319,7 +319,8 @@ public final class TsqlAst {
       line(sb, indent, "ExecString " + expr(((ExecString) stmt).text));
     } else if (stmt instanceof ExecProc) {
       ExecProc call = (ExecProc) stmt;
-      line(sb, indent, "ExecProc " + call.name);
+      String callDb = call.database == null ? "" : call.database + ".";
+      line(sb, indent, "ExecProc " + callDb + call.name);
       for (Arg arg : call.args) {
         String named = arg.paramName == null ? "" : arg.paramName + " = ";
         line(sb, indent + 1, "Arg " + named + expr(arg.value) + (arg.output ? " out" : ""));

@@ -20,6 +20,7 @@ package org.apache.impala.tsql;
 import java.util.List;
 import java.util.function.Predicate;
 
+import org.apache.impala.util.PatternMatcher;
 import org.junit.Test;
 
 /** SHOW PROCEDURES syntax and the rows built from a procedure store. */
@@ -82,10 +83,11 @@ public final class ShowProceduresTest {
     store.upsert("default", "plain", "cara", "CREATE PROCEDURE plain AS BEGIN END");
     store.upsert("other", "skipped", "dave", "TSQL\nCREATE PROCEDURE skipped AS BEGIN END");
     List<List<String>> rows = ShowProcedures.rows(store, "default", null);
-    check(rows.size() == 3, "three procedures, was " + rows.size());
+    check(rows.size() == 2, "hpl/sql source is omitted, was " + rows.size());
     check(rowIs(rows.get(0), "add_up", "TSQL", "alice"), "add_up row " + rows.get(0));
     check(rowIs(rows.get(1), "load_one", "LPSQL", "bob"), "load row " + rows.get(1));
-    check(rowIs(rows.get(2), "plain", "", "cara"), "plain row " + rows.get(2));
+    PatternMatcher openBracket = PatternMatcher.createHivePatternMatcher("[");
+    check(openBracket != null && !openBracket.matches("add_up"), "unclosed bracket");
 
     Predicate<String> onlyAdd = new Predicate<String>() {
       @Override

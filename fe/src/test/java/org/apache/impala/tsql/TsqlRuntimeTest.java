@@ -59,6 +59,7 @@ public final class TsqlRuntimeTest {
     castAsTypeConcatenates();
     createRuntimeDictParses();
     negativeArgumentSubstitutes();
+    namedArgumentsSkipDefaults();
     digitStringKeepsLeadingZeros();
     bigintDoesNotLosePrecision();
     infinityStaysQuoted();
@@ -545,6 +546,17 @@ public final class TsqlRuntimeTest {
     names = store.list("Default");
     check(names.size() == 1 && "b".equals(names.get(0)), "after drop " + names);
     check(store.list("missing").isEmpty(), "missing database");
+  }
+
+  private static void namedArgumentsSkipDefaults() {
+    String src = ""
+        + "CREATE PROCEDURE p @a STRING = 'A', @b STRING = 'B', @c STRING = 'C'\n"
+        + "AS BEGIN SELECT @a AS a, @b AS b, @c AS c; END\n"
+        + "EXEC p @c = 'Z';\n";
+    RecordingRunner runner = new RecordingRunner();
+    TsqlRuntime.Step step = runUntilClient(src, runner);
+    check(step.sql.contains("'A'") && step.sql.contains("'B'") && step.sql.contains("'Z'"),
+        "skipped names keep defaults: " + step.sql);
   }
 
   private static void negativeArgumentSubstitutes() {
