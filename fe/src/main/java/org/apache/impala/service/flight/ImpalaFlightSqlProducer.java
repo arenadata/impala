@@ -63,8 +63,12 @@ import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementQuery;
 import org.apache.arrow.flight.sql.impl.FlightSql.CommandStatementUpdate;
 import org.apache.arrow.flight.sql.impl.FlightSql.DoPutUpdateResult;
 import org.apache.arrow.flight.sql.impl.FlightSql.SqlNullOrdering;
+import org.apache.arrow.flight.sql.impl.FlightSql.SqlOuterJoinsSupportLevel;
 import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedCaseSensitivity;
+import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedGroupBy;
+import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedSubqueries;
 import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedTransaction;
+import org.apache.arrow.flight.sql.impl.FlightSql.SqlSupportedUnions;
 import org.apache.arrow.flight.sql.impl.FlightSql.TicketStatementQuery;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
@@ -178,6 +182,28 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         .withSqlSupportsExpressionsInOrderBy(true)
         .withSqlSupportsNonNullableColumns(true)
         .withSqlTransactionsSupported(false)
+        // What ODBC tools check before they build SQL (joins, GROUP BY and subqueries
+        // decide what Power Query and BI tools push down): the Arrow Flight SQL ODBC
+        // driver reports "not supported" for each one missing here (Microsoft Query
+        // refuses a data source without table correlation names). An alias may equal
+        // the table name.
+        .withSqlSupportsTableCorrelationNames(true)
+        .withSqlSupportsDifferentTableCorrelationNames(false)
+        .withSqlOuterJoinSupportLevel(SqlOuterJoinsSupportLevel.SQL_FULL_OUTER_JOINS)
+        .withSqlSupportedGroupBy(SqlSupportedGroupBy.SQL_GROUP_BY_UNRELATED)
+        .withSqlSubQueriesSupported(SqlSupportedSubqueries.SQL_SUBQUERIES_IN_COMPARISONS,
+            SqlSupportedSubqueries.SQL_SUBQUERIES_IN_EXISTS,
+            SqlSupportedSubqueries.SQL_SUBQUERIES_IN_INS)
+        .withSqlSupportedUnions(
+            SqlSupportedUnions.SQL_UNION, SqlSupportedUnions.SQL_UNION_ALL)
+        .withSqlSupportsOrderByUnrelated(true)
+        // Hive Metastore's identifier limit. Without a schema name length the ODBC driver
+        // reports 0, which ODBC 2 tools (Microsoft Query) read as "no schemas" and then
+        // leave the database out of the table names they write (Impala: "Could not
+        // resolve table reference")
+        .withSqlDbSchemaNameLength(MAX_IDENTIFIER_LENGTH)
+        .withSqlMaxTableNameLength(MAX_IDENTIFIER_LENGTH)
+        .withSqlMaxColumnNameLength(MAX_IDENTIFIER_LENGTH)
         .withSqlKeywords(IMPALA_KEYWORDS);
     sqlInfoIds_ = sqlInfoIds(sqlInfo_);
   }
@@ -831,6 +857,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       if (!seen[0]) sink.accept(DECIMAL_TYPE_INFO);
     };
   }
+
+  /** Longest database, table and column name in the Hive Metastore. */
+  private static final int MAX_IDENTIFIER_LENGTH = 128;
 
   /** Impala's largest DECIMAL precision and scale (ScalarType.MAX_PRECISION). */
   private static final int MAX_DECIMAL_PRECISION = 38;

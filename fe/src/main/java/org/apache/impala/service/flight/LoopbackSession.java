@@ -406,7 +406,7 @@ final class LoopbackSession implements AutoCloseable {
   static MetadataCall schemas(String schemaPattern) {
     return (client, session) -> {
       TGetSchemasReq req = new TGetSchemasReq(session);
-      req.setSchemaName(orAll(schemaPattern));
+      req.setSchemaName(orAll(lower(schemaPattern)));
       TGetSchemasResp resp = client.GetSchemas(req);
       check(resp.getStatus());
       return resp.getOperationHandle();
@@ -417,8 +417,8 @@ final class LoopbackSession implements AutoCloseable {
       List<String> tableTypes) {
     return (client, session) -> {
       TGetTablesReq req = new TGetTablesReq(session);
-      req.setSchemaName(orAll(schemaPattern));
-      req.setTableName(orAll(tablePattern));
+      req.setSchemaName(orAll(lower(schemaPattern)));
+      req.setTableName(orAll(lower(tablePattern)));
       if (tableTypes != null && !tableTypes.isEmpty()) req.setTableTypes(tableTypes);
       TGetTablesResp resp = client.GetTables(req);
       check(resp.getStatus());
@@ -429,8 +429,8 @@ final class LoopbackSession implements AutoCloseable {
   static MetadataCall columns(String schemaPattern, String tablePattern) {
     return (client, session) -> {
       TGetColumnsReq req = new TGetColumnsReq(session);
-      req.setSchemaName(orAll(schemaPattern));
-      req.setTableName(orAll(tablePattern));
+      req.setSchemaName(orAll(lower(schemaPattern)));
+      req.setTableName(orAll(lower(tablePattern)));
       req.setColumnName("%");
       TGetColumnsResp resp = client.GetColumns(req);
       check(resp.getStatus());
@@ -457,8 +457,8 @@ final class LoopbackSession implements AutoCloseable {
   static MetadataCall primaryKeys(String schema, String table) {
     return (client, session) -> {
       TGetPrimaryKeysReq req = new TGetPrimaryKeysReq(session);
-      if (schema != null) req.setSchemaName(schema);
-      req.setTableName(table);
+      if (schema != null) req.setSchemaName(lower(schema));
+      req.setTableName(lower(table));
       TGetPrimaryKeysResp resp = client.GetPrimaryKeys(req);
       check(resp.getStatus());
       return resp.getOperationHandle();
@@ -470,14 +470,24 @@ final class LoopbackSession implements AutoCloseable {
       String foreignSchema, String foreignTable) {
     return (client, session) -> {
       TGetCrossReferenceReq req = new TGetCrossReferenceReq(session);
-      if (parentSchema != null) req.setParentSchemaName(parentSchema);
-      if (parentTable != null) req.setParentTableName(parentTable);
-      if (foreignSchema != null) req.setForeignSchemaName(foreignSchema);
-      if (foreignTable != null) req.setForeignTableName(foreignTable);
+      if (parentSchema != null) req.setParentSchemaName(lower(parentSchema));
+      if (parentTable != null) req.setParentTableName(lower(parentTable));
+      if (foreignSchema != null) req.setForeignSchemaName(lower(foreignSchema));
+      if (foreignTable != null) req.setForeignTableName(lower(foreignTable));
       TGetCrossReferenceResp resp = client.GetCrossReference(req);
       check(resp.getStatus());
       return resp.getOperationHandle();
     };
+  }
+
+  /**
+   * A database or table name (or pattern) in lower case: Impala keeps them in lower case
+   * and matches metadata patterns case-sensitively, while SQL takes them in any case, so
+   * a client asking for FLIGHT_T (ODBC tools pass names as typed) would find nothing.
+   * Escapes (\_, \%) are not affected.
+   */
+  private static String lower(String name) {
+    return name == null ? null : name.toLowerCase(java.util.Locale.ROOT);
   }
 
   private static String orAll(String pattern) {
