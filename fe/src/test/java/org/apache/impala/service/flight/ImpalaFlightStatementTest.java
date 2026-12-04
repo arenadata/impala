@@ -666,6 +666,50 @@ public class ImpalaFlightStatementTest {
     assertTrue(sqlInfoRows(new int[0]) > 10);
   }
 
+  /**
+   * What ODBC tools check: without these the Arrow Flight SQL ODBC driver reports "not
+   * supported" (Microsoft Query: "doesn't support table name correlation").
+   */
+  @Test
+  public void testSqlInfoForOdbcTools() throws Exception {
+    org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo[] infos = {
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo
+            .SQL_SUPPORTS_TABLE_CORRELATION_NAMES,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo
+            .SQL_SUPPORTS_DIFFERENT_TABLE_CORRELATION_NAMES,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.SQL_OUTER_JOINS_SUPPORT_LEVEL,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.SQL_SUPPORTED_GROUP_BY,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.SQL_SUPPORTED_SUBQUERIES,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.SQL_SUPPORTED_UNIONS,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo
+            .SQL_SUPPORTS_ORDER_BY_UNRELATED,
+        org.apache.arrow.flight.sql.impl.FlightSql.SqlInfo.SQL_DB_SCHEMA_NAME_LENGTH};
+    int[] ids = new int[infos.length];
+    for (int i = 0; i < infos.length; i++) ids[i] = infos[i].getNumber();
+    java.util.Map<Integer, Object> values = new java.util.HashMap<>();
+    FlightInfo info = sql_.getSqlInfo(ids, ALICE);
+    try (FlightStream stream =
+             sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+      while (stream.next()) {
+        for (int r = 0; r < stream.getRoot().getRowCount(); r++) {
+          values.put(((Number) stream.getRoot().getVector(0).getObject(r)).intValue(),
+              stream.getRoot().getVector(1).getObject(r));
+        }
+      }
+    }
+    assertEquals(Boolean.TRUE, values.get(ids[0]));
+    assertEquals(Boolean.FALSE, values.get(ids[1]));
+    // bitmasks of the enum values: full outer joins (2), group by unrelated (0),
+    // subqueries in comparisons, EXISTS, IN (0, 1, 2), UNION and UNION ALL (0, 1)
+    assertEquals(1 << 2, values.get(ids[2]));
+    assertEquals(1, values.get(ids[3]));
+    assertEquals(0b111, values.get(ids[4]));
+    assertEquals(0b11, values.get(ids[5]));
+    assertEquals(Boolean.TRUE, values.get(ids[6]));
+    // 0 would mean "no schemas" to ODBC 2 tools: they would leave the database out
+    assertEquals(128L, values.get(ids[7]));
+  }
+
   private int sqlInfoRows(int[] ids) throws Exception {
     FlightInfo info = sql_.getSqlInfo(ids, ALICE);
     int rows = 0;

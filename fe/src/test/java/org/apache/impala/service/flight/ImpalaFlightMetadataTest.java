@@ -52,6 +52,7 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.hive.service.rpc.thrift.TGetCrossReferenceReq;
+import org.apache.hive.service.rpc.thrift.TGetColumnsReq;
 import org.apache.hive.service.rpc.thrift.TGetPrimaryKeysReq;
 import org.apache.hive.service.rpc.thrift.TGetSchemasReq;
 import org.apache.hive.service.rpc.thrift.TGetTablesReq;
@@ -142,6 +143,10 @@ public class ImpalaFlightMetadataTest {
         .getSchemaName());
     assertEquals(Collections.emptyList(), rows(sql_.getSchemas("other", null, ALICE)));
     assertEquals(2, hs2_.metadataRequests.get("GetSchemas").size());
+    // Impala's names are lower case; patterns go to HS2 in lower case, escapes kept
+    rows(sql_.getSchemas(null, "VD\\_%", ALICE));
+    assertEquals("vd\\_%", ((TGetSchemasReq) hs2_.metadataRequests.get("GetSchemas")
+        .get(2)).getSchemaName());
     assertEquals("alice",
         hs2_.opened.get(0).getConfiguration().get(LoopbackSession.DOAS_KEY));
   }
@@ -187,6 +192,14 @@ public class ImpalaFlightMetadataTest {
     assertEquals(1, hs2_.metadataRequests.get("GetColumns").size());
     assertFalse(((TGetTablesReq) hs2_.metadataRequests.get("GetTables").get(1))
         .isSetTableTypes());
+    // names as an ODBC tool passes them (SQLColumns: GetTables with the schema)
+    rows(sql_.getTables(null, "S", "My\\_T%", null, true, ALICE));
+    TGetTablesReq upper = (TGetTablesReq) hs2_.metadataRequests.get("GetTables").get(2);
+    assertEquals("s", upper.getSchemaName());
+    assertEquals("my\\_t%", upper.getTableName());
+    TGetColumnsReq cols = (TGetColumnsReq) hs2_.metadataRequests.get("GetColumns").get(1);
+    assertEquals("s", cols.getSchemaName());
+    assertEquals("my\\_t%", cols.getTableName());
   }
 
   @Test
@@ -222,6 +235,10 @@ public class ImpalaFlightMetadataTest {
     assertEquals("1", pk.get(0).get("key_sequence"));
     TGetPrimaryKeysReq pkReq =
         (TGetPrimaryKeysReq) hs2_.metadataRequests.get("GetPrimaryKeys").get(0);
+    assertEquals("s", pkReq.getSchemaName());
+    assertEquals("parent", pkReq.getTableName());
+    rows(sql_.getPrimaryKeys(TableRef.of(null, "S", "Parent"), ALICE));
+    pkReq = (TGetPrimaryKeysReq) hs2_.metadataRequests.get("GetPrimaryKeys").get(1);
     assertEquals("s", pkReq.getSchemaName());
     assertEquals("parent", pkReq.getTableName());
 
