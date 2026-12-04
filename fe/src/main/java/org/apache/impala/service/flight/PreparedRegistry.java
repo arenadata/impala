@@ -40,7 +40,9 @@ import com.google.common.annotations.VisibleForTesting;
  * A kept result not used within the cached-result TTL is discarded (the statement stays,
  * its next execution runs the query); handles idle longer than the idle TTL are dropped.
  * A kept result holds a loopback session: when a user has none left, the oldest kept
- * result of that user is discarded ({@link #discardOldestCached}).
+ * result of that user is discarded ({@link #discardOldestCached}). A user keeps at most
+ * {@link #MAX_PER_USER} statements: past it, the one unused longest is dropped, so a
+ * client that prepares without closing cannot grow the heap until the idle TTL.
  */
 final class PreparedRegistry implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PreparedRegistry.class);
@@ -157,7 +159,13 @@ final class PreparedRegistry implements AutoCloseable {
     }
   }
 
+  /** Most prepared statements a user keeps; past it, the one unused longest is dropped. */
+  static final int MAX_PER_USER = 1000;
+
   private final Map<String, Prepared> prepared_ = new ConcurrentHashMap<>();
+  /** Statements per owner (only updated together with prepared_, by add / remove). */
+  private final Map<String, Integer> perUser_ = new ConcurrentHashMap<>();
+  private final int maxPerUser_;
   private final Consumer<StartedStatement> discard_;
   private final long cachedTtlMs_;
   private final long idleTtlMs_;
@@ -165,7 +173,14 @@ final class PreparedRegistry implements AutoCloseable {
 
   /** 'discard' cancels and closes an unused started statement, releases its session. */
   PreparedRegistry(Consumer<StartedStatement> discard, long cachedTtlMs, long idleTtlMs) {
+    this(discard, cachedTtlMs, idleTtlMs, MAX_PER_USER);
+  }
+
+  @VisibleForTesting
+  PreparedRegistry(Consumer<StartedStatement> discard, long cachedTtlMs, long idleTtlMs,
+      int maxPerUser) {
     discard_ = discard;
+    maxPerUser_ = maxPerUser;
     cachedTtlMs_ = cachedTtlMs;
     idleTtlMs_ = idleTtlMs;
     reaper_ = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -174,8 +189,14 @@ final class PreparedRegistry implements AutoCloseable {
       return t;
     });
     long period = Math.max(1000, Math.min(30000, cachedTtlMs / 4));
-    reaper_.scheduleWithFixedDelay(() -> expire(System.currentTimeMillis()), period,
-        period, TimeUnit.MILLISECONDS);
+    // an exception escaping a scheduled task would cancel all its later runs
+    reaper_.scheduleWithFixedDelay(() -> {
+      try {
+        expire(System.currentTimeMillis());
+      } catch (Throwable t) {
+        LOG.warn("Flight SQL prepared statement cleanup failed, it runs again in {} ms", period, t);
+      }
+    }, period, period, TimeUnit.MILLISECONDS);
   }
 
   String register(String owner, String sql, boolean isQuery, Schema schema,
@@ -186,9 +207,37 @@ final class PreparedRegistry implements AutoCloseable {
   String register(String owner, String sql, boolean isQuery, Schema schema,
       StartedStatement cached, long stateVersion) {
     String id = UUID.randomUUID().toString();
-    prepared_.put(id,
-        new Prepared(id, owner, sql, isQuery, schema, cached, stateVersion));
+    Prepared added = new Prepared(id, owner, sql, isQuery, schema, cached, stateVersion);
+    prepared_.put(id, added);
+    if (perUser_.merge(owner, 1, Integer::sum) > maxPerUser_) {
+      dropLeastRecentlyUsed(owner, added);
+    }
     return id;
+  }
+
+  /** Removes 'p' if it is still registered; false if someone else removed it. */
+  private boolean remove(Prepared p) {
+    if (!prepared_.remove(p.id, p)) return false;
+    perUser_.compute(p.owner, (user, n) -> n == null || n <= 1 ? null : n - 1);
+    return true;
+  }
+
+  /**
+   * Drops the statement of 'owner' unused longest (not 'keep'), and its kept result:
+   * the client gets "unknown prepared statement" if it still uses it.
+   */
+  private void dropLeastRecentlyUsed(String owner, Prepared keep) {
+    Prepared oldest = null;
+    for (Prepared p : prepared_.values()) {
+      if (p == keep || !p.owner.equals(owner)) continue;
+      if (oldest == null || p.lastUseMs_ < oldest.lastUseMs_) oldest = p;
+    }
+    if (oldest != null && remove(oldest)) {
+      LOG.info("{} has more than {} Flight SQL prepared statements, dropping the one "
+          + "unused for {} s", owner, maxPerUser_,
+          (System.currentTimeMillis() - oldest.lastUseMs_) / 1000);
+      discardQuietly(oldest.takePending().cached);
+    }
   }
 
   /** Prepared statement 'id' of 'owner', or null (unknown, expired, someone else's). */
@@ -202,7 +251,7 @@ final class PreparedRegistry implements AutoCloseable {
   /** Removes a prepared statement, discards its unused result; false if not found. */
   boolean close(String id, String owner) {
     Prepared p = get(id, owner);
-    if (p == null || !prepared_.remove(id, p)) return false;
+    if (p == null || !remove(p)) return false;
     discardQuietly(p.takePending().cached);
     return true;
   }
@@ -240,7 +289,7 @@ final class PreparedRegistry implements AutoCloseable {
   int expire(long nowMs) {
     int n = 0;
     for (Prepared p : new ArrayList<>(prepared_.values())) {
-      if (nowMs - p.lastUseMs_ >= idleTtlMs_ && prepared_.remove(p.id, p)) {
+      if (nowMs - p.lastUseMs_ >= idleTtlMs_ && remove(p)) {
         LOG.info("Flight SQL prepared statement of {} idle, dropping it", p.owner);
         discardQuietly(p.takePending().cached);
         n++;
@@ -274,6 +323,7 @@ final class PreparedRegistry implements AutoCloseable {
     reaper_.shutdownNow();
     List<Prepared> all = new ArrayList<>(prepared_.values());
     prepared_.clear();
+    perUser_.clear();
     for (Prepared p : all) discardQuietly(p.takePending().cached);
   }
 }

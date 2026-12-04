@@ -47,6 +47,24 @@ public class FlightSqlStatementsTest {
     assertNull(FlightSqlStatements.firstKeyword("-- only a comment"));
   }
 
+  /**
+   * A '--' comment ends at \r as well as \n (Impala's lexer: LineTerminator =
+   * \r|\n|\r\n): otherwise a DML after a lone \r would be taken for part of the comment,
+   * the statement for a query, and the DML run by GetSchema or prepare.
+   */
+  @Test
+  public void testLineCommentEndsAtCarriageReturn() {
+    for (String q : new String[] {"WITH a AS (SELECT 1 x) -- c\rINSERT INTO t SELECT x FROM a",
+        "WITH a AS (SELECT 1 x) -- c\r\nINSERT INTO t SELECT x FROM a",
+        "-- c\rinsert into t values (1)", "-- select\rdrop table t"}) {
+      assertFalse(q, FlightSqlStatements.isQuery(q));
+    }
+    assertEquals("insert", FlightSqlStatements.firstKeyword("-- c\rinsert into t values (1)"));
+    assertEquals("select", FlightSqlStatements.firstKeyword("-- c\r\nselect 1"));
+    assertTrue(FlightSqlStatements.isQuery("-- insert\rselect 1"));
+    assertSession("USE", "db2", null, "-- c\ruse db2");
+  }
+
   @Test
   public void testSessionStatements() {
     assertSession("USE", "db2", null, "use db2");
@@ -57,6 +75,9 @@ public class FlightSqlStatementsTest {
     assertSession("SET", "explain_level", "", "set explain_level=''");
     assertSession("SET", "request_pool", "root.a-b", "set request_pool=\"root.a-b\"");
     assertSession("SET", "query_name", "my report", "set query_name=my report;");
+    // SET option= resets the option, as in impala-shell
+    assertSession("SET", "mem_limit", "", "set mem_limit=");
+    assertSession("SET", "mem_limit", "", "SET MEM_LIMIT = ;");
     assertSession("UNSET", "mem_limit", null, "unset mem_limit");
     assertSession("UNSET_ALL", null, null, "UNSET ALL");
     // SET and SET ALL list the options: queries, not session changes
