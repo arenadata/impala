@@ -115,8 +115,7 @@ final class FlightSqlStatements {
       if (Character.isWhitespace(c)) {
         i++;
       } else if (sql.startsWith("--", i)) {
-        int end = sql.indexOf('\n', i);
-        i = end < 0 ? n : end + 1;
+        i = lineCommentEnd(sql, i);
       } else if (sql.startsWith("/*", i)) {
         int end = sql.indexOf("*/", i + 2);
         if (end < 0) return Collections.emptyList();
@@ -205,8 +204,12 @@ final class FlightSqlStatements {
         if (rest.isEmpty() || (rest.size() == 1 && rest.get(0).isWord("all"))) {
           return null; // lists the options: a query
         }
-        if (rest.size() < 3 || !rest.get(0).word || !rest.get(1).isSymbol('=')) {
+        if (rest.size() < 2 || !rest.get(0).word || !rest.get(1).isSymbol('=')) {
           throw syntax(keyword, sql);
+        }
+        // SET option= resets it, as in impala-shell (same as SET option='')
+        if (rest.size() == 2) {
+          return new SessionStatement(SessionStatement.Kind.SET, rest.get(0).lower(), "");
         }
         List<Token> value = rest.subList(2, rest.size());
         String text;
@@ -239,7 +242,8 @@ final class FlightSqlStatements {
   private static SessionSyntaxException syntax(String keyword, String sql) {
     return new SessionSyntaxException("Cannot read this "
         + keyword.toUpperCase(Locale.ROOT) + " statement (supported: USE db, "
-        + "SET option=value, UNSET option, UNSET ALL): " + sql.trim());
+        + "SET option=value, SET option= to reset it, SET ALL to list the options, "
+        + "UNSET option, UNSET ALL): " + sql.trim());
   }
 
   /**
@@ -252,6 +256,19 @@ final class FlightSqlStatements {
         + "ADBC do). Without one, qualify table names with their database (db.table).";
   }
 
+  /**
+   * Offset just past the '--' comment at 'from': its line ends at \n or \r, as in
+   * Impala's lexer (LineTerminator = \r|\n|\r\n); a lone \r must end it too, or text
+   * Impala runs as a statement would be read here as part of the comment.
+   */
+  private static int lineCommentEnd(String sql, int from) {
+    for (int i = from; i < sql.length(); i++) {
+      char c = sql.charAt(i);
+      if (c == '\n' || c == '\r') return i + 1;
+    }
+    return sql.length();
+  }
+
   /** The first keyword in lower case, or null. */
   static String firstKeyword(String sql) {
     if (sql == null) return null;
@@ -262,8 +279,7 @@ final class FlightSqlStatements {
       if (Character.isWhitespace(c) || c == '(') {
         i++;
       } else if (sql.startsWith("--", i)) {
-        int end = sql.indexOf('\n', i);
-        i = end < 0 ? n : end + 1;
+        i = lineCommentEnd(sql, i);
       } else if (sql.startsWith("/*", i)) {
         int end = sql.indexOf("*/", i + 2);
         if (end < 0) return null;

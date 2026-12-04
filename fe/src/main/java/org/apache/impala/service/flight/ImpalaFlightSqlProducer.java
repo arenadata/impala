@@ -19,6 +19,7 @@ package org.apache.impala.service.flight;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -539,7 +540,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
    */
   private boolean send(QueryRegistry.Query q, ServerStreamListener listener,
       BackpressureStrategy backpressure) {
-    BackpressureStrategy.WaitResult wait = backpressure.waitForListener(clientWaitMs_);
+    BackpressureStrategy.WaitResult wait = awaitReady(listener, backpressure, clientWaitMs_);
     if (wait == BackpressureStrategy.WaitResult.READY) {
       listener.putNext();
       return true;
@@ -554,6 +555,33 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
               + "); statement cancelled")).toRuntimeException());
     }
     return false;
+  }
+
+  /** How often awaitReady looks at the client's readiness itself. */
+  static final long READY_POLL_MS = 50;
+
+  /**
+   * Waits until the client can take the next batch (READY), is gone (CANCELLED) or has
+   * not read for 'timeoutMs' (TIMEOUT). Arrow's waitForListener looks at isReady() again
+   * only when gRPC's onReady callback wakes it, but gRPC delivers that callback on the
+   * call's serialized executor, behind this very DoGet: a stream whose client fell behind
+   * once (more than gRPC's outbound buffer, e.g. a few rows of 1 MiB) then waited out
+   * the whole timeout while the client was reading. isReady() itself is the transport's
+   * live state, so it is polled as well.
+   */
+  static BackpressureStrategy.WaitResult awaitReady(ServerStreamListener listener,
+      BackpressureStrategy backpressure, long timeoutMs) {
+    long deadline = System.currentTimeMillis() + timeoutMs;
+    while (true) {
+      if (listener.isCancelled()) return BackpressureStrategy.WaitResult.CANCELLED;
+      if (listener.isReady()) return BackpressureStrategy.WaitResult.READY;
+      long left = deadline - System.currentTimeMillis();
+      if (left <= 0) return BackpressureStrategy.WaitResult.TIMEOUT;
+      // > 0: waitForListener(0) would wait without a limit
+      BackpressureStrategy.WaitResult wait =
+          backpressure.waitForListener(Math.max(1, Math.min(left, READY_POLL_MS)));
+      if (wait != BackpressureStrategy.WaitResult.TIMEOUT) return wait;
+    }
   }
 
   /** Bytes of the root's current batch. */
@@ -788,6 +816,45 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         session.metadata(call, allocator, fetchRows, cancelled, sink);
   }
 
+  /**
+   * 'typeInfo' plus a DECIMAL row when it has none: Impala's GetTypeInfo leaves DECIMAL
+   * out (its default DECIMAL type is the wildcard decimal, which is not "supported"), so
+   * JDBC getTypeInfo() would not list it although every DECIMAL column reports it.
+   */
+  private static Collector withDecimalTypeInfo(Collector typeInfo) {
+    return (session, allocator, cancelled, sink) -> {
+      boolean[] seen = {false};
+      typeInfo.collect(session, allocator, cancelled, row -> {
+        if ("DECIMAL".equals(row.get("type_name"))) seen[0] = true;
+        sink.accept(row);
+      });
+      if (!seen[0]) sink.accept(DECIMAL_TYPE_INFO);
+    };
+  }
+
+  /** Impala's largest DECIMAL precision and scale (ScalarType.MAX_PRECISION). */
+  private static final int MAX_DECIMAL_PRECISION = 38;
+
+  /** The DECIMAL row of the type info, by the HS2 GetTypeInfo column names. */
+  private static final Map<String, Object> DECIMAL_TYPE_INFO;
+  static {
+    Map<String, Object> row = new HashMap<>();
+    row.put("type_name", "DECIMAL");
+    row.put("data_type", java.sql.Types.DECIMAL);
+    row.put("precision", MAX_DECIMAL_PRECISION);
+    row.put("create_params", "precision,scale");
+    row.put("nullable", java.sql.DatabaseMetaData.typeNullable);
+    row.put("case_sensitive", false);
+    row.put("searchable", java.sql.DatabaseMetaData.typeSearchable);
+    row.put("unsigned_attribute", false);
+    row.put("fixed_prec_scale", false);
+    row.put("auto_increment", false);
+    row.put("minimum_scale", 0);
+    row.put("maximum_scale", MAX_DECIMAL_PRECISION);
+    row.put("num_prec_radix", 10);
+    DECIMAL_TYPE_INFO = Collections.unmodifiableMap(row);
+  }
+
   /** Impala has no catalogs: only no catalog or "" matches. */
   private static boolean otherCatalog(boolean hasCatalog, String catalog) {
     return hasCatalog && !catalog.isEmpty();
@@ -874,7 +941,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       if (pending_.isEmpty()) return;
       FlightMetadata.fill(root_, pending_, sources_, tableSchemas_);
       pending_.clear();
-      BackpressureStrategy.WaitResult wait = backpressure_.waitForListener(clientWaitMs_);
+      BackpressureStrategy.WaitResult wait =
+          awaitReady(listener_, backpressure_, clientWaitMs_);
       if (wait != BackpressureStrategy.WaitResult.READY) {
         throw (wait == BackpressureStrategy.WaitResult.TIMEOUT
             ? CallStatus.TIMED_OUT.withDescription("The client did not read the "
@@ -1033,7 +1101,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   @Override
   public void getStreamTypeInfo(CommandGetXdbcTypeInfo command, CallContext context,
       ServerStreamListener listener) {
-    Collector all = hs2(LoopbackSession.typeInfo(), fetchRows_);
+    Collector all = withDecimalTypeInfo(hs2(LoopbackSession.typeInfo(), fetchRows_));
     Collector rows = !command.hasDataType() ? all
         : (session, allocator, cancelled, sink) -> all.collect(session, allocator,
             cancelled, row -> {

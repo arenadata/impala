@@ -313,6 +313,44 @@ public class ImpalaFlightPreparedTest {
     }
   }
 
+  /**
+   * At most maxPerUser statements per user: past it the one unused longest is dropped
+   * (with its kept result); other users are not affected, closed ones free their place.
+   */
+  @Test
+  public void testRegistryLimitPerUser() throws Exception {
+    AtomicInteger discarded = new AtomicInteger();
+    StartedStatement started = new StartedStatement(null,
+        new org.apache.hive.service.rpc.thrift.TOperationHandle(), null);
+    try (PreparedRegistry registry =
+             new PreparedRegistry(s -> discarded.incrementAndGet(), 60_000, 60_000, 3)) {
+      String a = registry.register("alice", "select 1", true, null, null);
+      Thread.sleep(5);
+      String b = registry.register("alice", "select 2", true, null, started);
+      Thread.sleep(5);
+      String c = registry.register("alice", "select 3", true, null, null);
+      String x = registry.register("bob", "select 9", true, null, null);
+      Thread.sleep(5);
+      registry.get(a, "alice"); // used: now b is the one unused longest
+      Thread.sleep(5);
+      String d = registry.register("alice", "select 4", true, null, null);
+      assertNull("b dropped", registry.get(b, "alice"));
+      assertEquals("its kept result discarded", 1, discarded.get());
+      for (String id : new String[] {a, c, d}) assertTrue(registry.get(id, "alice") != null);
+      assertTrue(registry.get(x, "bob") != null);
+      assertEquals(4, registry.size());
+      // a closed statement frees its place
+      assertTrue(registry.close(c, "alice"));
+      String e = registry.register("alice", "select 5", true, null, null);
+      assertEquals(4, registry.size());
+      for (String id : new String[] {a, d, e}) assertTrue(registry.get(id, "alice") != null);
+      // the limit is per user
+      registry.register("bob", "select 10", true, null, null);
+      registry.register("bob", "select 11", true, null, null);
+      assertEquals(6, registry.size());
+    }
+  }
+
   @Test
   public void testNextExecutionRule() {
     long now = 1_000_000;

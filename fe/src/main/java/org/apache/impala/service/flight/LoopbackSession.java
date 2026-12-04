@@ -109,14 +109,18 @@ final class LoopbackSession implements AutoCloseable {
   private final int executeTimeoutMs_;
   private final ImpalaHiveServer2Service.Client client_;
   private final TSessionHandle session_;
+  /** To close the HS2 session over a new connection once this one is broken. */
+  private final LoopbackConfig config_;
+  private final LoopbackLogin login_;
+  private final SSLSocketFactory tls_;
   private volatile boolean broken_;
   /** The session's current database (HS2 starts in "default"); changed by useDatabase. */
   private String database_ = DEFAULT_DATABASE;
   private volatile long lastUsedMs_ = System.currentTimeMillis();
 
   private LoopbackSession(String user, TTransport transport, Socket socket,
-      LoopbackConfig config, ImpalaHiveServer2Service.Client client,
-      TSessionHandle session) {
+      LoopbackConfig config, LoopbackLogin login, SSLSocketFactory tls,
+      ImpalaHiveServer2Service.Client client, TSessionHandle session) {
     this.user = user;
     transport_ = transport;
     socket_ = socket;
@@ -124,6 +128,9 @@ final class LoopbackSession implements AutoCloseable {
     executeTimeoutMs_ = config.executeTimeoutMs;
     client_ = client;
     session_ = session;
+    config_ = config;
+    login_ = login;
+    tls_ = tls;
   }
 
   /**
@@ -151,7 +158,7 @@ final class LoopbackSession implements AutoCloseable {
       TOpenSessionResp resp = client.OpenSession(req);
       check(resp.getStatus());
       LOG.debug("HS2 loopback session opened for {}", user);
-      return new LoopbackSession(user, transport, socket[0], config, client,
+      return new LoopbackSession(user, transport, socket[0], config, login, tls, client,
           resp.getSessionHandle());
     } catch (LoopbackException e) {
       closeQuietly(transport);
@@ -540,6 +547,8 @@ final class LoopbackSession implements AutoCloseable {
   }
 
   void cancel(TOperationHandle op) {
+    // out of step: closing the session (over a new connection) cancels it
+    if (broken_) return;
     try {
       client_.CancelOperation(new TCancelOperationReq(op));
     } catch (TException e) {
@@ -553,6 +562,11 @@ final class LoopbackSession implements AutoCloseable {
    * partitions from Impala's CloseImpalaOperation), or -1 when there is none.
    */
   long closeOperation(TOperationHandle op) throws LoopbackException {
+    if (broken_) {
+      // a call on a broken connection reads a stale reply or waits out the socket
+      // timeout; closing the session (over a new connection) closes the operation
+      throw new LoopbackException("HS2 loopback connection broken", true, null);
+    }
     try {
       TCloseImpalaOperationResp resp =
           client_.CloseImpalaOperation(new TCloseImpalaOperationReq(op));
@@ -605,11 +619,37 @@ final class LoopbackSession implements AutoCloseable {
   @Override
   public void close() {
     try {
-      if (!broken_) client_.CloseSession(new TCloseSessionReq(session_));
+      if (!broken_) {
+        client_.CloseSession(new TCloseSessionReq(session_));
+        return;
+      }
     } catch (TException e) {
       LOG.debug("Closing the HS2 loopback session of {} failed: {}", user, e.toString());
     } finally {
       closeQuietly(transport_);
+    }
+    closeOnNewConnection();
+  }
+
+  /**
+   * Closes the HS2 session over a new connection (this one is broken or out of step).
+   * Impala keeps a session whose connections are all gone, with its queries in flight,
+   * for --disconnected_session_timeout (15 minutes by default); CloseSession ends them
+   * now. Impala takes a session handle on any connection of the same login.
+   */
+  private void closeOnNewConnection() {
+    TTransport transport = null;
+    try {
+      transport = connect(config_, login_, tls_, new Socket[1]);
+      new ImpalaHiveServer2Service.Client(new TBinaryProtocol(transport))
+          .CloseSession(new TCloseSessionReq(session_));
+      LOG.debug("Closed the broken HS2 loopback session of {} over a new connection",
+          user);
+    } catch (Exception e) {
+      LOG.info("Cannot close the broken HS2 loopback session of {}; Impala closes it "
+          + "after --disconnected_session_timeout: {}", user, e.toString());
+    } finally {
+      closeQuietly(transport);
     }
   }
 

@@ -94,8 +94,14 @@ final class QueryRegistry implements AutoCloseable {
       return t;
     });
     long period = Math.max(1000, Math.min(30000, ttlMs / 4));
-    reaper_.scheduleWithFixedDelay(() -> expire(System.currentTimeMillis()), period,
-        period, TimeUnit.MILLISECONDS);
+    // an exception escaping a scheduled task would cancel all its later runs
+    reaper_.scheduleWithFixedDelay(() -> {
+      try {
+        expire(System.currentTimeMillis());
+      } catch (Throwable t) {
+        LOG.warn("Flight SQL ticket cleanup failed, it runs again in {} ms", period, t);
+      }
+    }, period, period, TimeUnit.MILLISECONDS);
   }
 
   /** Registers a statement; returns its ticket id. */
@@ -197,7 +203,12 @@ final class QueryRegistry implements AutoCloseable {
     for (Query q : expired) {
       LOG.info("Flight SQL statement of {} not fetched within {} s, closing it", q.owner,
           ttlMs_ / 1000);
-      cancelAndFinish(q);
+      try {
+        cancelAndFinish(q);
+      } catch (RuntimeException e) {
+        // the next ones still get closed
+        LOG.warn("Closing expired Flight SQL statement {} failed", q.id, e);
+      }
     }
     return expired.size();
   }

@@ -124,8 +124,14 @@ final class LoopbackSessions implements AutoCloseable {
       return t;
     });
     long period = Math.max(1000, Math.min(60000, idleTimeoutMs / 2));
-    reaper_.scheduleWithFixedDelay(() -> reapIdle(System.currentTimeMillis()), period,
-        period, TimeUnit.MILLISECONDS);
+    // an exception escaping a scheduled task would cancel all its later runs
+    reaper_.scheduleWithFixedDelay(() -> {
+      try {
+        reapIdle(System.currentTimeMillis());
+      } catch (Throwable t) {
+        LOG.warn("HS2 loopback session cleanup failed, it runs again in {} ms", period, t);
+      }
+    }, period, period, TimeUnit.MILLISECONDS);
   }
 
   /** A new session of 'user' outside the pool (the caller closes it). */

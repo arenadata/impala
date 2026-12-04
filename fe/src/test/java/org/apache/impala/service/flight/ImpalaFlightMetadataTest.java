@@ -262,6 +262,29 @@ public class ImpalaFlightMetadataTest {
     assertEquals("DECIMAL", decimal.get(0).get("type_name"));
   }
 
+  /** Impala's GetTypeInfo has no DECIMAL row: the endpoint adds one. */
+  @Test
+  public void testXdbcTypeInfoAddsDecimal() throws Exception {
+    hs2_.onMetadata("GetTypeInfo")
+        .schema(column("TYPE_NAME", TTypeId.STRING_TYPE),
+            column("DATA_TYPE", TTypeId.INT_TYPE), column("PRECISION", TTypeId.INT_TYPE))
+        .page(strings("INT", "STRING"), ints(4, 12), ints(10, 2147483647));
+    List<Map<String, Object>> all = rows(sql_.getXdbcTypeInfo(ALICE));
+    assertEquals(3, all.size());
+    Map<String, Object> decimal = all.get(2);
+    assertEquals("DECIMAL", decimal.get("type_name"));
+    assertEquals("3", decimal.get("data_type"));
+    assertEquals("38", decimal.get("column_size"));
+    assertEquals("[\"precision\",\"scale\"]", decimal.get("create_params"));
+    assertEquals("0", decimal.get("minimum_scale"));
+    assertEquals("38", decimal.get("maximum_scale"));
+    assertEquals("10", decimal.get("num_prec_radix"));
+    List<Map<String, Object>> only = rows(sql_.getXdbcTypeInfo(3, ALICE));
+    assertEquals(1, only.size());
+    assertEquals("DECIMAL", only.get(0).get("type_name"));
+    assertEquals(0, rows(sql_.getXdbcTypeInfo(2, ALICE)).size());
+  }
+
   @Test
   public void testErrorsAreReported() throws Exception {
     hs2_.onMetadata("GetTables").executeError =
