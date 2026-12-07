@@ -253,10 +253,7 @@ class DecompressorTest : public ::testing::Test {
     int64_t compressed_length = 0;
     if (compressor->file_extension() == "zst") {
       // Zstd compressor requires allocating memory first
-      if (input_len == 0)
-        compressed_length = 0;
-      else
-        compressed_length = compressor->MaxOutputLen(input_len, input);
+      compressed_length = compressor->MaxOutputLen(input_len, input);
       compressed = mem_pool_.Allocate(compressed_length);
       Compress(compressor, input_len, input, &compressed_length, &compressed, true);
     } else {
@@ -264,8 +261,7 @@ class DecompressorTest : public ::testing::Test {
     }
     // If compressed_len is 0, there is nothing to decompress so should not expect
     // "stream_end == true" either.
-    // Note the gzip compressor will generate some compressed data even if input == NULL
-    // or input_len == 0.
+    // Gzip and ZSTD generate a frame even for an empty input.
     EXPECT_OK(StreamingDecompress(decompressor, compressed_length, compressed, input_len,
         input, compressed_length > 0));
   }
@@ -500,6 +496,23 @@ TEST_F(DecompressorTest, ZSTD) {
   const int clevel = uniform_int_distribution<int>(1, ZSTD_maxCLevel())(rng);
   RunTest(THdfsCompression::ZSTD, clevel);
   RunTestStreaming(THdfsCompression::ZSTD, clevel);
+}
+
+TEST_F(DecompressorTest, ZSTDEmptyDictionary) {
+  scoped_ptr<Codec> compressor;
+  Codec::CodecInfo codec_info(THdfsCompression::ZSTD, ZSTD_CLEVEL_DEFAULT);
+  ASSERT_OK(Codec::CreateCompressor(&mem_pool_, true, codec_info, &compressor));
+
+  // Use the same preallocated buffer contract as the Parquet writer.
+  int size = compressor->MaxOutputLen(0, input_);
+  uint8_t* compressed = mem_pool_.Allocate(size);
+  memset(compressed, 0xa5, size);
+  ASSERT_OK(compressor->ProcessBlock32(true, 0, input_, &size, &compressed));
+  ASSERT_GT(size, 0);
+  // Impala's decompressor skips validation when the output length is zero.
+  uint8_t output;
+  EXPECT_EQ(0, ZSTD_decompress(&output, sizeof(output), compressed, size));
+  compressor->Close();
 }
 
 TEST_F(DecompressorTest, ZSTDHuge) {

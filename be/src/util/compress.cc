@@ -344,7 +344,8 @@ Status ZstandardCompressor::ProcessBlock(bool output_preallocated, int64_t input
     const uint8_t* input, int64_t* output_length, uint8_t** output) {
   DCHECK_GE(input_length, 0);
   DCHECK(output_preallocated) << "Output was not allocated for Zstd Codec";
-  if (input_length == 0) return Status::OK();
+  // Empty inputs (e.g. a Parquet dictionary for an all-NULL column) need a
+  // valid ZSTD frame too. The incoming output length is just the buffer capacity.
   if (stream_ == nullptr) {
     stream_ = ZSTD_createCCtx();
     if (stream_ == nullptr) {
