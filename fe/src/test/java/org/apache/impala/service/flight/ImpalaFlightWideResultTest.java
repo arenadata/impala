@@ -21,11 +21,16 @@ import static org.apache.impala.service.flight.FakeHs2.column;
 import static org.apache.impala.service.flight.FakeHs2.strings;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.arrow.flight.CallOptions;
+import org.apache.arrow.flight.CancelFlightInfoRequest;
+import org.apache.arrow.flight.CancelStatus;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.sql.FlightSqlClient;
@@ -163,5 +168,46 @@ public class ImpalaFlightWideResultTest {
     System.out.println("cancel reached HS2 after " + ms + " ms");
     assertEquals(1, hs2_.cancelledOperations.get());
     assertTrue("cancel reached HS2 only after " + ms + " ms", ms < 2000);
+  }
+
+  /**
+   * CancelFlightInfo (a separate call; the client keeps the stream open) while the server
+   * waits for a client that stopped reading: the server must see it at once, not when
+   * the client reads again or the client wait runs out.
+   */
+  @Test
+  public void testCancelFlightInfoWhileTheServerWaits() throws Exception {
+    FlightInfo info = start(60, "cancel_flight_info");
+    FlightStream stream = sql_.getStream(info.getEndpoints().get(0).getTicket());
+    try {
+      assertTrue(stream.next());
+      // the client stops reading: the server fills gRPC's buffer and waits
+      Thread.sleep(2000);
+      assertEquals(0, hs2_.cancelledOperations.get());
+      long t0 = System.currentTimeMillis();
+      assertEquals(CancelStatus.CANCELLING,
+          sql_.cancelFlightInfo(new CancelFlightInfoRequest(info)).getStatus());
+      while (hs2_.cancelledOperations.get() == 0
+          && System.currentTimeMillis() - t0 < CLIENT_WAIT_MS * 2) {
+        Thread.sleep(20);
+      }
+      long ms = System.currentTimeMillis() - t0;
+      System.out.println("CancelFlightInfo reached HS2 after " + ms + " ms");
+      assertEquals(1, hs2_.cancelledOperations.get());
+      assertTrue("CancelFlightInfo reached HS2 only after " + ms + " ms", ms < 2000);
+      // the rest of the stream: what was buffered, then CANCELLED
+      try {
+        while (stream.next()) {}
+        fail("the stream completed after CancelFlightInfo");
+      } catch (FlightRuntimeException e) {
+        assertEquals(e.getMessage(), FlightStatusCode.CANCELLED, e.status().code());
+      }
+    } finally {
+      try {
+        stream.close();
+      } catch (Exception e) {
+        // cancelled
+      }
+    }
   }
 }

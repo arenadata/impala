@@ -566,14 +566,21 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
    */
   private boolean send(QueryRegistry.Query q, ServerStreamListener listener,
       BackpressureStrategy backpressure) {
-    BackpressureStrategy.WaitResult wait = awaitReady(listener, backpressure, clientWaitMs_);
+    BackpressureStrategy.WaitResult wait =
+        awaitReady(listener, backpressure, clientWaitMs_, q::isCancelRequested);
     if (wait == BackpressureStrategy.WaitResult.READY) {
       listener.putNext();
       return true;
     }
-    LOG.info("Flight SQL stream {} of {} stopped: {}", q.id, q.owner, wait);
+    LOG.info("Flight SQL stream {} of {} stopped: {}{}", q.id, q.owner, wait,
+        q.isCancelRequested() ? " (CancelFlightInfo)" : "");
     q.session.cancel(q.operation);
-    if (wait != BackpressureStrategy.WaitResult.CANCELLED && !listener.isCancelled()) {
+    if (listener.isCancelled()) return false;
+    if (q.isCancelRequested()) {
+      listener.error(CallStatus.CANCELLED
+          .withDescription("Statement cancelled (CancelFlightInfo)")
+          .toRuntimeException());
+    } else if (wait != BackpressureStrategy.WaitResult.CANCELLED) {
       listener.error((wait == BackpressureStrategy.WaitResult.TIMEOUT
           ? CallStatus.TIMED_OUT.withDescription("The client did not read the result for "
               + clientWaitMs_ / 1000 + " s; statement cancelled")
@@ -587,8 +594,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   static final long READY_POLL_MS = 50;
 
   /**
-   * Waits until the client can take the next batch (READY), is gone (CANCELLED) or has
-   * not read for 'timeoutMs' (TIMEOUT). Arrow's waitForListener looks at isReady() again
+   * Waits until the client can take the next batch (READY), is gone or 'cancelRequested'
+   * says the statement was cancelled with CancelFlightInfo (CANCELLED), or has not read
+   * for 'timeoutMs' (TIMEOUT). Arrow's waitForListener looks at isReady() again
    * only when gRPC's onReady callback wakes it, but gRPC delivers that callback on the
    * call's serialized executor, behind this very DoGet: a stream whose client fell behind
    * once (more than gRPC's outbound buffer, e.g. a few rows of 1 MiB) then waited out
@@ -596,10 +604,13 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
    * live state, so it is polled as well.
    */
   static BackpressureStrategy.WaitResult awaitReady(ServerStreamListener listener,
-      BackpressureStrategy backpressure, long timeoutMs) {
+      BackpressureStrategy backpressure, long timeoutMs,
+      BooleanSupplier cancelRequested) {
     long deadline = System.currentTimeMillis() + timeoutMs;
     while (true) {
-      if (listener.isCancelled()) return BackpressureStrategy.WaitResult.CANCELLED;
+      if (listener.isCancelled() || cancelRequested.getAsBoolean()) {
+        return BackpressureStrategy.WaitResult.CANCELLED;
+      }
       if (listener.isReady()) return BackpressureStrategy.WaitResult.READY;
       long left = deadline - System.currentTimeMillis();
       if (left <= 0) return BackpressureStrategy.WaitResult.TIMEOUT;
@@ -971,7 +982,8 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       FlightMetadata.fill(root_, pending_, sources_, tableSchemas_);
       pending_.clear();
       BackpressureStrategy.WaitResult wait =
-          awaitReady(listener_, backpressure_, clientWaitMs_);
+          // metadata tickets are not registered: no CancelFlightInfo for them
+          awaitReady(listener_, backpressure_, clientWaitMs_, () -> false);
       if (wait != BackpressureStrategy.WaitResult.READY) {
         throw (wait == BackpressureStrategy.WaitResult.TIMEOUT
             ? CallStatus.TIMED_OUT.withDescription("The client did not read the "
