@@ -68,8 +68,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  |  type: INSERT
 |  row-size=80B cardinality=23
 |
-02:HASH JOIN [FULL OUTER JOIN]
+02:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  row-size=80B cardinality=23
 |
 |--01:SCAN HDFS [functional_parquet.iceberg_partitioned source]
@@ -79,6 +80,7 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
    HDFS partitions=1/1 files=1 size=625B
+   runtime filters: RF000 -> target.i
    Iceberg snapshot id: 728158873687794725
    row-size=36B cardinality=3
 ---- DISTRIBUTEDPLAN
@@ -90,8 +92,9 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |  |  type: INSERT
 |  row-size=80B cardinality=23
 |
-02:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+02:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
 |  row-size=80B cardinality=23
 |
 |--05:EXCHANGE [HASH(source.id)]
@@ -105,6 +108,7 @@ WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
    HDFS partitions=1/1 files=1 size=625B
+   runtime filters: RF000 -> target.i
    Iceberg snapshot id: 728158873687794725
    row-size=36B cardinality=3
 ====
@@ -280,7 +284,7 @@ MERGE SINK
 |
 02:HASH JOIN [INNER JOIN]
 |  hash predicates: target.i = source.id
-|  runtime filters: RF000 <- source.id
+|  runtime filters: RF000 <- source.id, RF001 <- source.id
 |  row-size=116B cardinality=1
 |
 |--01:SCAN HDFS [functional_parquet.iceberg_non_partitioned source]
@@ -290,7 +294,7 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_partition_transforms_zorder target]
    HDFS partitions=1/1 files=1 size=1.08KB
-   runtime filters: RF000 -> target.i
+   runtime filters: RF001 -> target.i, RF000 -> target.i
    Iceberg snapshot id: 1652763117401970330
    row-size=72B cardinality=1
 ---- DISTRIBUTEDPLAN
@@ -310,7 +314,7 @@ MERGE SINK
 |
 02:HASH JOIN [INNER JOIN, BROADCAST]
 |  hash predicates: target.i = source.id
-|  runtime filters: RF000 <- source.id
+|  runtime filters: RF000 <- source.id, RF001 <- source.id
 |  row-size=116B cardinality=1
 |
 |--04:EXCHANGE [BROADCAST]
@@ -322,7 +326,7 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_partition_transforms_zorder target]
    HDFS partitions=1/1 files=1 size=1.08KB
-   runtime filters: RF000 -> target.i
+   runtime filters: RF001 -> target.i, RF000 -> target.i
    Iceberg snapshot id: 1652763117401970330
    row-size=72B cardinality=1
 ====
@@ -365,9 +369,9 @@ MERGE SINK
 |  |  type: UPDATE
 |  row-size=124B cardinality=30
 |
-04:HASH JOIN [FULL OUTER JOIN]
+04:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.id = source.id
-|  other join predicates: target.id > 1
+|  runtime filters: RF000 <- source.id
 |  row-size=124B cardinality=30
 |
 |--03:SCAN HDFS [functional_parquet.iceberg_non_partitioned source]
@@ -385,6 +389,8 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_partitioned_position_deletes target]
    HDFS partitions=1/1 files=3 size=3.48KB
+   predicates: target.id > 1
+   runtime filters: RF000 -> target.id
    Iceberg snapshot id: 8885697082976537578
    row-size=80B cardinality=20
 ---- DISTRIBUTEDPLAN
@@ -419,9 +425,9 @@ MERGE SINK
 |  |  type: UPDATE
 |  row-size=124B cardinality=30
 |
-04:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+04:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.id = source.id
-|  other join predicates: target.id > 1
+|  runtime filters: RF000 <- source.id
 |  row-size=124B cardinality=30
 |
 |--08:EXCHANGE [HASH(source.id)]
@@ -445,6 +451,8 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_partitioned_position_deletes target]
    HDFS partitions=1/1 files=3 size=3.48KB
+   predicates: target.id > 1
+   runtime filters: RF000 -> target.id
    Iceberg snapshot id: 8885697082976537578
    row-size=80B cardinality=20
 ====
@@ -576,8 +584,9 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=120B cardinality=14.62K
 |
-02:HASH JOIN [FULL OUTER JOIN]
+02:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.id = source.id
+|  runtime filters: RF000 <- source.id
 |  row-size=120B cardinality=14.62K
 |
 |--01:SCAN HDFS [functional_parquet.iceberg_partitioned source]
@@ -587,6 +596,7 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_partition_evolution target]
    HDFS partitions=1/1 files=1460 size=2.49MB
+   runtime filters: RF000 -> target.id
    Iceberg snapshot id: 547864005421580562
    row-size=76B cardinality=14.60K
 ---- DISTRIBUTEDPLAN
@@ -609,8 +619,9 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=120B cardinality=14.62K
 |
-02:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+02:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.id = source.id
+|  runtime filters: RF000 <- source.id
 |  row-size=120B cardinality=14.62K
 |
 |--05:EXCHANGE [HASH(source.id)]
@@ -624,6 +635,7 @@ MERGE SINK
 |
 00:SCAN HDFS [functional_parquet.iceberg_partition_evolution target]
    HDFS partitions=1/1 files=1460 size=2.49MB
+   runtime filters: RF000 -> target.id
    Iceberg snapshot id: 547864005421580562
    row-size=76B cardinality=14.60K
 ====
@@ -651,8 +663,9 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=120B cardinality=14.61K
 |
-04:HASH JOIN [FULL OUTER JOIN]
+04:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.id = functional_parquet.iceberg_partition_evolution.id
+|  runtime filters: RF000 <- functional_parquet.iceberg_partition_evolution.id
 |  row-size=120B cardinality=14.61K
 |
 |--03:SCAN HDFS [functional_parquet.iceberg_partition_evolution]
@@ -692,8 +705,9 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=120B cardinality=14.61K
 |
-04:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+04:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.id = functional_parquet.iceberg_partition_evolution.id
+|  runtime filters: RF000 <- functional_parquet.iceberg_partition_evolution.id
 |  row-size=120B cardinality=14.61K
 |
 |--08:EXCHANGE [HASH(functional_parquet.iceberg_partition_evolution.id)]
@@ -863,7 +877,7 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=93B cardinality=11
 |
-09:HASH JOIN [FULL OUTER JOIN]
+09:HASH JOIN [RIGHT OUTER JOIN]
 |  hash predicates: target.id = 1
 |  row-size=93B cardinality=11
 |
@@ -934,7 +948,7 @@ MERGE SINK
 |  |  type: INSERT
 |  row-size=93B cardinality=11
 |
-09:HASH JOIN [FULL OUTER JOIN, PARTITIONED]
+09:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
 |  hash predicates: target.id = 1
 |  row-size=93B cardinality=11
 |
@@ -1012,4 +1026,63 @@ MERGE SINK
    HDFS partitions=1/1 files=3 size=3.48KB
    Iceberg snapshot id: 8885697082976537578
    row-size=80B cardinality=20
+====
+# MATCHED plus NOT MATCHED BY SOURCE, no inserts: LEFT OUTER JOIN, source may be broadcast.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched by source then delete
+---- DISTRIBUTEDPLAN
+WRITE TO HDFS [functional_parquet.iceberg_v2_no_deletes, OVERWRITE=false]
+|
+03:MERGE
+|  CASE 0: MATCHED
+|  |  type: UPDATE
+|  CASE 1: NOT MATCHED BY SOURCE
+|  |  type: DELETE
+|
+02:HASH JOIN [LEFT OUTER JOIN, BROADCAST]
+|  hash predicates: target.i = source.id
+|
+|--04:EXCHANGE [BROADCAST]
+|  |
+|  01:SCAN HDFS [functional_parquet.iceberg_partitioned source]
+|
+00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
+====
+# Non-equi ON with LEFT OUTER JOIN plans as a broadcast nested loop join.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i < source.id
+when matched then delete
+when not matched by source then update set s = 'gone'
+---- DISTRIBUTEDPLAN
+02:NESTED LOOP JOIN [LEFT OUTER JOIN, BROADCAST]
+|  join predicates: target.i < source.id
+|
+|--04:EXCHANGE [BROADCAST]
+|  |
+|  01:SCAN HDFS [functional_parquet.iceberg_partitioned source]
+|
+00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
+====
+# Option off keeps the FULL OUTER JOIN.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched then insert values(source.id, source.user)
+---- QUERYOPTIONS
+iceberg_merge_optimize_join=false
+---- PLAN
+02:HASH JOIN [FULL OUTER JOIN]
+|  hash predicates: target.i = source.id
+|
+|--01:SCAN HDFS [functional_parquet.iceberg_partitioned source]
+|
+00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
 ====

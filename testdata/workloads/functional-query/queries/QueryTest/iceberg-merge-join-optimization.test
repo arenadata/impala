@@ -1,0 +1,40 @@
+# To be verified on a minicluster.
+# Same MERGE with ICEBERG_MERGE_OPTIMIZE_JOIN on and off must leave identical tables.
+====
+---- QUERY
+create table tgt_on partitioned by spec (bucket(4, id)) stored by iceberg
+  tblproperties('format-version'='2') as
+  select id, string_col v from functional_parquet.alltypes where id < 1000;
+create table tgt_off partitioned by spec (bucket(4, id)) stored by iceberg
+  tblproperties('format-version'='2') as
+  select id, string_col v from functional_parquet.alltypes where id < 1000;
+create table src as
+  select id + 500 id, concat('new_', string_col) v
+  from functional.alltypes where id < 1000;
+set iceberg_merge_optimize_join=true;
+merge into tgt_on t using src s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+set iceberg_merge_optimize_join=false;
+merge into tgt_off t using src s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select count(*) from tgt_on a full outer join tgt_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# Duplicate source keys must still be rejected under the right outer join.
+create table tgt_dup (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_dup values (1, 'a'), (2, 'b');
+create table src_dup as select 1 id, 'x' v union all select 1, 'y';
+set iceberg_merge_optimize_join=true;
+merge into tgt_dup t using src_dup s on t.id = s.id
+  when matched then update set v = s.v;
+---- CATCH
+Duplicate row found
+====

@@ -56,7 +56,9 @@ import java.util.stream.Collectors;
  * target, the source, or both rows are present in the result set. This marker
  * helps the merge operator to decide which merge case should be evaluated for
  * each row. The implementation also analyzes the merge cases (WHEN MATCHED /
- * NOT MATCHED), and validates the references listed in them. The Iceberg merge
+ * NOT MATCHED), and validates the references listed in them. The join is the
+ * narrowest one that still produces every row a case can act on (INNER,
+ * LEFT OUTER, RIGHT OUTER or FULL OUTER). The Iceberg merge
  * uses a specialized data sink called IcebergMergeSink which handles the
  * update/delete/insert operations for each row. The result set of the merge
  * query also contains an auxiliary tuple called merge action tuple, this tuple
@@ -108,7 +110,7 @@ public class IcebergMergeImpl implements MergeImpl {
       queryStmt_.fromClause_.set(0, targetTableRef_);
       queryStmt_.fromClause_.set(1, sourceTableRef_);
     }
-    setJoinParams();
+    setJoinParams(analyzer);
     targetTableRef_.analyze(analyzer);
 
     if (targetTableRef_.isTableMaskingView()) {
@@ -165,17 +167,24 @@ public class IcebergMergeImpl implements MergeImpl {
   }
 
   /**
-   * Creating a join between target table and the source expression. If the merge
-   * statement contains only matched cases, the join can be an inner join, if
-   * both matched and not matched cases are present, it must be a
-   * full outer join.
+   * Chooses the narrowest join that still produces every row a merge case can act on.
+   * The target is the probe side and the source the build side (straight_join).
+   * Only MATCHED cases: INNER JOIN. NOT MATCHED BY TARGET without NOT MATCHED BY
+   * SOURCE: RIGHT OUTER JOIN, which lets runtime filters prune the target scan.
+   * NOT MATCHED BY SOURCE without NOT MATCHED BY TARGET: LEFT OUTER JOIN, which lets
+   * the source be broadcast. Both: FULL OUTER JOIN. ICEBERG_MERGE_OPTIMIZE_JOIN=false
+   * falls back to INNER or FULL OUTER JOIN.
    */
-  private void setJoinParams() {
-    if (mergeStmt_.hasOnlyMatchedCases()) {
-      sourceTableRef_.setJoinOp(JoinOperator.INNER_JOIN);
-    } else {
-      sourceTableRef_.setJoinOp(JoinOperator.FULL_OUTER_JOIN);
-    }
+  static JoinOperator chooseJoinOp(boolean byTarget, boolean bySource, boolean optimize) {
+    if (!byTarget && !bySource) return JoinOperator.INNER_JOIN;
+    if (!optimize || (byTarget && bySource)) return JoinOperator.FULL_OUTER_JOIN;
+    return byTarget ? JoinOperator.RIGHT_OUTER_JOIN : JoinOperator.LEFT_OUTER_JOIN;
+  }
+
+  private void setJoinParams(Analyzer analyzer) {
+    sourceTableRef_.setJoinOp(chooseJoinOp(mergeStmt_.hasNotMatchedByTargetCase(),
+        mergeStmt_.hasNotMatchedBySourceCase(),
+        analyzer.getQueryOptions().isIceberg_merge_optimize_join()));
     sourceTableRef_.setOnClause(on_);
     sourceTableRef_.setLeftTblRef(targetTableRef_);
   }
@@ -302,7 +311,7 @@ public class IcebergMergeImpl implements MergeImpl {
    *  source.*
    * FROM
    *  target
-   * FULL OUTER JOIN source
+   * [INNER | LEFT OUTER | RIGHT OUTER | FULL OUTER] JOIN source
    *  ON target.id = source.id
    *
    * @return Query statement that contains every target and source columns
@@ -335,21 +344,14 @@ public class IcebergMergeImpl implements MergeImpl {
               VirtualColumn.ICEBERG_PARTITION_SERIALIZED.getName())));
     }
 
-    List<Expr> positionMetaExpressions;
-
-    if (mergeStmt_.hasOnlyInsertCases() && icebergTable_.getContentFileStore()
-        .getDataFilesWithDeletes().isEmpty()) {
-      positionMetaExpressions = Collections.emptyList();
-    } else {
-      // DELETE/UPDATE cases require position information to write delete files
-      positionMetaExpressions = ImmutableList.of(
-          new SlotRef(
-              ImmutableList.of(targetTableRef_.getUniqueAlias(),
-                  VirtualColumn.INPUT_FILE_NAME.getName())),
-          new SlotRef(
-              ImmutableList.of(targetTableRef_.getUniqueAlias(),
-                  VirtualColumn.FILE_POSITION.getName())));
-    }
+    // Needed by the MERGE node's duplicate check and by UPDATE/DELETE cases.
+    // Insert-only statements project them too, so a reused row-batch slot cannot
+    // be mistaken for the same target row (IMPALA-13932).
+    List<Expr> positionMetaExpressions = ImmutableList.of(
+        new SlotRef(ImmutableList.of(targetTableRef_.getUniqueAlias(),
+            VirtualColumn.INPUT_FILE_NAME.getName())),
+        new SlotRef(ImmutableList.of(targetTableRef_.getUniqueAlias(),
+            VirtualColumn.FILE_POSITION.getName())));
 
     selectListItems.add(new SelectListItem(rowPresentExpression, ROW_PRESENT));
     selectListItems.addAll(
