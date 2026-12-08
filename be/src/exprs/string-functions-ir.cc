@@ -17,12 +17,14 @@
 
 #include "exprs/string-functions.h"
 
+#include <stdint.h>
+#include <array>
 #include <cctype>
 #include <numeric>
-#include <stdint.h>
 #include <re2/re2.h>
 #include <re2/stringpiece.h>
 
+#include <boost/locale/utf8_codecvt.hpp>
 #include <boost/static_assert.hpp>
 
 #include "exprs/anyval-util.h"
@@ -42,8 +44,9 @@
 #include "common/names.h"
 
 using namespace impala_udf;
-using std::bitset;
+using boost::locale::utf8_codecvt;
 using std::any_of;
+using std::bitset;
 
 // NOTE: be careful not to use string::append.  It is not performant.
 namespace impala {
@@ -779,6 +782,9 @@ StringVal StringFunctions::Utf8Reverse(FunctionContext* context, const StringVal
 StringVal StringFunctions::Translate(FunctionContext* context, const StringVal& str,
     const StringVal& src, const StringVal& dst) {
   if (str.is_null || src.is_null || dst.is_null) return StringVal::null();
+  if (context->impl()->GetConstFnAttr(FunctionContextImpl::UTF8_MODE)) {
+    return Utf8Translate(context, str, src, dst);
+  }
   StringVal result(context, str.len);
   if (UNLIKELY(result.is_null)) return result;
 
@@ -801,6 +807,285 @@ StringVal StringFunctions::Translate(FunctionContext* context, const StringVal& 
     if (!matched_src) result.ptr[result_len++] = str.ptr[i];
   }
   result.len = result_len;
+  return result;
+}
+
+/// Decodes the UTF-8 code point starting at 'pos'. Returns false for illegal or
+/// incomplete UTF-8 without reading outside 'str'. The outputs are set only after
+/// successful validation.
+static inline bool DecodeUtf8CodePoint(
+    const StringVal& str, int pos, uint32_t* code_point, int* char_len) {
+  DCHECK_GE(pos, 0);
+  DCHECK_LT(pos, str.len);
+  const uint8_t* ptr = str.ptr + pos;
+  const uint8_t first_byte = ptr[0];
+  int width;
+  uint32_t cp;
+  if (first_byte <= 0x7F) {
+    *code_point = first_byte;
+    *char_len = 1;
+    return true;
+  } else if (first_byte >= 0xC2 && first_byte <= 0xDF) {
+    width = 2;
+    cp = first_byte & 0x1F;
+  } else if (first_byte >= 0xE0 && first_byte <= 0xEF) {
+    width = 3;
+    cp = first_byte & 0x0F;
+  } else if (first_byte >= 0xF0 && first_byte <= 0xF4) {
+    width = 4;
+    cp = first_byte & 0x07;
+  } else {
+    return false;
+  }
+
+  if (width > str.len - pos) return false;
+  for (int i = 1; i < width; ++i) {
+    if ((ptr[i] & 0xC0) != 0x80) return false;
+    cp = (cp << 6) | (ptr[i] & 0x3F);
+  }
+  // Reject overlong encodings, UTF-16 surrogates and values outside the Unicode range.
+  if ((width == 2 && cp < 0x80) || (width == 3 && cp < 0x800)
+      || (width == 4 && cp < 0x10000) || (cp >= 0xD800 && cp <= 0xDFFF)
+      || cp > 0x10FFFF) {
+    return false;
+  }
+  *code_point = cp;
+  *char_len = width;
+  return true;
+}
+
+static void AddUtf8TranslateWarning(FunctionContext* context) {
+  context->AddWarning("String contains illegal or incomplete UTF-8 code point in "
+                      "translate(). Return NULL.");
+}
+
+static bool IsAsciiTranslateArg(const StringVal& str) {
+  for (int i = 0; i < str.len; ++i) {
+    if ((str.ptr[i] & 0x80) != 0) return false;
+  }
+  return true;
+}
+
+static constexpr int UTF8_TRANSLATE_NOT_IN_SRC = -2;
+static constexpr int UTF8_TRANSLATE_DELETE = -1;
+
+/// Finds the first occurrence of 'input_cp' in 'src'. Source and destination positions
+/// are advanced together by code point, including positions occupied by duplicate source
+/// characters. The inputs have already been validated by BuildUtf8TranslateAsciiMap().
+static void FindUtf8TranslateMapping(const StringVal& src, const StringVal& dst,
+    uint32_t input_cp, bool* matched, int* dst_offset, int* dst_len) {
+  *matched = false;
+  *dst_offset = 0;
+  *dst_len = 0;
+  int src_pos = 0;
+  int dst_pos = 0;
+  while (src_pos < src.len) {
+    uint32_t src_cp;
+    int src_width;
+    if (UNLIKELY(!DecodeUtf8CodePoint(src, src_pos, &src_cp, &src_width))) {
+      DCHECK(false);
+      return;
+    }
+    const bool has_dst = dst_pos < dst.len;
+    uint32_t dst_cp = 0;
+    int dst_width = 0;
+    if (has_dst && UNLIKELY(!DecodeUtf8CodePoint(dst, dst_pos, &dst_cp, &dst_width))) {
+      DCHECK(false);
+      return;
+    }
+    if (src_cp == input_cp) {
+      *matched = true;
+      *dst_offset = dst_pos;
+      *dst_len = has_dst ? dst_width : 0;
+      return;
+    }
+    src_pos += src_width;
+    if (has_dst) dst_pos += dst_width;
+  }
+}
+
+/// Validates 'src' and 'dst' and builds an ASCII lookup table. Each entry contains a byte
+/// offset into 'dst', UTF8_TRANSLATE_DELETE, or UTF8_TRANSLATE_NOT_IN_SRC.
+/// 'ascii_dst_lens' is meaningful only for entries present in 'src'.
+static bool BuildUtf8TranslateAsciiMap(FunctionContext* context, const StringVal& src,
+    const StringVal& dst, int* ascii_dst_offsets, int* ascii_dst_lens,
+    bool* src_has_non_ascii) {
+  for (int i = 0; i < 128; ++i) ascii_dst_offsets[i] = UTF8_TRANSLATE_NOT_IN_SRC;
+  *src_has_non_ascii = false;
+
+  int src_pos = 0;
+  int dst_pos = 0;
+  while (src_pos < src.len) {
+    uint32_t src_cp;
+    int src_width;
+    if (UNLIKELY(!DecodeUtf8CodePoint(src, src_pos, &src_cp, &src_width))) {
+      AddUtf8TranslateWarning(context);
+      return false;
+    }
+    const bool has_dst = dst_pos < dst.len;
+    uint32_t dst_cp = 0;
+    int dst_width = 0;
+    if (has_dst && UNLIKELY(!DecodeUtf8CodePoint(dst, dst_pos, &dst_cp, &dst_width))) {
+      AddUtf8TranslateWarning(context);
+      return false;
+    }
+    if (src_cp < 128) {
+      if (ascii_dst_offsets[src_cp] == UTF8_TRANSLATE_NOT_IN_SRC) {
+        ascii_dst_offsets[src_cp] = has_dst ? dst_pos : UTF8_TRANSLATE_DELETE;
+        ascii_dst_lens[src_cp] = has_dst ? dst_width : 0;
+      }
+    } else {
+      *src_has_non_ascii = true;
+    }
+    src_pos += src_width;
+    if (has_dst) dst_pos += dst_width;
+  }
+
+  // Extra destination characters are ignored for mapping, but still must be valid UTF-8.
+  while (dst_pos < dst.len) {
+    uint32_t dst_cp;
+    int dst_width;
+    if (UNLIKELY(!DecodeUtf8CodePoint(dst, dst_pos, &dst_cp, &dst_width))) {
+      AddUtf8TranslateWarning(context);
+      return false;
+    }
+    dst_pos += dst_width;
+  }
+  return true;
+}
+
+static void GetUtf8TranslateMapping(const StringVal& src, const StringVal& dst,
+    const int* ascii_dst_offsets, const int* ascii_dst_lens, bool src_has_non_ascii,
+    uint32_t input_cp, bool* matched, int* dst_offset, int* dst_len) {
+  if (input_cp < 128) {
+    const int offset = ascii_dst_offsets[input_cp];
+    if (offset == UTF8_TRANSLATE_NOT_IN_SRC) {
+      *matched = false;
+      *dst_offset = 0;
+      *dst_len = 0;
+    } else {
+      *matched = true;
+      *dst_offset = offset == UTF8_TRANSLATE_DELETE ? 0 : offset;
+      *dst_len = ascii_dst_lens[input_cp];
+    }
+    return;
+  }
+  if (!src_has_non_ascii) {
+    *matched = false;
+    *dst_offset = 0;
+    *dst_len = 0;
+    return;
+  }
+  FindUtf8TranslateMapping(src, dst, input_cp, matched, dst_offset, dst_len);
+}
+
+StringVal StringFunctions::Utf8Translate(FunctionContext* context, const StringVal& str,
+    const StringVal& src, const StringVal& dst) {
+  if (str.is_null || src.is_null || dst.is_null) return StringVal::null();
+
+  // If source and destination are ASCII, a non-ASCII input code point cannot match
+  // anything. Process input in one pass and retain the legacy inner loop for ordinary
+  // ASCII data.
+  if (IsAsciiTranslateArg(src) && IsAsciiTranslateArg(dst)) {
+    StringVal result(context, str.len);
+    if (UNLIKELY(result.is_null)) return result;
+    int input_pos = 0;
+    int result_pos = 0;
+    while (input_pos < str.len) {
+      if (str.ptr[input_pos] < 0x80) {
+        bool matched_src = false;
+        for (int j = 0; j < src.len; ++j) {
+          if (str.ptr[input_pos] == src.ptr[j]) {
+            if (j < dst.len) result.ptr[result_pos++] = dst.ptr[j];
+            matched_src = true;
+            break;
+          }
+        }
+        if (!matched_src) result.ptr[result_pos++] = str.ptr[input_pos];
+        ++input_pos;
+        continue;
+      }
+
+      uint32_t input_cp;
+      int input_width;
+      if (UNLIKELY(!DecodeUtf8CodePoint(str, input_pos, &input_cp, &input_width))) {
+        AddUtf8TranslateWarning(context);
+        return StringVal::null();
+      }
+      DCHECK_LE(result_pos + input_width, result.len);
+      memcpy(result.ptr + result_pos, str.ptr + input_pos, input_width);
+      result_pos += input_width;
+      input_pos += input_width;
+    }
+    result.len = result_pos;
+    return result;
+  }
+
+  int ascii_dst_offsets[128];
+  int ascii_dst_lens[128];
+  bool src_has_non_ascii;
+  if (!BuildUtf8TranslateAsciiMap(
+          context, src, dst, ascii_dst_offsets, ascii_dst_lens, &src_has_non_ascii)) {
+    return StringVal::null();
+  }
+
+  // Validate input and calculate the exact output size. A one-byte input character may
+  // map to a four-byte replacement, so allocating str.len without this pass would be
+  // unsafe.
+  int64_t result_len = 0;
+  int input_pos = 0;
+  while (input_pos < str.len) {
+    uint32_t input_cp;
+    int input_width;
+    if (UNLIKELY(!DecodeUtf8CodePoint(str, input_pos, &input_cp, &input_width))) {
+      AddUtf8TranslateWarning(context);
+      return StringVal::null();
+    }
+    bool matched;
+    int dst_offset;
+    int dst_len;
+    GetUtf8TranslateMapping(src, dst, ascii_dst_offsets, ascii_dst_lens,
+        src_has_non_ascii, input_cp, &matched, &dst_offset, &dst_len);
+    result_len += matched ? dst_len : input_width;
+    if (UNLIKELY(result_len > StringVal::MAX_LENGTH)) {
+      context->SetError(Substitute(ERROR_CHARACTER_LIMIT_EXCEEDED, "translate() result",
+          PrettyPrinter::Print(StringVal::MAX_LENGTH, TUnit::BYTES))
+                            .c_str());
+      return StringVal::null();
+    }
+    input_pos += input_width;
+  }
+
+  StringVal result(context, static_cast<int>(result_len));
+  if (UNLIKELY(result.is_null)) return result;
+  input_pos = 0;
+  int result_pos = 0;
+  while (input_pos < str.len) {
+    uint32_t input_cp;
+    int input_width;
+    const bool valid = DecodeUtf8CodePoint(str, input_pos, &input_cp, &input_width);
+    DCHECK(valid);
+    if (UNLIKELY(!valid)) {
+      AddUtf8TranslateWarning(context);
+      return StringVal::null();
+    }
+    bool matched;
+    int dst_offset;
+    int dst_len;
+    GetUtf8TranslateMapping(src, dst, ascii_dst_offsets, ascii_dst_lens,
+        src_has_non_ascii, input_cp, &matched, &dst_offset, &dst_len);
+    const int output_width = matched ? dst_len : input_width;
+    DCHECK_LE(result_pos + output_width, result.len);
+    if (matched) {
+      if (dst_len > 0) memcpy(result.ptr + result_pos, dst.ptr + dst_offset, dst_len);
+    } else {
+      memcpy(result.ptr + result_pos, str.ptr + input_pos, input_width);
+    }
+    result_pos += output_width;
+    input_pos += input_width;
+  }
+  DCHECK_EQ(static_cast<int64_t>(result_pos), result_len);
+  result.len = result_pos;
   return result;
 }
 
@@ -1629,6 +1914,175 @@ StringVal StringFunctions::SplitPart(FunctionContext* context,
     }
   }
   return StringVal();
+}
+
+// High-half CP1251 decoding table. Python's cp1251 codec leaves 0x98 undefined;
+// convert_encoding() replaces it with '?'.
+constexpr std::array<uint16_t, 128> CP1251_DECODE = {
+    {0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021, 0x20ac, 0x2030,
+        0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f, 0x0452, 0x2018, 0x2019, 0x201c,
+        0x201d, 0x2022, 0x2013, 0x2014, 0x003f, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c,
+        0x045b, 0x045f, 0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7,
+        0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407, 0x00b0, 0x00b1,
+        0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7, 0x0451, 0x2116, 0x0454, 0x00bb,
+        0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415,
+        0x0416, 0x0417, 0x0418, 0x0419, 0x041a, 0x041b, 0x041c, 0x041d, 0x041e, 0x041f,
+        0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429,
+        0x042a, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f, 0x0430, 0x0431, 0x0432, 0x0433,
+        0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043a, 0x043b, 0x043c, 0x043d,
+        0x043e, 0x043f, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447,
+        0x0448, 0x0449, 0x044a, 0x044b, 0x044c, 0x044d, 0x044e, 0x044f}};
+
+constexpr int CP1251_REVERSE_INDEX_SIZE = 0x2123; // Through U+2122, inclusive.
+constexpr uint16_t CP1251_UNMAPPABLE = 0xffff;
+
+constexpr std::array<uint16_t, CP1251_REVERSE_INDEX_SIZE> BuildCp1251ReverseIndex() {
+  std::array<uint16_t, CP1251_REVERSE_INDEX_SIZE> result{};
+  for (int i = 0; i < CP1251_REVERSE_INDEX_SIZE; ++i) {
+    result[i] = CP1251_UNMAPPABLE;
+  }
+  for (int i = 0; i < 128; ++i) result[i] = i;
+  for (int i = 0; i < 128; ++i) {
+    const int byte = i + 128;
+    const uint16_t codepoint = CP1251_DECODE[i];
+    // 0x98 is an undefined CP1251 byte, not an alternate encoding of '?'.
+    if (byte != 0x98 && codepoint < CP1251_REVERSE_INDEX_SIZE) {
+      result[codepoint] = byte;
+    }
+  }
+  return result;
+}
+
+constexpr std::array<uint16_t, CP1251_REVERSE_INDEX_SIZE> CP1251_REVERSE_INDEX =
+    BuildCp1251ReverseIndex();
+
+static inline uint8_t AsciiLower(uint8_t c) {
+  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+template <size_t N>
+static bool EncodingEquals(const StringVal& encoding, const char (&expected)[N]) {
+  const int expected_len = N - 1;
+  if (encoding.len != expected_len) return false;
+  for (int i = 0; i < expected_len; ++i) {
+    if (AsciiLower(encoding.ptr[i]) != AsciiLower(static_cast<uint8_t>(expected[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool IsUtf8Encoding(const StringVal& encoding) {
+  return EncodingEquals(encoding, "UTF-8") || EncodingEquals(encoding, "UTF8");
+}
+
+static bool IsCp1251Encoding(const StringVal& encoding) {
+  return EncodingEquals(encoding, "CP1251") || EncodingEquals(encoding, "WINDOWS-1251");
+}
+
+// boost::locale::utf8_codecvt leaves 'input' unchanged for malformed input. Consume
+// exactly one byte in that case so each malformed byte produces one '?'.
+static uint32_t DecodeUtf8CodePoint(
+    utf8_codecvt<char>::state_type* state, const char** input, const char* end) {
+  const char* const initial = *input;
+  const uint32_t codepoint = utf8_codecvt<char>::to_unicode(*state, *input, end);
+  if (UNLIKELY(codepoint == boost::locale::utf::illegal
+          || codepoint == boost::locale::utf::incomplete)) {
+    *input = initial + 1;
+  }
+  return codepoint;
+}
+
+static uint8_t CodePointToCp1251(uint32_t codepoint) {
+  if (codepoint >= CP1251_REVERSE_INDEX.size()) return '?';
+  const uint16_t byte = CP1251_REVERSE_INDEX[codepoint];
+  return byte == CP1251_UNMAPPABLE ? '?' : static_cast<uint8_t>(byte);
+}
+
+static uint32_t Cp1251ToCodePoint(uint8_t byte) {
+  return byte < 0x80 ? byte : CP1251_DECODE[byte - 0x80];
+}
+
+StringVal StringFunctions::ConvertEncodingToBinary(FunctionContext* ctx,
+    const StringVal& str, const StringVal& from_encoding, const StringVal& to_encoding) {
+  if (str.is_null || from_encoding.is_null || to_encoding.is_null) {
+    return StringVal::null();
+  }
+  if (!IsUtf8Encoding(from_encoding) || !IsCp1251Encoding(to_encoding)) {
+    ctx->SetError(
+        "convert_encoding() STRING input supports only UTF-8 to CP1251 conversion");
+    return StringVal::null();
+  }
+
+  bool ascii_only = true;
+  for (int i = 0; i < str.len; ++i) {
+    if (str.ptr[i] >= 0x80) {
+      ascii_only = false;
+      break;
+    }
+  }
+  if (ascii_only) return str;
+
+  // Every decoded code point or malformed input byte produces at most one byte.
+  StringVal result(ctx, str.len);
+  if (UNLIKELY(result.is_null)) return result;
+  const char* input = reinterpret_cast<const char*>(str.ptr);
+  const char* const end = input + str.len;
+  uint8_t* output = result.ptr;
+  utf8_codecvt<char>::state_type state = {};
+  while (input < end) {
+    const uint32_t codepoint = DecodeUtf8CodePoint(&state, &input, end);
+    *output++ = CodePointToCp1251(codepoint);
+  }
+  result.len = output - result.ptr;
+  return result;
+}
+
+StringVal StringFunctions::ConvertEncodingToString(FunctionContext* ctx,
+    const StringVal& str, const StringVal& from_encoding, const StringVal& to_encoding) {
+  if (str.is_null || from_encoding.is_null || to_encoding.is_null) {
+    return StringVal::null();
+  }
+  if (!IsCp1251Encoding(from_encoding) || !IsUtf8Encoding(to_encoding)) {
+    ctx->SetError(
+        "convert_encoding() BINARY input supports only CP1251 to UTF-8 conversion");
+    return StringVal::null();
+  }
+
+  int64_t result_len = 0;
+  bool ascii_only = true;
+  for (int i = 0; i < str.len; ++i) {
+    const uint8_t byte = str.ptr[i];
+    if (byte >= 0x80) ascii_only = false;
+    const int width =
+        boost::locale::utf::utf_traits<char>::width(Cp1251ToCodePoint(byte));
+    // Use subtraction to avoid overflow in the MAX_LENGTH comparison.
+    if (UNLIKELY(result_len > static_cast<int64_t>(StringVal::MAX_LENGTH) - width)) {
+      ctx->SetError("convert_encoding() result exceeds maximum string length");
+      return StringVal::null();
+    }
+    result_len += width;
+  }
+  if (ascii_only) return str;
+
+  StringVal result(ctx, result_len);
+  if (UNLIKELY(result.is_null)) return result;
+  char* output = reinterpret_cast<char*>(result.ptr);
+  const char* const output_end = output + result_len;
+  utf8_codecvt<char>::state_type state = {};
+  for (int i = 0; i < str.len; ++i) {
+    const uint32_t width = utf8_codecvt<char>::from_unicode(
+        state, Cp1251ToCodePoint(str.ptr[i]), output, output_end);
+    if (UNLIKELY(width == boost::locale::utf::illegal
+            || width == boost::locale::utf::incomplete)) {
+      ctx->SetError("Failed to encode CP1251 character as UTF-8");
+      return StringVal::null();
+    }
+    output += width;
+  }
+  DCHECK_EQ(output, output_end);
+  result.len = output - reinterpret_cast<char*>(result.ptr);
+  return result;
 }
 
 StringVal StringFunctions::Base64Encode(FunctionContext* ctx, const StringVal& str) {
