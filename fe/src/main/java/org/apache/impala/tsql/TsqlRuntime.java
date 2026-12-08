@@ -21,9 +21,12 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 import org.apache.impala.lpsql.LpsqlParser;
@@ -448,6 +451,10 @@ public final class TsqlRuntime {
       throw new TsqlError("Procedure nesting exceeded " + maxNesting + " (--tsql_max_nesting)");
     }
     String db = call.database == null ? database : call.database;
+    if (call.database != null && !access.canAccessDatabase(db, user)) {
+      throw new TsqlParser.ParseException(String.format(
+          "User '%s' does not have privileges to access database '%s'", user, db));
+    }
     String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
     TsqlAst.CreateProc found = defined.get(key);
     String source = null;
@@ -477,6 +484,7 @@ public final class TsqlRuntime {
         throw new TsqlParser.ParseException("Argument " + arg.paramName + " does not match");
       }
     }
+    checkCallArgs(call);
     boolean tsql = source == null ? scope().tsql : !LpsqlParser.looksLikeLpsql(source);
     Scope child = new Scope(tsql);
     child.returnTarget = call.returnTarget;
@@ -495,6 +503,26 @@ public final class TsqlRuntime {
       }
     }
     stack.add(new Frame(found.body, null, null, child, true));
+  }
+
+  private static void checkCallArgs(TsqlAst.ExecProc call) {
+    boolean seenNamed = false;
+    Set<String> used = new HashSet<String>();
+    for (TsqlAst.Arg arg : call.args) {
+      if (arg.paramName == null) {
+        if (seenNamed) {
+          throw new TsqlParser.ParseException(
+              "Positional argument cannot follow a named argument");
+        }
+        continue;
+      }
+      seenNamed = true;
+      String key = arg.paramName.toLowerCase(Locale.ROOT);
+      if (!used.add(key)) {
+        throw new TsqlParser.ParseException(
+            "Argument " + arg.paramName + " was specified more than once");
+      }
+    }
   }
 
   private static TsqlAst.Arg matchArg(TsqlAst.ExecProc call, TsqlAst.Param param, int index) {
@@ -588,6 +616,10 @@ public final class TsqlRuntime {
 
   private void dropProc(TsqlAst.DropProc drop) {
     String db = drop.database == null ? database : drop.database;
+    if (drop.database != null && !access.canAccessDatabase(db, user)) {
+      throw new TsqlParser.ParseException(String.format(
+          "User '%s' does not have privileges to access database '%s'", user, db));
+    }
     String owner = store.getOwner(db, drop.name);
     if (owner == null) {
       if (drop.ifExists) return;
@@ -1016,7 +1048,7 @@ public final class TsqlRuntime {
   }
 
   /** In-memory store used when the caller does not supply one. */
-  public static final class MemoryStore implements TsqlProcedureStore {
+  public static class MemoryStore implements TsqlProcedureStore {
     private final Map<String, String> sources = new HashMap<String, String>();
     private final Map<String, String> ownerNames = new HashMap<String, String>();
 
@@ -1042,9 +1074,11 @@ public final class TsqlRuntime {
       return names;
     }
 
-    public List<TsqlProcedureStore.Entry> describe(String database) {
+    public List<TsqlProcedureStore.Entry> describe(String database,
+        Predicate<String> nameFilter) {
       List<TsqlProcedureStore.Entry> out = new ArrayList<TsqlProcedureStore.Entry>();
       for (String name : list(database)) {
+        if (nameFilter != null && !nameFilter.test(name)) continue;
         String source = getSource(database, name);
         String dialect = TsqlHms.dialectOf(source);
         if (dialect.isEmpty()) continue;

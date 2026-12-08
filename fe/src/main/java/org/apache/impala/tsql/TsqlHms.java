@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.ListStoredProcedureRequest;
@@ -77,7 +78,7 @@ public final class TsqlHms implements TsqlProcedureStore {
   }
 
   @Override
-  public List<Entry> describe(String database) {
+  public List<Entry> describe(String database, Predicate<String> nameFilter) {
     if (pool == null || database == null) return Collections.emptyList();
     ListStoredProcedureRequest request = new ListStoredProcedureRequest(CATALOG);
     request.setDbName(database);
@@ -89,6 +90,7 @@ public final class TsqlHms implements TsqlProcedureStore {
       for (String name : names) {
         if (name == null) continue;
         String listed = name.toLowerCase(Locale.ROOT);
+        if (nameFilter != null && !nameFilter.test(listed)) continue;
         StoredProcedure proc;
         try {
           proc = hive.getStoredProcedure(

@@ -21,6 +21,7 @@ import java.sql.DatabaseMetaData;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 import org.apache.impala.authorization.PrivilegeRequest;
 import org.apache.impala.authorization.PrivilegeRequestBuilder;
@@ -76,7 +77,12 @@ public final class TsqlMetadata {
         if (!proceduresVisible(fe, db, user)) continue;
         List<TsqlProcedureStore.Entry> procs;
         try {
-          procs = store.describe(db.getName());
+          procs = store.describe(db.getName(), new Predicate<String>() {
+            @Override
+            public boolean test(String name) {
+              return names.matches(name.toLowerCase(Locale.ROOT));
+            }
+          });
         } catch (RuntimeException e) {
           LOG.warn("Could not list procedures in " + db.getName() + ": " + e.getMessage());
           continue;

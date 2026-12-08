@@ -18,15 +18,18 @@
 package org.apache.impala.tsql;
 
 /**
- * Privilege checks for creating and replacing a procedure.
- * Child statements are authorized on their own, so calling a procedure is not
- * checked here.
+ * Privilege checks for creating, replacing, and naming a procedure.
+ * Child statements are authorized on their own. A qualified {@code CALL} or
+ * {@code DROP} still requires {@code ANY} on the named database.
  */
 public interface TsqlAccess {
   boolean canCreate(String database, String user);
 
   /** True when the user may replace a procedure another user owns. */
   boolean canReplaceAny(String database, String user);
+
+  /** ANY on a database named by a qualifier. Default allows, matching tests with no catalog. */
+  default boolean canAccessDatabase(String database, String user) { return true; }
 
   /** Anyone may create. Only the stored owner may replace. */
   TsqlAccess OWNER_ONLY = new TsqlAccess() {

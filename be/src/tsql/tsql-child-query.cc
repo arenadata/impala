@@ -107,7 +107,9 @@ int QualifierI32(const HiveTypeEntry& entry, const char* key, int fallback) {
 
 // HS2 TTypeDesc -> Impala TColumnType. DATE, TIMESTAMP, DECIMAL, CHAR and
 // VARCHAR stay those types. The client writer reads string_val for all of them.
-// Anything unmapped, including complex types, becomes STRING.
+// BINARY is published as STRING: the columnar writer reads binaryVal for a
+// BINARY column, but TColumnValue only carries the bytes in string_val.
+// Anything else unmapped, including complex types, becomes STRING.
 TColumnType ColumnTypeFromHs2(
     const ::apache::hive::service::cli::thrift::TTypeDesc& desc) {
   TColumnType column;
@@ -163,9 +165,6 @@ TColumnType ColumnTypeFromHs2(
         }
         break;
       }
-      case HiveTypeId::BINARY_TYPE:
-        scalar.type = TPrimitiveType::BINARY;
-        break;
       default:
         scalar.type = TPrimitiveType::STRING;
         break;
@@ -186,7 +185,8 @@ string CellText(const FetchedCell& cell) {
 }
 
 // Numbers and booleans use the typed TColumnValue field the HS2 writer reads.
-// DATE, TIMESTAMP, DECIMAL, CHAR, VARCHAR, BINARY and STRING use string_val.
+// DATE, TIMESTAMP, DECIMAL, CHAR, VARCHAR and STRING use string_val.
+// BINARY is mapped to STRING before this switch, for the same reason.
 TColumnValue TypedCell(const FetchedCell& cell, TPrimitiveType::type type) {
   TColumnValue out;
   if (cell.is_null) return out;

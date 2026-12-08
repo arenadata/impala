@@ -9,11 +9,15 @@ batches are not split on semicolons.
 
 - `CREATE [OR ALTER] PROCEDURE` (T-SQL) and `CREATE [OR REPLACE] PROCEDURE` (LPSQL).
   The statement must be the only one in its batch. Names may be `database.procedure`
-  in both dialects, including `CALL` and `DROP PROCEDURE`. A qualified name uses
+  in both dialects, including `CALL` and `DROP PROCEDURE`.   A qualified name uses
   that database. An unqualified name uses the session database, including an
   unqualified `CALL` inside a procedure that was itself called with a qualifier.
   Table names inside the body follow the same rule, because `USE` is rejected.
+  A qualified `CALL` or `DROP PROCEDURE` requires `ANY` on the named database,
+  the same privilege as `USE`.
   Parameters may have defaults (`@p INT = 5`, or LPSQL `p INT DEFAULT 5`).
+  A parameter that is left out keeps its default. A positional argument cannot
+  follow a named one, and a parameter name cannot be given twice.
 - `EXEC`, `CALL`, `EXEC(@sql)`, `EXEC @rc = procedure`. `EXEC('SHOW PROCEDURES')`
   works: the dynamic statement re-enters the frontend. A batch whose first keyword
   is `TSQL` or `LPSQL` is not a listing, so `TSQL` followed by `SHOW PROCEDURES`
@@ -106,5 +110,6 @@ is true only for Impala. `getProcedureColumns()` stays empty.
 ## Known limits
 
 A procedure's client result uses the column types of its final `SELECT`.
+A `BINARY` column is returned to the client as `STRING`.
 `NULL` concatenated with `+` or `||` is treated as an empty string. There is no
 separate EXECUTE privilege in Ranger.

@@ -27,11 +27,11 @@ import org.apache.impala.common.AnalysisException;
  * Registers the same database privilege as {@code SHOW FUNCTIONS}. The privilege
  * is recorded before a missing database is reported, so authorization wins.
  */
-final class ShowDbAccessStmt extends StatementBase {
+public final class ShowDbAccessStmt extends StatementBase {
   private final String database_;
   private String resolved_;
 
-  ShowDbAccessStmt(String database) {
+  public ShowDbAccessStmt(String database) {
     database_ = database;
   }
 

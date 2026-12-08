@@ -89,7 +89,7 @@ public final class ShowProcedures {
   public static List<List<String>> rows(TsqlProcedureStore store, String database,
       Predicate<String> nameFilter) {
     if (store == null || database == null) return Collections.emptyList();
-    List<TsqlProcedureStore.Entry> entries = store.describe(database);
+    List<TsqlProcedureStore.Entry> entries = store.describe(database, nameFilter);
     if (entries == null || entries.isEmpty()) return Collections.emptyList();
     List<List<String>> out = new ArrayList<List<String>>();
     for (TsqlProcedureStore.Entry entry : entries) {

@@ -18,6 +18,7 @@
 package org.apache.impala.tsql;
 
 import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * In-memory or HMS-backed procedure catalog. Names are case-insensitive.
@@ -43,10 +44,17 @@ public interface TsqlProcedureStore {
 
   /**
    * Procedures whose source starts with {@code TSQL} or {@code LPSQL}, lowercase
-   * and sorted. One fetch supplies dialect and owner. A procedure that disappears
-   * between the list and the fetch is skipped. Empty when there are none.
+   * and sorted. One fetch supplies dialect and owner. A name rejected by
+   * {@code nameFilter} is not fetched. A null filter keeps every name. A
+   * procedure that disappears between the list and the fetch is skipped.
+   * Empty when there are none.
    */
-  List<Entry> describe(String database);
+  List<Entry> describe(String database, Predicate<String> nameFilter);
+
+  /** Same as {@link #describe(String, Predicate)} with no name filter. */
+  default List<Entry> describe(String database) {
+    return describe(database, null);
+  }
 
   /** The stored batch, starting with TSQL or LPSQL, or null when absent. */
   String getSource(String database, String name);

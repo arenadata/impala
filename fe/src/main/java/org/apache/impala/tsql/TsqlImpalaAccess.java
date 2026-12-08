@@ -49,6 +49,22 @@ public final class TsqlImpalaAccess implements TsqlAccess {
         && has(database, user, Privilege.ALL);
   }
 
+  @Override
+  public boolean canAccessDatabase(String database, String user) {
+    // Same request as USE and SHOW PROCEDURES. onDb(ANY) is a different Ranger
+    // check, so this does not go through has().
+    FeDb db = frontend.getCatalog().getDb(database);
+    String dbOwner = db == null ? null : db.getOwnerUser();
+    PrivilegeRequest request = new PrivilegeRequestBuilder(
+        frontend.getAuthzFactory().getAuthorizableFactory())
+        .any().onAnyColumn(database, dbOwner).build();
+    try {
+      return frontend.getAuthzChecker().hasAccess(new User(user), request);
+    } catch (InternalException e) {
+      throw new TsqlParser.ParseException(e.getMessage());
+    }
+  }
+
   private boolean has(String database, String user, Privilege privilege) {
     FeDb db = frontend.getCatalog().getDb(database);
     String dbOwner = db == null || db.getMetaStoreDb() == null

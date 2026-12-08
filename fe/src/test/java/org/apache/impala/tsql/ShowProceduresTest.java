@@ -98,6 +98,11 @@ public final class ShowProceduresTest {
     rows = ShowProcedures.rows(store, "default", onlyAdd);
     check(rows.size() == 1 && "add_up".equals(rows.get(0).get(0)), "filtered");
     check(ShowProcedures.rows(store, "missing", null).isEmpty(), "other database");
+    List<TsqlProcedureStore.Entry> filtered = store.describe("default", onlyAdd);
+    check(filtered.size() == 1 && "add_up".equals(filtered.get(0).name),
+        "describe filter skips load_one");
+    List<TsqlProcedureStore.Entry> all = store.describe("default", null);
+    check(all.size() == 2, "null filter keeps both dialects");
 
     if (failed > 0) {
       System.err.println(failed + " test(s) failed");

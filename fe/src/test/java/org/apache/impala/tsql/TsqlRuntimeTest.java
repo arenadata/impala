@@ -60,6 +60,12 @@ public final class TsqlRuntimeTest {
     createRuntimeDictParses();
     negativeArgumentSubstitutes();
     namedArgumentsSkipDefaults();
+    positionalAfterNamedIsRejected();
+    duplicateArgumentNameIsRejected();
+    leadingPositionalThenNamedBinds();
+    qualifiedCallChecksDatabaseBeforeLookup();
+    unqualifiedCallDoesNotAskForDatabaseAccess();
+    qualifiedDropChecksDatabaseBeforeOwner();
     digitStringKeepsLeadingZeros();
     bigintDoesNotLosePrecision();
     infinityStaysQuoted();
@@ -557,6 +563,89 @@ public final class TsqlRuntimeTest {
     TsqlRuntime.Step step = runUntilClient(src, runner);
     check(step.sql.contains("'A'") && step.sql.contains("'B'") && step.sql.contains("'Z'"),
         "skipped names keep defaults: " + step.sql);
+  }
+
+  private static TsqlRuntime.MemoryStore createP() {
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    String create = ""
+        + "CREATE PROCEDURE p @a STRING = 'A', @b STRING = 'B', @c STRING = 'C'\n"
+        + "AS BEGIN SELECT @a AS a, @b AS b, @c AS c; END\n";
+    TsqlRuntime.Step created = new TsqlRuntime(batch(create), "default", "tester", store).next(null);
+    check(created.kind == TsqlRuntime.Kind.FINISHED, "create p: " + created.errorMessage);
+    return store;
+  }
+
+  private static void positionalAfterNamedIsRejected() {
+    TsqlRuntime.Step step = new TsqlRuntime(
+        batch("EXEC p @a = '1', 2;\n"), "default", "tester", createP()).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "positional after named should fail");
+    check(step.errorMessage.contains("Positional argument cannot follow"),
+        "message was " + step.errorMessage);
+  }
+
+  private static void duplicateArgumentNameIsRejected() {
+    TsqlRuntime.Step step = new TsqlRuntime(
+        batch("EXEC p @a = '1', @a = '2';\n"), "default", "tester", createP()).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "duplicate name should fail");
+    check(step.errorMessage.contains("more than once"), "message was " + step.errorMessage);
+  }
+
+  private static void leadingPositionalThenNamedBinds() {
+    String src = ""
+        + "CREATE PROCEDURE p @a STRING = 'A', @b STRING = 'B', @c STRING = 'C'\n"
+        + "AS BEGIN SELECT @a AS a, @b AS b, @c AS c; END\n"
+        + "EXEC p '1', @c = 'Z';\n";
+    RecordingRunner runner = new RecordingRunner();
+    TsqlRuntime.Step step = runUntilClient(src, runner);
+    check(step.sql.contains("'1'") && step.sql.contains("'B'") && step.sql.contains("'Z'"),
+        "leading positional then named: " + step.sql);
+  }
+
+  private static TsqlAccess denyDatabase() {
+    return new TsqlAccess() {
+      public boolean canCreate(String database, String user) { return true; }
+      public boolean canReplaceAny(String database, String user) { return false; }
+      public boolean canAccessDatabase(String database, String user) { return false; }
+    };
+  }
+
+  private static void qualifiedCallChecksDatabaseBeforeLookup() {
+    TsqlProcedureStore store = new TsqlRuntime.MemoryStore() {
+      @Override public String getSource(String database, String name) {
+        throw new AssertionError("lookup before privilege check");
+      }
+    };
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nEXEC other.p;\n", "default", "bob", store, denyDatabase()).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "qualified call should fail");
+    check(step.errorMessage.contains("database 'other'"), "message was " + step.errorMessage);
+  }
+
+  private static void unqualifiedCallDoesNotAskForDatabaseAccess() {
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("default", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nEXEC p;\n", "default", "bob", store, denyDatabase()).next(null);
+    check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "unqualified call was " + step.kind
+        + " " + step.errorMessage);
+    check(step.sql != null && step.sql.contains("1"), "sql was " + step.sql);
+    check(step.errorMessage == null || !step.errorMessage.contains("privileges"),
+        "privilege checked: " + step.errorMessage);
+  }
+
+  private static void qualifiedDropChecksDatabaseBeforeOwner() {
+    TsqlProcedureStore store = new TsqlRuntime.MemoryStore() {
+      @Override public String getOwner(String database, String name) {
+        throw new AssertionError("owner lookup before privilege check");
+      }
+    };
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nDROP PROCEDURE other.p;\n", "default", "bob", store, denyDatabase()).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "qualified drop should fail");
+    check(step.errorMessage.contains("database 'other'"), "message was " + step.errorMessage);
+    check(step.errorMessage == null || !step.errorMessage.contains("owned by"),
+        "owner leaked: " + step.errorMessage);
   }
 
   private static void negativeArgumentSubstitutes() {
