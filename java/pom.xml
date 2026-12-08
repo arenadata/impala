@@ -21,7 +21,7 @@ under the License.
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.apache.impala</groupId>
   <artifactId>impala-parent</artifactId>
-  <version>4.5.0.4-4.5.0-0</version>
+  <version>4.5.0.4-4.5.0-1</version>
   <packaging>pom</packaging>
   <name>Apache Impala Parent POM</name>
 
@@ -465,6 +465,7 @@ under the License.
     <module>shaded-deps/hive-exec</module>
     <module>shaded-deps/impala-iceberg-runtime</module>
     <module>shaded-deps/s3a-aws-sdk</module>
+    <module>shaded-deps/arrow-flight</module>
     <module>TableFlattener</module>
     <module>test-hive-udfs</module>
     <module>test-corrupt-hive-udfs</module>

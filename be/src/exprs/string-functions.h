@@ -129,6 +129,8 @@ class StringFunctions {
   static StringVal Utf8Reverse(FunctionContext*, const StringVal& str);
   static StringVal Translate(FunctionContext*, const StringVal& str, const StringVal& src,
       const StringVal& dst);
+  static StringVal Utf8Translate(FunctionContext*, const StringVal& str,
+      const StringVal& src, const StringVal& dst);
   static StringVal Trim(FunctionContext*, const StringVal& str);
   static StringVal Ltrim(FunctionContext*, const StringVal& str);
   static StringVal Rtrim(FunctionContext*, const StringVal& str);
@@ -214,6 +216,10 @@ class StringFunctions {
 
   static StringVal Base64Encode(FunctionContext* ctx, const StringVal& str);
   static StringVal Base64Decode(FunctionContext* ctx, const StringVal& str);
+  static StringVal ConvertEncodingToBinary(FunctionContext* ctx, const StringVal& str,
+      const StringVal& from_encoding, const StringVal& to_encoding);
+  static StringVal ConvertEncodingToString(FunctionContext* ctx, const StringVal& str,
+      const StringVal& from_encoding, const StringVal& to_encoding);
 
   static StringVal GetJsonObject(FunctionContext* ctx, const StringVal& json_str,
       const StringVal& path_str);

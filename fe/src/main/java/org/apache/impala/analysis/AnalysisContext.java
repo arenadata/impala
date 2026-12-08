@@ -217,7 +217,13 @@ public class AnalysisContext {
     public boolean isSingleColumnPrivStmt() {
       return isDescribeTableStmt() || isResetMetadataStmt() || isUseStmt()
           || isShowTablesStmt() || isShowMetadataTablesStmt() || isShowViewsStmt()
-          || isAlterTableStmt() || isShowFunctionsStmt();
+          || isAlterTableStmt() || isShowFunctionsStmt()
+          || isShowDbAccessStmt(); // ADH-TSQL
+    }
+
+    // ADH-TSQL: SHOW PROCEDURES registers ANY as onAnyColumn, same as SHOW FUNCTIONS.
+    private boolean isShowDbAccessStmt() {
+      return stmt_ instanceof org.apache.impala.tsql.ShowDbAccessStmt;
     }
 
     public boolean isConvertTableToIcebergStmt() {
