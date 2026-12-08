@@ -23,7 +23,7 @@ under the License.
   <parent>
     <groupId>org.apache.impala</groupId>
     <artifactId>impala-parent</artifactId>
-    <version>4.5.0.4-4.5.0-1</version>
+    <version>4.5.0.4-4.5.0-2</version>
     <relativePath>../java/pom.xml</relativePath>
   </parent>
   <modelVersion>4.0.0</modelVersion>
@@ -214,6 +214,11 @@ under the License.
         <exclusion>
           <groupId>org.apache.orc</groupId>
           <artifactId>*</artifactId>
+        </exclusion>
+        <!-- Ranger is built against its own Hive release -->
+        <exclusion>
+          <groupId>org.apache.hive</groupId>
+          <artifactId>hive-storage-api</artifactId>
         </exclusion>
         <!--
         We do not explicitly exclude all artifacts in org.eclipse.jetty because

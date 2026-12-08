@@ -25,7 +25,7 @@ under the License.
   <parent>
     <groupId>org.apache.impala</groupId>
     <artifactId>impala-parent</artifactId>
-    <version>4.5.0.4-4.5.0-1</version>
+    <version>4.5.0.4-4.5.0-2</version>
     <relativePath>../../pom.xml</relativePath>
   </parent>
   <modelVersion>4.0.0</modelVersion>
@@ -33,7 +33,7 @@ under the License.
   <packaging>jar</packaging>
 
   <properties>
-    <aws.sdk.v2.version>2.35.4</aws.sdk.v2.version>
+    <aws.sdk.v2.version>2.54.12</aws.sdk.v2.version>
   </properties>
 
   <dependencies>
@@ -75,8 +75,11 @@ under the License.
               <excludes>
                 <exclude>software/amazon/awssdk/services/accessanalyzer/**</exclude>
                 <exclude>software/amazon/awssdk/services/account/**</exclude>
+                <exclude>software/amazon/awssdk/services/accountaccess/**</exclude>
                 <exclude>software/amazon/awssdk/services/acm/**</exclude>
                 <exclude>software/amazon/awssdk/services/acmpca/**</exclude>
+                <exclude>software/amazon/awssdk/services/agentregistry/**</exclude>
+                <exclude>software/amazon/awssdk/services/agentregistrycontrol/**</exclude>
                 <exclude>software/amazon/awssdk/services/amplify/**</exclude>
                 <exclude>software/amazon/awssdk/services/amplifybackend/**</exclude>
                 <exclude>software/amazon/awssdk/services/amplifyuibuilder/**</exclude>
@@ -135,11 +138,13 @@ under the License.
                 <exclude>software/amazon/awssdk/services/comprehend/**</exclude>
                 <exclude>software/amazon/awssdk/services/comprehendmedical/**</exclude>
                 <exclude>software/amazon/awssdk/services/computeoptimizer/**</exclude>
+                <exclude>software/amazon/awssdk/services/computeoptimizerautomation/**</exclude>
                 <exclude>software/amazon/awssdk/services/config/**</exclude>
                 <exclude>software/amazon/awssdk/services/connect/**</exclude>
                 <exclude>software/amazon/awssdk/services/connectcampaigns/**</exclude>
                 <exclude>software/amazon/awssdk/services/connectcases/**</exclude>
                 <exclude>software/amazon/awssdk/services/connectcontactlens/**</exclude>
+                <exclude>software/amazon/awssdk/services/connecthealth/**</exclude>
                 <exclude>software/amazon/awssdk/services/connectparticipant/**</exclude>
                 <exclude>software/amazon/awssdk/services/costandusagereport/**</exclude>
                 <exclude>software/amazon/awssdk/services/costexplorer/**</exclude>
@@ -152,6 +157,7 @@ under the License.
                 <exclude>software/amazon/awssdk/services/dax/**</exclude>
                 <exclude>software/amazon/awssdk/services/detective/**</exclude>
                 <exclude>software/amazon/awssdk/services/devicefarm/**</exclude>
+                <exclude>software/amazon/awssdk/services/devopsagent/**</exclude>
                 <exclude>software/amazon/awssdk/services/devopsguru/**</exclude>
                 <exclude>software/amazon/awssdk/services/directconnect/**</exclude>
                 <exclude>software/amazon/awssdk/services/directory/**</exclude>
@@ -175,6 +181,7 @@ under the License.
                 <exclude>software/amazon/awssdk/services/elasticloadbalancingv2/**</exclude>
                 <exclude>software/amazon/awssdk/services/elasticsearch/**</exclude>
                 <exclude>software/amazon/awssdk/services/elastictranscoder/**</exclude>
+                <exclude>software/amazon/awssdk/services/elementalinference/**</exclude>
                 <exclude>software/amazon/awssdk/services/emr/**</exclude>
                 <exclude>software/amazon/awssdk/services/emrcontainers/**</exclude>
                 <exclude>software/amazon/awssdk/services/emrserverless/**</exclude>
@@ -202,10 +209,12 @@ under the License.
                 <exclude>software/amazon/awssdk/services/healthlake/**</exclude>
                 <exclude>software/amazon/awssdk/services/honeycode/**</exclude>
                 <exclude>software/amazon/awssdk/services/iam/**</exclude>
+                <exclude>software/amazon/awssdk/services/iamtoolbox/**</exclude>
                 <exclude>software/amazon/awssdk/services/identitystore/**</exclude>
                 <exclude>software/amazon/awssdk/services/imagebuilder/**</exclude>
                 <exclude>software/amazon/awssdk/services/inspector/**</exclude>
                 <exclude>software/amazon/awssdk/services/inspector2/**</exclude>
+                <exclude>software/amazon/awssdk/services/interconnect/**</exclude>
                 <exclude>software/amazon/awssdk/services/iot/**</exclude>
                 <exclude>software/amazon/awssdk/services/iot1clickdevices/**</exclude>
                 <exclude>software/amazon/awssdk/services/iot1clickprojects/**</exclude>
@@ -236,6 +245,8 @@ under the License.
                 <exclude>software/amazon/awssdk/services/kinesisvideosignaling/**</exclude>
                 <exclude>software/amazon/awssdk/services/lakeformation/**</exclude>
                 <exclude>software/amazon/awssdk/services/lambda/**</exclude>
+                <exclude>software/amazon/awssdk/services/lambdacore/**</exclude>
+                <exclude>software/amazon/awssdk/services/lambdamicrovms/**</exclude>
                 <exclude>software/amazon/awssdk/services/lexmodelbuilding/**</exclude>
                 <exclude>software/amazon/awssdk/services/lexmodelsv2/**</exclude>
                 <exclude>software/amazon/awssdk/services/lexruntime/**</exclude>
@@ -252,6 +263,7 @@ under the License.
                 <exclude>software/amazon/awssdk/services/managedblockchain/**</exclude>
                 <exclude>software/amazon/awssdk/services/marketplacecatalog/**</exclude>
                 <exclude>software/amazon/awssdk/services/marketplacecommerceanalytics/**</exclude>
+                <exclude>software/amazon/awssdk/services/marketplacediscovery/**</exclude>
                 <exclude>software/amazon/awssdk/services/marketplaceentitlement/**</exclude>
                 <exclude>software/amazon/awssdk/services/marketplacemetering/**</exclude>
                 <exclude>software/amazon/awssdk/services/mediaconnect/**</exclude>
@@ -272,16 +284,22 @@ under the License.
                 <exclude>software/amazon/awssdk/services/mq/**</exclude>
                 <exclude>software/amazon/awssdk/services/mturk/**</exclude>
                 <exclude>software/amazon/awssdk/services/mwaa/**</exclude>
+                <exclude>software/amazon/awssdk/services/mwaaserverless/**</exclude>
                 <exclude>software/amazon/awssdk/services/neptune/**</exclude>
                 <exclude>software/amazon/awssdk/services/networkfirewall/**</exclude>
                 <exclude>software/amazon/awssdk/services/networkmanager/**</exclude>
                 <exclude>software/amazon/awssdk/services/nimble/**</exclude>
+                <exclude>software/amazon/awssdk/services/novaact/**</exclude>
                 <exclude>software/amazon/awssdk/services/opensearch/**</exclude>
                 <exclude>software/amazon/awssdk/services/opsworks/**</exclude>
                 <exclude>software/amazon/awssdk/services/opsworkscm/**</exclude>
                 <exclude>software/amazon/awssdk/services/organizations/**</exclude>
                 <exclude>software/amazon/awssdk/services/outposts/**</exclude>
                 <exclude>software/amazon/awssdk/services/panorama/**</exclude>
+                <exclude>software/amazon/awssdk/services/partnercentralaccount/**</exclude>
+                <exclude>software/amazon/awssdk/services/partnercentralbenefits/**</exclude>
+                <exclude>software/amazon/awssdk/services/partnercentralchannel/**</exclude>
+                <exclude>software/amazon/awssdk/services/partnercentralrevenuemeasurement/**</exclude>
                 <exclude>software/amazon/awssdk/services/personalize/**</exclude>
                 <exclude>software/amazon/awssdk/services/personalizeevents/**</exclude>
                 <exclude>software/amazon/awssdk/services/personalizeruntime/**</exclude>
@@ -291,6 +309,7 @@ under the License.
                 <exclude>software/amazon/awssdk/services/pinpointsmsvoice/**</exclude>
                 <exclude>software/amazon/awssdk/services/polly/**</exclude>
                 <exclude>software/amazon/awssdk/services/pricing/**</exclude>
+                <exclude>software/amazon/awssdk/services/pricingplanmanager/**</exclude>
                 <exclude>software/amazon/awssdk/services/proton/**</exclude>
                 <exclude>software/amazon/awssdk/services/qldb/**</exclude>
                 <exclude>software/amazon/awssdk/services/qldbsession/**</exclude>
@@ -303,27 +322,34 @@ under the License.
                 <exclude>software/amazon/awssdk/services/redshiftdata/**</exclude>
                 <exclude>software/amazon/awssdk/services/rekognition/**</exclude>
                 <exclude>software/amazon/awssdk/services/resiliencehub/**</exclude>
+                <exclude>software/amazon/awssdk/services/resiliencehubv2/**</exclude>
                 <exclude>software/amazon/awssdk/services/resourcegroups/**</exclude>
                 <exclude>software/amazon/awssdk/services/resourcegroupstaggingapi/**</exclude>
                 <exclude>software/amazon/awssdk/services/robomaker/**</exclude>
                 <exclude>software/amazon/awssdk/services/rolesanywhere/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53domains/**</exclude>
+                <exclude>software/amazon/awssdk/services/route53globalresolver/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53recoverycluster/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53recoverycontrolconfig/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53recoveryreadiness/**</exclude>
                 <exclude>software/amazon/awssdk/services/route53resolver/**</exclude>
+                <exclude>software/amazon/awssdk/services/rtbfabric/**</exclude>
                 <exclude>software/amazon/awssdk/services/rum/**</exclude>
                 <exclude>software/amazon/awssdk/services/s3control/**</exclude>
+                <exclude>software/amazon/awssdk/services/s3files/**</exclude>
                 <exclude>software/amazon/awssdk/services/s3outposts/**</exclude>
                 <exclude>software/amazon/awssdk/services/sagemaker/**</exclude>
                 <exclude>software/amazon/awssdk/services/sagemakera2iruntime/**</exclude>
                 <exclude>software/amazon/awssdk/services/sagemakeredge/**</exclude>
                 <exclude>software/amazon/awssdk/services/sagemakerfeaturestoreruntime/**</exclude>
+                <exclude>software/amazon/awssdk/services/sagemakerjobruntime/**</exclude>
                 <exclude>software/amazon/awssdk/services/sagemakerruntime/**</exclude>
+                <exclude>software/amazon/awssdk/services/sagemakerruntimehttp2/**</exclude>
                 <exclude>software/amazon/awssdk/services/savingsplans/**</exclude>
                 <exclude>software/amazon/awssdk/services/schemas/**</exclude>
                 <exclude>software/amazon/awssdk/services/secretsmanager/**</exclude>
+                <exclude>software/amazon/awssdk/services/securityagent/**</exclude>
                 <exclude>software/amazon/awssdk/services/securityhub/**</exclude>
                 <exclude>software/amazon/awssdk/services/serverlessapplicationrepository/**</exclude>
                 <exclude>software/amazon/awssdk/services/servicecatalog/**</exclude>
@@ -334,6 +360,8 @@ under the License.
                 <exclude>software/amazon/awssdk/services/sfn/**</exclude>
                 <exclude>software/amazon/awssdk/services/shield/**</exclude>
                 <exclude>software/amazon/awssdk/services/signer/**</exclude>
+                <exclude>software/amazon/awssdk/services/signerdata/**</exclude>
+                <exclude>software/amazon/awssdk/services/simpledbv2/**</exclude>
                 <exclude>software/amazon/awssdk/services/sms/**</exclude>
                 <exclude>software/amazon/awssdk/services/snowball/**</exclude>
                 <exclude>software/amazon/awssdk/services/snowdevicemanagement/**</exclude>
@@ -347,6 +375,8 @@ under the License.
                 <exclude>software/amazon/awssdk/services/ssooidc/**</exclude>
                 <exclude>software/amazon/awssdk/services/storagegateway/**</exclude>
                 <exclude>software/amazon/awssdk/services/support/**</exclude>
+                <exclude>software/amazon/awssdk/services/supportauthz/**</exclude>
+                <exclude>software/amazon/awssdk/services/sustainability/**</exclude>
                 <exclude>software/amazon/awssdk/services/swf/**</exclude>
                 <exclude>software/amazon/awssdk/services/synthetics/**</exclude>
                 <exclude>software/amazon/awssdk/services/textract/**</exclude>
@@ -356,10 +386,12 @@ under the License.
                 <exclude>software/amazon/awssdk/services/transcribestreaming/**</exclude>
                 <exclude>software/amazon/awssdk/services/transfer/**</exclude>
                 <exclude>software/amazon/awssdk/services/translate/**</exclude>
+                <exclude>software/amazon/awssdk/services/uxc/**</exclude>
                 <exclude>software/amazon/awssdk/services/voiceid/**</exclude>
                 <exclude>software/amazon/awssdk/services/waf/**</exclude>
                 <exclude>software/amazon/awssdk/services/wafv2/**</exclude>
                 <exclude>software/amazon/awssdk/services/wellarchitected/**</exclude>
+                <exclude>software/amazon/awssdk/services/wickr/**</exclude>
                 <exclude>software/amazon/awssdk/services/wisdom/**</exclude>
                 <exclude>software/amazon/awssdk/services/workdocs/**</exclude>
                 <exclude>software/amazon/awssdk/services/worklink/**</exclude>
