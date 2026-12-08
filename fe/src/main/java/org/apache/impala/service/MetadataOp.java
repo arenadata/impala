@@ -55,6 +55,7 @@ import org.apache.impala.thrift.TResultRow;
 import org.apache.impala.thrift.TResultSet;
 import org.apache.impala.thrift.TResultSetMetadata;
 import org.apache.impala.thrift.TTypeNodeType;
+import org.apache.impala.tsql.TsqlMetadata;
 import org.apache.impala.util.PatternMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -829,6 +830,8 @@ public class MetadataOp {
       String catalogName, String schemaName, String functionName,
       User user) throws ImpalaException {
     TResultSet result = createEmptyResultSet(GET_FUNCTIONS_MD);
+    // ADH-TSQL. A schema-scoped call also lists stored procedures.
+    TsqlMetadata.addProcedures(fe, catalogName, schemaName, functionName, user, result);
 
     // Impala's built-in functions do not have a catalog name or schema name.
     if (!isEmptyPattern(catalogName) || !isEmptyPattern(schemaName)) {

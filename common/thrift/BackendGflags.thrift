@@ -350,4 +350,7 @@ struct TBackendGflags {
   158: required i32 flight_sql_token_ttl_s
 
   159: required i64 flight_sql_max_tokens
+
+  // ADH-TSQL. Default true so an unset test stub does not disable procedures.
+  160: required bool enable_tsql = true
 }

@@ -540,6 +540,15 @@ Status PopulateThriftBackendGflags(TBackendGflags& cfg) {
   cfg.__set_is_release_build(false);
 #endif
   cfg.__set_enable_catalogd_ha(FLAGS_enable_catalogd_ha);
+  // ADH-TSQL. The flag is defined in the coordinator, not in every binary that
+  // fills TBackendGflags. An unregistered flag stays at the default, enabled.
+  bool enable_tsql = true;
+  google::CommandLineFlagInfo enable_tsql_flag;
+  if (google::GetCommandLineFlagInfo("enable_tsql", &enable_tsql_flag)) {
+    enable_tsql = enable_tsql_flag.current_value == "true"
+        || enable_tsql_flag.current_value == "1";
+  }
+  cfg.__set_enable_tsql(enable_tsql);
   return Status::OK();
 }
 
