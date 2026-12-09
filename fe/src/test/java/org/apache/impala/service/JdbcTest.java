@@ -718,4 +718,55 @@ public class JdbcTest extends JdbcTestBase {
       }
     }
   }
+
+  /**
+   * SHOW PROCEDURES lists HMS procedures, and a schema-scoped getFunctions call
+   * returns the same procedure. An unfiltered getFunctions call does not.
+   */
+  @Test
+  public void testShowProceduresAndGetFunctions() throws SQLException {
+    final String name = "jdbc_show_proc";
+    Statement stmt = con_.createStatement();
+    try {
+      drain(stmt.executeQuery(
+          "TSQL\nCREATE OR ALTER PROCEDURE jdbc_show_proc AS BEGIN SELECT 1 AS result; END"));
+      assertTrue(listsProcedure(stmt.executeQuery("SHOW PROCEDURES"), name));
+      assertTrue(listsProcedure(
+          stmt.executeQuery("SHOW PROCEDURES IN `default`"), name));
+      assertTrue(listsProcedure(
+          stmt.executeQuery("SHOW PROCEDURES LIKE 'jdbc_show*'"), name));
+
+      ResultSet functions = con_.getMetaData().getFunctions(null, "default", name);
+      assertTrue(functions.next());
+      assertEquals(name, functions.getString("FUNCTION_NAME").toLowerCase());
+      assertEquals("default", functions.getString("FUNCTION_SCHEM").toLowerCase());
+      assertEquals("stored procedure", functions.getString("REMARKS"));
+      assertFalse(functions.next());
+      functions.close();
+
+      functions = con_.getMetaData().getFunctions(null, null, name);
+      assertFalse(functions.next());
+      functions.close();
+    } finally {
+      drain(stmt.executeQuery("TSQL\nDROP PROCEDURE IF EXISTS jdbc_show_proc"));
+      stmt.close();
+    }
+  }
+
+  private static boolean listsProcedure(ResultSet rs, String name) throws SQLException {
+    boolean found = false;
+    while (rs.next()) {
+      if (name.equalsIgnoreCase(rs.getString("name"))) {
+        found = true;
+        assertEquals("TSQL", rs.getString("dialect"));
+      }
+    }
+    rs.close();
+    return found;
+  }
+
+  private static void drain(ResultSet rs) throws SQLException {
+    while (rs.next()) { }
+    rs.close();
+  }
 }

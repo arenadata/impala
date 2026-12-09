@@ -79,7 +79,7 @@ public class PatternMatcher implements Predicate<String> {
     PatternMatcher result = new PatternMatcher();
     result.patterns_ = Lists.newArrayList();
     // Hive ignores pretty much all metacharacters, so we have to escape them.
-    final String metaCharacters = "+?.^()]\\/{}";
+    final String metaCharacters = "+?.^()[]\\/{}";
     final Pattern regex = Pattern.compile("([" + Pattern.quote(metaCharacters) + "])");
 
     for (String pattern: Arrays.asList(hivePattern.split("\\|"))) {
