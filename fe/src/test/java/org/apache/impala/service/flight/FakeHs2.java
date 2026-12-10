@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import org.apache.hive.service.rpc.thrift.TBoolColumn;
+import org.apache.hive.service.rpc.thrift.TCancelOperationReq;
 import org.apache.hive.service.rpc.thrift.TCancelOperationResp;
 import org.apache.hive.service.rpc.thrift.TCloseOperationResp;
 import org.apache.hive.service.rpc.thrift.TCloseSessionResp;
@@ -93,6 +94,11 @@ final class FakeHs2 implements AutoCloseable {
     int stillExecutingFetches;
     /** Delay of each FetchResults call (Impala's fetch_rows_timeout_ms). */
     long fetchDelayMs;
+    /**
+     * Time the statement runs (GetOperationStatus answers RUNNING until then, CANCELED
+     * once cancelled), like an LPSQL procedure batch.
+     */
+    long runMs;
 
     Script schema(TColumnDesc... columns) {
       schema = new TTableSchema(Arrays.asList(columns));
@@ -111,6 +117,8 @@ final class FakeHs2 implements AutoCloseable {
     final Script script;
     int nextPage;
     int stillExecuting;
+    final long startedMs = System.currentTimeMillis();
+    volatile boolean cancelled;
     Operation(Script script) { this.script = script; }
   }
 
@@ -347,7 +355,12 @@ final class FakeHs2 implements AutoCloseable {
         Operation op =
             operation(((TGetOperationStatusReq) args[0]).getOperationHandle());
         TGetOperationStatusResp resp = new TGetOperationStatusResp(ok());
-        if (op != null && op.script.operationError != null) {
+        if (op != null && op.cancelled) {
+          resp.setOperationState(TOperationState.CANCELED_STATE);
+        } else if (op != null
+            && System.currentTimeMillis() - op.startedMs < op.script.runMs) {
+          resp.setOperationState(TOperationState.RUNNING_STATE);
+        } else if (op != null && op.script.operationError != null) {
           resp.setOperationState(TOperationState.ERROR_STATE);
           resp.setErrorMessage(op.script.operationError);
         } else {
@@ -355,9 +368,12 @@ final class FakeHs2 implements AutoCloseable {
         }
         return resp;
       }
-      case "CancelOperation":
+      case "CancelOperation": {
         cancelledOperations.incrementAndGet();
+        Operation op = operation(((TCancelOperationReq) args[0]).getOperationHandle());
+        if (op != null) op.cancelled = true;
         return new TCancelOperationResp(ok());
+      }
       case "CloseOperation":
         closedOperations.incrementAndGet();
         return new TCloseOperationResp(ok());

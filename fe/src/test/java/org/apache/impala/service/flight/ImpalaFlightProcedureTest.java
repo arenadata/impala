@@ -1,0 +1,178 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.impala.service.flight;
+
+import static org.apache.impala.service.flight.FakeHs2.column;
+import static org.apache.impala.service.flight.FakeHs2.ints;
+import static org.apache.impala.service.flight.FakeHs2.strings;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import org.apache.arrow.flight.CallOption;
+import org.apache.arrow.flight.CallOptions;
+import org.apache.arrow.flight.FlightCallHeaders;
+import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
+import org.apache.arrow.flight.FlightStream;
+import org.apache.arrow.flight.HeaderCallOption;
+import org.apache.arrow.flight.sql.FlightSqlClient;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.hive.service.rpc.thrift.TTypeId;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+/**
+ * LPSQL / T-SQL procedure batches through the Flight SQL endpoint, against a fake HS2
+ * whose procedure runs for a while (GetOperationStatus RUNNING) like Impala's
+ * TsqlExecutor: run to the end before the schema is asked for, started at prepare time,
+ * not run for GetSchema, cancelled when the caller is gone.
+ */
+public class ImpalaFlightProcedureTest {
+  private static final CallOption ALICE = user("alice");
+  private static final String CALL = "LPSQL CALL p(2)";
+
+  private FakeHs2 hs2_;
+  private ImpalaFlightSqlServer server_;
+  private BufferAllocator allocator_;
+  private FlightSqlClient sql_;
+
+  private static CallOption user(String name) {
+    FlightCallHeaders headers = new FlightCallHeaders();
+    headers.insert(ImpalaFlightAuthenticator.USER_HEADER, name);
+    return new HeaderCallOption(headers);
+  }
+
+  @Before
+  public void setUp() throws Exception {
+    hs2_ = new FakeHs2();
+    FakeHs2.Script call = hs2_.on(CALL)
+        .schema(column("id", TTypeId.INT_TYPE), column("name", TTypeId.STRING_TYPE))
+        .page(ints(1, 2), strings("a", "b"));
+    call.runMs = 300;
+    FlightSqlConfig conf = new FlightSqlConfig();
+    conf.bindHost = "127.0.0.1";
+    conf.port = 0;
+    conf.authMethods = "none";
+    conf.loopbackHost = "127.0.0.1";
+    conf.loopbackPort = hs2_.port;
+    conf.loopbackSsl = false;
+    conf.loopbackDoAs = true;
+    server_ = ImpalaFlightSqlServer.start(conf);
+    allocator_ = new RootAllocator();
+    sql_ = ImpalaFlightSqlServerTest.clientFor(allocator_, server_);
+  }
+
+  @After
+  public void tearDown() throws Exception {
+    sql_.close();
+    allocator_.close();
+    server_.close();
+    hs2_.close();
+  }
+
+  private List<String> rows(FlightInfo info) throws Exception {
+    List<String> out = new ArrayList<>();
+    try (FlightStream stream =
+             sql_.getStream(info.getEndpoints().get(0).getTicket(), ALICE)) {
+      while (stream.next()) {
+        for (int r = 0; r < stream.getRoot().getRowCount(); r++) {
+          out.add(stream.getRoot().getVector(0).getObject(r) + ":"
+              + stream.getRoot().getVector(1).getObject(r));
+        }
+      }
+    }
+    return out;
+  }
+
+  @Test
+  public void testStatementWaitsForTheProcedure() throws Exception {
+    long t0 = System.currentTimeMillis();
+    FlightInfo info = sql_.execute(CALL, ALICE);
+    assertTrue("FlightInfo before the procedure finished",
+        System.currentTimeMillis() - t0 >= 300);
+    assertEquals(2, info.getSchemaOptional().get().getFields().size());
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(info));
+    assertEquals(Collections.singletonList(CALL), hs2_.statements);
+  }
+
+  /**
+   * Prepare runs the procedure (its schema exists only then), so the JDBC driver gets a
+   * dataset schema and reads the rows; the first execution takes that run.
+   */
+  @Test
+  public void testPreparedProcedureRunsOnceWithItsSchema() throws Exception {
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(CALL, ALICE);
+    assertEquals(2, ps.getResultSetSchema().getFields().size());
+    assertEquals(1, hs2_.statements.size());
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(ps.execute(ALICE)));
+    assertEquals(1, hs2_.statements.size());
+    // a second execution is a second call
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(ps.execute(ALICE)));
+    assertEquals(2, hs2_.statements.size());
+    ps.close(ALICE);
+  }
+
+  /** GetSchema must not run it: cancelling a procedure leaves part of its work done. */
+  @Test
+  public void testGetSchemaDoesNotRunTheProcedure() {
+    assertEquals(0, sql_.getExecuteSchema(CALL, ALICE).getSchema().getFields().size());
+    assertEquals(Collections.emptyList(), hs2_.statements);
+  }
+
+  @Test
+  public void testProcedureErrorIsTheClients() {
+    hs2_.on("LPSQL CALL missing()").operationError = "Unknown procedure missing";
+    try {
+      sql_.execute("LPSQL CALL missing()", ALICE);
+      fail("no error");
+    } catch (FlightRuntimeException e) {
+      assertEquals(e.getMessage(), FlightStatusCode.INVALID_ARGUMENT, e.status().code());
+      assertTrue(e.getMessage(), e.getMessage().contains("Unknown procedure missing"));
+    }
+  }
+
+  /** A client that gives up (deadline) cancels the procedure: no orphan keeps running. */
+  @Test
+  public void testCallerTimeoutCancelsTheProcedure() throws Exception {
+    hs2_.on("LPSQL CALL slow()").schema(column("r", TTypeId.STRING_TYPE)).runMs = 60_000;
+    try {
+      sql_.execute("LPSQL CALL slow()", ALICE, CallOptions.timeout(1, TimeUnit.SECONDS));
+      fail("returned before the procedure finished");
+    } catch (FlightRuntimeException e) {
+      assertEquals(e.getMessage(), FlightStatusCode.TIMED_OUT, e.status().code());
+    }
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (hs2_.cancelledOperations.get() == 0 && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertTrue(hs2_.cancelledOperations.get() >= 1);
+    // the endpoint still works, and the session went back to the pool
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(sql_.execute(CALL, ALICE)));
+    assertEquals(1, hs2_.opened.size());
+  }
+}

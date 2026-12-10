@@ -378,7 +378,10 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   /**
    * Starts 'sql' as 'user'. With a result set the statement is left running for its
    * DoGet; without one (DDL, DML) it runs to completion (cancelled if 'cancelled' says
-   * the caller is gone) and the session is released.
+   * the caller is gone) and the session is released. A procedure batch (LPSQL / T-SQL)
+   * runs to the end first: its result schema is known only then (Impala's
+   * GetResultSetMetadata would block that long, past the loopback's socket timeout and
+   * without noticing a caller that is gone), and its errors are the client's.
    */
   private StartedStatement start(String user, ClientStates.State state, String sql,
       BooleanSupplier cancelled) {
@@ -387,16 +390,18 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       applySessionChange(user, state, change);
       return StartedStatement.finished(EMPTY_SCHEMA, -1);
     }
+    boolean procedure = FlightSqlStatements.isProcedure(sql);
     try {
       return onSession(user, state, true, session -> {
         TOperationHandle op = session.execute(sql, options(state));
         try {
+          if (procedure) session.waitForCompletion(op, cancelled);
           if (op.isHasResultSet()) {
             // handed over with the session
             return new StartedStatement(session, op,
                 HiveRowSetConverter.arrowSchema(session.resultSchema(op)));
           }
-          session.waitForCompletion(op, cancelled);
+          if (!procedure) session.waitForCompletion(op, cancelled);
           long rows = session.closeOperation(op);
           sessions_.release(session);
           return StartedStatement.finished(EMPTY_SCHEMA, rows);
@@ -405,7 +410,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
           throw e;
         }
       });
-    } catch (LoopbackException | RuntimeException e) {
+    } catch (LoopbackException e) {
+      throw procedure ? clientError(e) : flightError(e);
+    } catch (RuntimeException e) {
       throw flightError(e);
     }
   }
@@ -694,7 +701,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   // statement and takes the update path when the dataset schema is empty. Impala knows a
   // result schema only once a statement runs, so queries start at prepare time and the
   // first execution gets that result; other statements run only when executed (as in
-  // Kyuubi). No parameters.
+  // Kyuubi). A procedure batch (LPSQL / T-SQL) is started at prepare time like a query:
+  // its schema exists only once it has run, and without one the JDBC driver would take
+  // the update path and drop its rows. No parameters.
 
   @Override
   public void createPreparedStatement(ActionCreatePreparedStatementRequest request,
@@ -707,8 +716,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       sessionStatement(sql, state);
       // before the query starts: a USE / SET after this makes its result stale
       long stateVersion = state == null ? -1 : state.version();
-      StartedStatement cached = FlightSqlStatements.isQuery(sql)
-          ? start(user, state, sql, context::isCancelled) : null;
+      StartedStatement cached =
+          FlightSqlStatements.isQuery(sql) || FlightSqlStatements.isProcedure(sql)
+              ? start(user, state, sql, context::isCancelled) : null;
       // a statement without a result set has already run: it is an update from now on,
       // and its next execution reports that run instead of running it again
       boolean isQuery = cached != null && !cached.isFinished();

@@ -46,6 +46,20 @@ final class FlightSqlStatements {
   private static final Set<String> SESSION_KEYWORDS =
       new HashSet<>(Arrays.asList("use", "set", "unset"));
 
+  /** First keywords of procedure batches (LPSQL / T-SQL): see {@link #isProcedure}. */
+  private static final Set<String> PROCEDURE_KEYWORDS =
+      new HashSet<>(Arrays.asList("lpsql", "tsql"));
+
+  /**
+   * True for a procedure batch (LPSQL or T-SQL: CALL, CREATE PROCEDURE, a block). It
+   * may return rows, but its result schema is known only when it has run to the end, so
+   * it is neither a query (no schema without running it) nor an update.
+   */
+  static boolean isProcedure(String sql) {
+    String keyword = firstKeyword(sql);
+    return keyword != null && PROCEDURE_KEYWORDS.contains(keyword);
+  }
+
   /**
    * True for statements that return rows (queries, SHOW, DESCRIBE, EXPLAIN, SET and SET
    * ALL that list the query options). WITH ... INSERT / UPSERT / UPDATE / DELETE / MERGE

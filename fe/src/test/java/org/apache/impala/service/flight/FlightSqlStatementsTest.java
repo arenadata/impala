@@ -47,6 +47,21 @@ public class FlightSqlStatementsTest {
     assertNull(FlightSqlStatements.firstKeyword("-- only a comment"));
   }
 
+  @Test
+  public void testIsProcedure() {
+    for (String q : new String[] {"LPSQL CALL p(1)", "lpsql\nCALL p(1);",
+        "-- c\n/* d */ LPSQL $$ BEGIN SELECT 1; END $$", "TSQL\nEXEC p 1",
+        "LPSQL\nCREATE OR REPLACE PROCEDURE p () BEGIN SELECT 1; END"}) {
+      assertTrue(q, FlightSqlStatements.isProcedure(q));
+      // run before their schema is known: not a query
+      assertFalse(q, FlightSqlStatements.isQuery(q));
+    }
+    for (String q : new String[] {"select lpsql from t", "call p(1)", "lpsqlx",
+        "show procedures", "", null}) {
+      assertFalse(q, FlightSqlStatements.isProcedure(q));
+    }
+  }
+
   /**
    * A '--' comment ends at \r as well as \n (Impala's lexer: LineTerminator =
    * \r|\n|\r\n): otherwise a DML after a lone \r would be taken for part of the comment,
