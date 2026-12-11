@@ -43,6 +43,9 @@ import com.google.common.annotations.VisibleForTesting;
  * result of that user is discarded ({@link #discardOldestCached}). A user keeps at most
  * {@link #MAX_PER_USER} statements: past it, the one unused longest is dropped, so a
  * client that prepares without closing cannot grow the heap until the idle TTL.
+ * A procedure batch (LPSQL / T-SQL) also starts at prepare time, but it has run to its
+ * end by then: it is never run again in place of a result that was discarded (TTL, no
+ * session left), its next execution fails instead ({@link Pending.Kind#EXPIRED}).
  */
 final class PreparedRegistry implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(PreparedRegistry.class);
@@ -52,6 +55,8 @@ final class PreparedRegistry implements AutoCloseable {
     final String owner;
     final String sql;
     final boolean isQuery;
+    /** A procedure batch (LPSQL / T-SQL): it already ran when it was prepared. */
+    final boolean procedure;
     final Schema schema;
     /**
      * The client's session state version when the statement was prepared (-1: no
@@ -68,6 +73,7 @@ final class PreparedRegistry implements AutoCloseable {
       this.owner = owner;
       this.sql = sql;
       this.isQuery = isQuery;
+      this.procedure = FlightSqlStatements.isProcedure(sql);
       this.schema = schema;
       long now = System.currentTimeMillis();
       if (cached == null) {
@@ -88,10 +94,15 @@ final class PreparedRegistry implements AutoCloseable {
 
     synchronized void setPending(Pending pending) { pending_ = pending; }
 
-    /** Takes a result started at prepare time if it is older than 'cutoffMs'. */
+    /**
+     * Takes a result started at prepare time if it is older than 'cutoffMs'. A procedure
+     * is left EXPIRED: its next execution must not run it again.
+     */
     private synchronized StartedStatement takeCachedOlderThan(long cutoffMs) {
       if (pending_.kind != Pending.Kind.CACHED || pending_.atMs > cutoffMs) return null;
-      return takePending().cached;
+      Pending taken = takePending();
+      if (procedure) pending_ = Pending.expired(taken.atMs);
+      return taken.cached;
     }
 
     /** When the kept result was started, or Long.MAX_VALUE if there is none. */
@@ -105,10 +116,12 @@ final class PreparedRegistry implements AutoCloseable {
   /** Pending work of a prepared statement; taken (and reset to NONE) by an execution. */
   static final class Pending {
     /**
-     * CACHED: a query started at prepare time; RAN_AT_PREPARE: a statement taken for a
-     * query turned out to have no result set, so it already ran when it was prepared.
+     * CACHED: a query or procedure batch started at prepare time; RAN_AT_PREPARE: a
+     * statement taken for a query turned out to have no result set, so it already ran
+     * when it was prepared; EXPIRED: a procedure batch ran when it was prepared, but its
+     * result was discarded before an execution took it.
      */
-    enum Kind { NONE, CACHED, RAN_AT_PREPARE }
+    enum Kind { NONE, CACHED, RAN_AT_PREPARE, EXPIRED }
 
     static final Pending NONE = new Pending(Kind.NONE, null, 0, -1);
 
@@ -134,14 +147,19 @@ final class PreparedRegistry implements AutoCloseable {
     static Pending ranAtPrepare(long updateCount, long atMs) {
       return new Pending(Kind.RAN_AT_PREPARE, null, atMs, updateCount);
     }
+
+    static Pending expired(long atMs) {
+      return new Pending(Kind.EXPIRED, null, atMs, -1);
+    }
   }
 
   /** What GetFlightInfo of a prepared statement does. */
-  enum Execution { USE_CACHED, EMPTY_RESULT, RUN }
+  enum Execution { USE_CACHED, EMPTY_RESULT, RESULT_EXPIRED, RUN }
 
   /**
    * The first execution uses what the prepare left: the started query, or the empty
-   * result of a statement that already ran then. Every other execution runs the
+   * result of a statement that already ran then, or an error for a procedure whose
+   * result was discarded. Every other execution runs the
    * statement, also after an update through DoPut: the Arrow Flight SQL JDBC driver asks
    * for no result after an update count other than -1 (Avatica's executeQueryInternal),
    * and this endpoint never reports -1 (ImpalaFlightJdbcDriverTest checks that each
@@ -154,6 +172,9 @@ final class PreparedRegistry implements AutoCloseable {
       case RAN_AT_PREPARE:
         // it already ran: its (empty) result, not a second run
         return Execution.EMPTY_RESULT;
+      case EXPIRED:
+        // a procedure that ran at prepare time, its result is gone: not a second run
+        return Execution.RESULT_EXPIRED;
       default:
         return Execution.RUN;
     }
@@ -258,14 +279,20 @@ final class PreparedRegistry implements AutoCloseable {
 
   /**
    * Discards the oldest result kept for an unexecuted prepared query of 'owner' (null: of
-   * any user), which frees its loopback session; false if there is none.
+   * any user), which frees its loopback session; false if there is none. Results of
+   * queries go first: a query runs again when executed, a procedure batch fails then.
    */
   boolean discardOldestCached(String owner) {
+    return discardOldestCached(owner, false) || discardOldestCached(owner, true);
+  }
+
+  private boolean discardOldestCached(String owner, boolean procedures) {
     while (true) {
       Prepared oldest = null;
       long oldestMs = Long.MAX_VALUE;
       for (Prepared p : prepared_.values()) {
         if (owner != null && !p.owner.equals(owner)) continue;
+        if (p.procedure != procedures) continue;
         long since = p.cachedSinceMs();
         if (since < oldestMs) {
           oldest = p;
@@ -276,8 +303,13 @@ final class PreparedRegistry implements AutoCloseable {
       // null if an execution took it meanwhile: look again
       StartedStatement s = oldest.takeCachedOlderThan(oldestMs);
       if (s != null) {
-        LOG.info("{} has no loopback session left, stopping the result of an unexecuted "
-            + "prepared Flight SQL query", owner);
+        if (oldest.procedure) {
+          LOG.info("{} has no loopback session left, discarding the result of a finished "
+              + "prepared Flight SQL procedure batch not executed yet", owner);
+        } else {
+          LOG.info("{} has no loopback session left, stopping the result of an "
+              + "unexecuted prepared Flight SQL query", owner);
+        }
         discardQuietly(s);
         return true;
       }
@@ -296,8 +328,14 @@ final class PreparedRegistry implements AutoCloseable {
       } else {
         StartedStatement old = p.takeCachedOlderThan(nowMs - cachedTtlMs_);
         if (old != null) {
-          LOG.info("Prepared Flight SQL query of {} not executed within {} s, "
-              + "stopping it", p.owner, cachedTtlMs_ / 1000);
+          if (p.procedure) {
+            LOG.info("Prepared Flight SQL procedure batch of {} not executed within {} "
+                + "s, discarding the result of its finished run", p.owner,
+                cachedTtlMs_ / 1000);
+          } else {
+            LOG.info("Prepared Flight SQL query of {} not executed within {} s, "
+                + "stopping it", p.owner, cachedTtlMs_ / 1000);
+          }
           discardQuietly(old);
           n++;
         }

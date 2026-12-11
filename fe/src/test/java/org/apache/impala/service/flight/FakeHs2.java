@@ -31,6 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import org.apache.hive.service.rpc.thrift.TBoolColumn;
+import org.apache.hive.service.rpc.thrift.TCancelOperationReq;
 import org.apache.hive.service.rpc.thrift.TCancelOperationResp;
 import org.apache.hive.service.rpc.thrift.TCloseOperationResp;
 import org.apache.hive.service.rpc.thrift.TCloseSessionResp;
@@ -88,11 +89,28 @@ final class FakeHs2 implements AutoCloseable {
     String fetchError;
     /** Error of a statement that fails while running (GetOperationStatus). */
     String operationError;
+    /**
+     * Error status of GetOperationStatus itself, e.g. HS2 expired the session while the
+     * statement ran.
+     */
+    String statusError;
+    /**
+     * GetResultSetMetadata calls answered "session expired" (HS2 expired the session
+     * after the statement was started).
+     */
+    volatile int expiredMetadataCalls;
+    /** Error of CloseImpalaOperation, after the statement finished (e.g. expiry). */
+    String closeError;
     Map<String, Long> dmlRows; // CloseImpalaOperation result for DML
     /** FetchResults calls answered STILL_EXECUTING before the first page. */
     int stillExecutingFetches;
     /** Delay of each FetchResults call (Impala's fetch_rows_timeout_ms). */
     long fetchDelayMs;
+    /**
+     * Time the statement runs (GetOperationStatus answers RUNNING until then, CANCELED
+     * once cancelled), like an LPSQL procedure batch.
+     */
+    long runMs;
 
     Script schema(TColumnDesc... columns) {
       schema = new TTableSchema(Arrays.asList(columns));
@@ -111,6 +129,8 @@ final class FakeHs2 implements AutoCloseable {
     final Script script;
     int nextPage;
     int stillExecuting;
+    final long startedMs = System.currentTimeMillis();
+    volatile boolean cancelled;
     Operation(Script script) { this.script = script; }
   }
 
@@ -311,6 +331,11 @@ final class FakeHs2 implements AutoCloseable {
       case "GetResultSetMetadata": {
         Operation op =
             operation(((TGetResultSetMetadataReq) args[0]).getOperationHandle());
+        if (op.script.expiredMetadataCalls > 0) {
+          op.script.expiredMetadataCalls--;
+          return new TGetResultSetMetadataResp(
+              error("Client session expired due to more than 1s of inactivity"));
+        }
         TGetResultSetMetadataResp resp = new TGetResultSetMetadataResp(ok());
         resp.setSchema(op.script.schema);
         return resp;
@@ -346,8 +371,16 @@ final class FakeHs2 implements AutoCloseable {
       case "GetOperationStatus": {
         Operation op =
             operation(((TGetOperationStatusReq) args[0]).getOperationHandle());
+        if (op != null && op.script.statusError != null) {
+          return new TGetOperationStatusResp(error(op.script.statusError));
+        }
         TGetOperationStatusResp resp = new TGetOperationStatusResp(ok());
-        if (op != null && op.script.operationError != null) {
+        if (op != null && op.cancelled) {
+          resp.setOperationState(TOperationState.CANCELED_STATE);
+        } else if (op != null
+            && System.currentTimeMillis() - op.startedMs < op.script.runMs) {
+          resp.setOperationState(TOperationState.RUNNING_STATE);
+        } else if (op != null && op.script.operationError != null) {
           resp.setOperationState(TOperationState.ERROR_STATE);
           resp.setErrorMessage(op.script.operationError);
         } else {
@@ -355,9 +388,12 @@ final class FakeHs2 implements AutoCloseable {
         }
         return resp;
       }
-      case "CancelOperation":
+      case "CancelOperation": {
         cancelledOperations.incrementAndGet();
+        Operation op = operation(((TCancelOperationReq) args[0]).getOperationHandle());
+        if (op != null) op.cancelled = true;
         return new TCancelOperationResp(ok());
+      }
       case "CloseOperation":
         closedOperations.incrementAndGet();
         return new TCloseOperationResp(ok());
@@ -365,6 +401,9 @@ final class FakeHs2 implements AutoCloseable {
         closedOperations.incrementAndGet();
         Operation op =
             operation(((TCloseImpalaOperationReq) args[0]).getOperationHandle());
+        if (op != null && op.script.closeError != null) {
+          return new TCloseImpalaOperationResp(error(op.script.closeError));
+        }
         TCloseImpalaOperationResp resp = new TCloseImpalaOperationResp(ok());
         if (op != null && op.script.dmlRows != null) {
           resp.setDml_result(new TDmlResult(op.script.dmlRows));

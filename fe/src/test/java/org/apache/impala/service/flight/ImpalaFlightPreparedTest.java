@@ -21,6 +21,7 @@ import static org.apache.impala.service.flight.FakeHs2.column;
 import static org.apache.impala.service.flight.FakeHs2.ints;
 import static org.apache.impala.service.flight.FakeHs2.strings;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -310,6 +311,44 @@ public class ImpalaFlightPreparedTest {
       // idle handle dropped
       assertEquals(1, registry.expire(System.currentTimeMillis() + 20000));
       assertEquals(0, registry.size());
+    }
+  }
+
+  /**
+   * A procedure batch whose kept result is discarded (TTL, no session left) is EXPIRED:
+   * its execution fails instead of running it again; a query is run again.
+   */
+  @Test
+  public void testRegistryExpiredProcedureIsNotRunAgain() {
+    AtomicInteger discarded = new AtomicInteger();
+    StartedStatement call = new StartedStatement(null,
+        new org.apache.hive.service.rpc.thrift.TOperationHandle(), null);
+    StartedStatement query = new StartedStatement(null,
+        new org.apache.hive.service.rpc.thrift.TOperationHandle(), null);
+    try (PreparedRegistry registry =
+             new PreparedRegistry(s -> discarded.incrementAndGet(), 1000, 60_000)) {
+      String p = registry.register("alice", "LPSQL CALL p()", true, null, call);
+      String q = registry.register("alice", "select 1", true, null, query);
+      assertEquals(2, registry.expire(System.currentTimeMillis() + 2000));
+      assertEquals(2, discarded.get());
+      assertEquals(PreparedRegistry.Execution.RESULT_EXPIRED,
+          PreparedRegistry.nextExecution(registry.get(p, "alice").takePending()));
+      assertEquals(PreparedRegistry.Execution.RUN,
+          PreparedRegistry.nextExecution(registry.get(q, "alice").takePending()));
+      // after that error an execution is a new call
+      assertEquals(PreparedRegistry.Execution.RUN,
+          PreparedRegistry.nextExecution(registry.get(p, "alice").takePending()));
+      // no session left: a query result goes first, even a newer one
+      String p2 = registry.register("alice", "TSQL EXEC p", true, null, call);
+      String q2 = registry.register("alice", "select 2", true, null, query);
+      assertTrue(registry.discardOldestCached("alice"));
+      assertEquals(PreparedRegistry.Execution.RUN,
+          PreparedRegistry.nextExecution(registry.get(q2, "alice").takePending()));
+      // then the procedure result: its execution fails
+      assertTrue(registry.discardOldestCached("alice"));
+      assertEquals(PreparedRegistry.Execution.RESULT_EXPIRED,
+          PreparedRegistry.nextExecution(registry.get(p2, "alice").takePending()));
+      assertFalse(registry.discardOldestCached("alice"));
     }
   }
 

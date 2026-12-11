@@ -428,7 +428,8 @@ public final class TsqlRuntime {
       }
       String dbName = proc.database == null ? database : proc.database;
       String current = store.getOwner(dbName, proc.name);
-      if (current != null && !current.equals(user) && !access.canReplaceAny(dbName, user)) {
+      if (current != null && !TsqlAccess.isOwner(current, user)
+          && !access.canReplaceAny(dbName, user)) {
         throw new TsqlParser.ParseException(String.format(
             "Procedure %s.%s is owned by '%s'. Only the owner or a user with ALL on "
                 + "database %s may replace it",
@@ -625,7 +626,7 @@ public final class TsqlRuntime {
       if (drop.ifExists) return;
       throw new TsqlError("Unknown procedure " + drop.name);
     }
-    if (!owner.equals(user) && !access.canReplaceAny(db, user)) {
+    if (!TsqlAccess.isOwner(owner, user) && !access.canReplaceAny(db, user)) {
       throw new TsqlError("Procedure " + db + "." + drop.name + " is owned by '" + owner + "'");
     }
     store.drop(db, drop.name);

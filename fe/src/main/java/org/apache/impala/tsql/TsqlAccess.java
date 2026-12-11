@@ -17,6 +17,9 @@
 
 package org.apache.impala.tsql;
 
+import org.apache.impala.authorization.User;
+import org.apache.impala.common.InternalException;
+
 /**
  * Privilege checks for creating, replacing, and naming a procedure.
  * Child statements are authorized on their own. A qualified {@code CALL} or
@@ -30,6 +33,29 @@ public interface TsqlAccess {
 
   /** ANY on a database named by a qualifier. Default allows, matching tests with no catalog. */
   default boolean canAccessDatabase(String database, String user) { return true; }
+
+  /**
+   * Short name of 'user' after the auth_to_local rules, as Impala names table and
+   * database owners: 'alice@REALM' (Kerberos) and 'alice' (LDAP) are the same user.
+   * A name the rules do not map is returned unchanged.
+   */
+  static String shortName(String user) {
+    if (user == null || user.isEmpty()) return user;
+    try {
+      return new User(user).getShortName();
+    } catch (InternalException | RuntimeException e) {
+      return user;
+    }
+  }
+
+  /**
+   * True when 'owner' (as stored with a procedure) and 'user' are the same user. Owners
+   * stored before short names were used may be a full Kerberos principal.
+   */
+  static boolean isOwner(String owner, String user) {
+    if (owner == null || user == null) return false;
+    return owner.equals(user) || shortName(owner).equals(shortName(user));
+  }
 
   /** Anyone may create. Only the stored owner may replace. */
   TsqlAccess OWNER_ONLY = new TsqlAccess() {
