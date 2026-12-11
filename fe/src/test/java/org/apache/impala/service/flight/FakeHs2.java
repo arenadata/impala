@@ -99,6 +99,8 @@ final class FakeHs2 implements AutoCloseable {
      * after the statement was started).
      */
     volatile int expiredMetadataCalls;
+    /** Error of CloseImpalaOperation, after the statement finished (e.g. expiry). */
+    String closeError;
     Map<String, Long> dmlRows; // CloseImpalaOperation result for DML
     /** FetchResults calls answered STILL_EXECUTING before the first page. */
     int stillExecutingFetches;
@@ -399,6 +401,9 @@ final class FakeHs2 implements AutoCloseable {
         closedOperations.incrementAndGet();
         Operation op =
             operation(((TCloseImpalaOperationReq) args[0]).getOperationHandle());
+        if (op != null && op.script.closeError != null) {
+          return new TCloseImpalaOperationResp(error(op.script.closeError));
+        }
         TCloseImpalaOperationResp resp = new TCloseImpalaOperationResp(ok());
         if (op != null && op.script.dmlRows != null) {
           resp.setDml_result(new TDmlResult(op.script.dmlRows));

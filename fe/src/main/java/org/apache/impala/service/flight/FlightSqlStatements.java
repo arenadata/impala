@@ -25,6 +25,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
+import org.apache.impala.lpsql.LpsqlParser;
+import org.apache.impala.tsql.TsqlAst;
+import org.apache.impala.tsql.TsqlParser;
+
 /**
  * Statement classification without Impala's parser (it needs the native frontend, which
  * plain FE tests do not have): by the first keyword, and for WITH by the keyword of the
@@ -46,18 +50,49 @@ final class FlightSqlStatements {
   private static final Set<String> SESSION_KEYWORDS =
       new HashSet<>(Arrays.asList("use", "set", "unset"));
 
-  /** First keywords of procedure batches (LPSQL / T-SQL): see {@link #isProcedure}. */
-  private static final Set<String> PROCEDURE_KEYWORDS =
-      new HashSet<>(Arrays.asList("lpsql", "tsql"));
-
   /**
    * True for a procedure batch (LPSQL or T-SQL: CALL, CREATE PROCEDURE, a block). It
    * may return rows, but its result schema is known only when it has run to the end, so
    * it is neither a query (no schema without running it) nor an update.
    */
   static boolean isProcedure(String sql) {
-    String keyword = firstKeyword(sql);
-    return keyword != null && PROCEDURE_KEYWORDS.contains(keyword);
+    // Impala's own test (TsqlFrontend): a leading LPSQL / TSQL keyword after a BOM,
+    // blanks and comments, not followed by a name character
+    return LpsqlParser.looksLikeLpsql(sql) || TsqlParser.looksLikeTsql(sql);
+  }
+
+  /**
+   * True for a procedure batch that only creates and drops procedures (CREATE [OR
+   * ALTER] PROCEDURE, DROP PROCEDURE): it returns no rows, so it needs no result
+   * schema and is an update, not run at prepare time. False if it does not parse
+   * (Impala reports that error when it runs).
+   */
+  static boolean onlyDefinesProcedures(String sql) {
+    if (!isProcedure(sql)) return false;
+    TsqlAst.Script script;
+    try {
+      script = LpsqlParser.looksLikeLpsql(sql)
+          ? LpsqlParser.parse(sql) : TsqlParser.parse(sql);
+    } catch (RuntimeException e) {
+      return false;
+    }
+    boolean defines = false;
+    for (TsqlAst.Stmt stmt : script.statements) {
+      if (stmt instanceof TsqlAst.CreateProc || stmt instanceof TsqlAst.DropProc) {
+        defines = true;
+      } else if (!(stmt instanceof TsqlAst.Noop)) {
+        return false;
+      }
+    }
+    return defines;
+  }
+
+  /**
+   * True for a procedure batch that may return rows (CALL, EXEC, a block): started
+   * when it is prepared, as its result schema is known only once it has run.
+   */
+  static boolean runsAtPrepare(String sql) {
+    return isProcedure(sql) && !onlyDefinesProcedures(sql);
   }
 
   /**
@@ -290,7 +325,7 @@ final class FlightSqlStatements {
     int n = sql.length();
     while (i < n) {
       char c = sql.charAt(i);
-      if (Character.isWhitespace(c) || c == '(') {
+      if (Character.isWhitespace(c) || c == '(' || c == '\uFEFF') {
         i++;
       } else if (sql.startsWith("--", i)) {
         i = lineCommentEnd(sql, i);

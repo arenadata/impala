@@ -63,6 +63,49 @@ public class FlightSqlStatementsTest {
   }
 
   /**
+   * The same test as Impala's (DialectCheck.leadingIs): a BOM before the keyword is
+   * skipped, a name character after it makes it another word, '(' is not skipped.
+   */
+  @Test
+  public void testIsProcedureAsImpala() {
+    for (String q : new String[] {"\uFEFFLPSQL CALL p(2)", "\uFEFF TSQL EXEC p 1",
+        "\uFEFF-- c\nLPSQL CALL p(2)"}) {
+      assertTrue(q, FlightSqlStatements.isProcedure(q));
+    }
+    for (String q : new String[] {"LPSQL2 CALL p(2)", "LPSQL_x CALL p(2)", "TSQL1 EXEC p",
+        "(LPSQL CALL p(2))"}) {
+      assertFalse(q, FlightSqlStatements.isProcedure(q));
+    }
+    // a BOM before a query
+    assertTrue(FlightSqlStatements.isQuery("\uFEFFselect 1"));
+  }
+
+  /**
+   * A batch that only creates / drops procedures returns no rows: an update, not run
+   * at prepare time; a batch that may return rows (CALL, EXEC, a block) is.
+   */
+  @Test
+  public void testOnlyDefinesProcedures() {
+    for (String q : new String[] {
+        "LPSQL\nCREATE OR REPLACE PROCEDURE p () BEGIN SELECT 1; END",
+        "TSQL\nCREATE OR ALTER PROCEDURE p @n INT AS\nBEGIN\n  SELECT @n;\nEND\nGO\n",
+        "TSQL\nDROP PROCEDURE p;", "LPSQL DROP PROCEDURE db.p;"}) {
+      assertTrue(q, FlightSqlStatements.onlyDefinesProcedures(q));
+      assertFalse(q, FlightSqlStatements.runsAtPrepare(q));
+      assertTrue(q, FlightSqlStatements.isProcedure(q));
+    }
+    for (String q : new String[] {"LPSQL CALL p(1)", "TSQL\nEXEC p 1",
+        "LPSQL BEGIN INSERT INTO t VALUES (1); END",
+        "TSQL\nDROP PROCEDURE p;\nEXEC q 1",
+        // does not parse: Impala reports it, run as before
+        "LPSQL CREATE PROCEDURE"}) {
+      assertFalse(q, FlightSqlStatements.onlyDefinesProcedures(q));
+      assertTrue(q, FlightSqlStatements.runsAtPrepare(q));
+    }
+    assertFalse(FlightSqlStatements.runsAtPrepare("select 1"));
+  }
+
+  /**
    * A '--' comment ends at \r as well as \n (Impala's lexer: LineTerminator =
    * \r|\n|\r\n): otherwise a DML after a lone \r would be taken for part of the comment,
    * the statement for a query, and the DML run by GetSchema or prepare.

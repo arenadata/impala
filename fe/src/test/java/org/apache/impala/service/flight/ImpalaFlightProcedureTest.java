@@ -255,6 +255,59 @@ public class ImpalaFlightProcedureTest {
     assertEquals(2, hs2_.opened.size());
   }
 
+  /**
+   * A BOM before LPSQL (a script saved by an editor) is a procedure batch, as for
+   * Impala: started at prepare time, so the driver gets its schema and rows.
+   */
+  @Test
+  public void testBomPrefixedProcedureIsPreparedWithItsSchema() throws Exception {
+    String sql = "\uFEFF" + CALL;
+    FakeHs2.Script call = hs2_.on(sql)
+        .schema(column("id", TTypeId.INT_TYPE), column("name", TTypeId.STRING_TYPE))
+        .page(ints(1, 2), strings("a", "b"));
+    call.runMs = 300;
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+    assertEquals(2, ps.getResultSetSchema().getFields().size());
+    assertEquals(1, runs(sql));
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(ps.execute(ALICE)));
+    assertEquals(1, runs(sql));
+    ps.close(ALICE);
+  }
+
+  /**
+   * A batch that only creates a procedure returns no rows: preparing it does not run
+   * it, executeUpdate runs it once (as DDL).
+   */
+  @Test
+  public void testPreparedCreateProcedureRunsWhenExecuted() throws Exception {
+    String sql = "TSQL\nCREATE OR ALTER PROCEDURE p @n INT AS\nBEGIN\n  SELECT @n;\nEND";
+    hs2_.on(sql).schema(column("result", TTypeId.STRING_TYPE));
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+    assertEquals(0, ps.getResultSetSchema().getFields().size());
+    assertEquals(0, runs(sql));
+    ps.executeUpdate(ALICE);
+    assertEquals(1, runs(sql));
+    ps.close(ALICE);
+  }
+
+  /**
+   * The statement finished, then closing it fails (HS2 expired the session): it has
+   * run, so the update succeeds (row count unknown) and is not repeated.
+   */
+  @Test
+  public void testCloseFailureAfterFinishIsNotAnError() throws Exception {
+    String sql = "insert into t values (1)";
+    FakeHs2.Script insert = hs2_.on(sql);
+    insert.dmlRows = Collections.singletonMap("", 1L);
+    insert.closeError = "Client session expired due to more than 1s of inactivity";
+    assertEquals(0, sql_.executeUpdate(sql, ALICE));
+    assertEquals(1, runs(sql));
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+    assertEquals(0, ps.executeUpdate(ALICE));
+    assertEquals(2, runs(sql));
+    ps.close(ALICE);
+  }
+
   /** GetSchema must not run it: cancelling a procedure leaves part of its work done. */
   @Test
   public void testGetSchemaDoesNotRunTheProcedure() {
