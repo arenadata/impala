@@ -137,6 +137,124 @@ public class ImpalaFlightProcedureTest {
     ps.close(ALICE);
   }
 
+  /** HS2 ran 'sql' this many times. */
+  private long runs(String sql) {
+    return hs2_.statements.stream().filter(sql::equals).count();
+  }
+
+  /**
+   * A prepared procedure executed as an update (executeUpdate): it ran at prepare time,
+   * that run is reported, not a second one; a second executeUpdate is a second call.
+   */
+  @Test
+  public void testPreparedProcedureUpdateRunsOnce() throws Exception {
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(CALL, ALICE);
+    assertEquals(1, runs(CALL));
+    ps.executeUpdate(ALICE);
+    assertEquals(1, runs(CALL));
+    // the session of the prepare-time run went back to the pool
+    assertEquals(1, hs2_.opened.size());
+    assertEquals(1, hs2_.closedOperations.get());
+    ps.executeUpdate(ALICE);
+    assertEquals(2, runs(CALL));
+    ps.close(ALICE);
+  }
+
+  /** Restarts the endpoint with a short kept-result TTL. */
+  private void restartWithResultTtl(long ttlMs) throws Exception {
+    sql_.close();
+    server_.close();
+    FlightSqlConfig conf = new FlightSqlConfig();
+    conf.bindHost = "127.0.0.1";
+    conf.port = 0;
+    conf.authMethods = "none";
+    conf.loopbackHost = "127.0.0.1";
+    conf.loopbackPort = hs2_.port;
+    conf.loopbackSsl = false;
+    conf.loopbackDoAs = true;
+    conf.preparedResultTtlMs = ttlMs;
+    server_ = ImpalaFlightSqlServer.start(conf);
+    sql_ = ImpalaFlightSqlServerTest.clientFor(allocator_, server_);
+  }
+
+  private void awaitDiscarded(int closedOperations) throws Exception {
+    long deadline = System.currentTimeMillis() + 10_000;
+    while (hs2_.closedOperations.get() < closedOperations
+        && System.currentTimeMillis() < deadline) {
+      Thread.sleep(50);
+    }
+    assertEquals(closedOperations, hs2_.closedOperations.get());
+  }
+
+  /**
+   * The result of a prepared procedure discarded before its execution (TTL): the
+   * execution fails instead of running the batch a second time; executing it again
+   * after that error is a new call.
+   */
+  @Test
+  public void testExpiredProcedureResultIsNotRunAgain() throws Exception {
+    restartWithResultTtl(1000);
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(CALL, ALICE);
+    assertEquals(1, runs(CALL));
+    awaitDiscarded(1);
+    try {
+      ps.execute(ALICE);
+      fail("a discarded procedure result was executed");
+    } catch (FlightRuntimeException e) {
+      assertEquals(e.getMessage(), FlightStatusCode.NOT_FOUND, e.status().code());
+      assertTrue(e.getMessage(), e.getMessage().contains("It was not run again"));
+    }
+    assertEquals(1, runs(CALL));
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(ps.execute(ALICE)));
+    assertEquals(2, runs(CALL));
+    ps.close(ALICE);
+  }
+
+  /** As an update, a procedure whose result was discarded reports its prepare-time run. */
+  @Test
+  public void testExpiredProcedureUpdateIsNotRunAgain() throws Exception {
+    restartWithResultTtl(1000);
+    FlightSqlClient.PreparedStatement ps = sql_.prepare(CALL, ALICE);
+    awaitDiscarded(1);
+    ps.executeUpdate(ALICE);
+    assertEquals(1, runs(CALL));
+    ps.close(ALICE);
+  }
+
+  /**
+   * HS2 expires the session while the batch runs: the batch may have run (in part), so
+   * it fails and is not repeated on a new session.
+   */
+  @Test
+  public void testSessionExpiredWhileRunningIsNotRetried() {
+    String sql = "LPSQL CALL expiring()";
+    FakeHs2.Script script = hs2_.on(sql).schema(column("r", TTypeId.STRING_TYPE));
+    script.statusError = "Client session expired due to more than 1s of inactivity";
+    try {
+      sql_.execute(sql, ALICE);
+      fail("no error");
+    } catch (FlightRuntimeException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("not run again"));
+    }
+    assertEquals(1, runs(sql));
+  }
+
+  /**
+   * A query has no effect: when HS2 expires the session after it was started, it is
+   * repeated once on a new session, unlike a procedure batch.
+   */
+  @Test
+  public void testQueryRepeatedAfterSessionExpiry() throws Exception {
+    String sql = "select id, name from t";
+    FakeHs2.Script script = hs2_.on(sql)
+        .schema(column("id", TTypeId.INT_TYPE), column("name", TTypeId.STRING_TYPE))
+        .page(ints(1, 2), strings("a", "b"));
+    script.expiredMetadataCalls = 1;
+    assertEquals(Arrays.asList("1:a", "2:b"), rows(sql_.execute(sql, ALICE)));
+    assertEquals(2, runs(sql));
+    assertEquals(2, hs2_.opened.size());
+  }
+
   /** GetSchema must not run it: cancelling a procedure leaves part of its work done. */
   @Test
   public void testGetSchemaDoesNotRunTheProcedure() {

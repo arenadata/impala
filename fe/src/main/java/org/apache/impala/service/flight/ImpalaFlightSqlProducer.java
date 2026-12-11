@@ -405,6 +405,12 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
           long rows = session.closeOperation(op);
           sessions_.release(session);
           return StartedStatement.finished(EMPTY_SCHEMA, rows);
+        } catch (LoopbackSession.SessionExpiredException e) {
+          closeQuietly(session, op);
+          // a procedure or a statement without a result set may have run (in part); a
+          // query has no effect and is repeated on a new session (onSession)
+          if (procedure || !op.isHasResultSet()) throw ranBeforeExpiry(e);
+          throw e;
         } catch (LoopbackException | RuntimeException e) {
           closeQuietly(session, op);
           throw e;
@@ -437,14 +443,43 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       TOperationHandle op = session.execute(sql, options(state));
       try {
         session.waitForCompletion(op, cancelled);
+        long rows = session.closeOperation(op);
+        sessions_.release(session);
+        return rows;
+      } catch (LoopbackSession.SessionExpiredException e) {
+        closeQuietly(session, op);
+        throw ranBeforeExpiry(e);
       } catch (LoopbackException | RuntimeException e) {
         closeQuietly(session, op);
         throw e;
       }
-      long rows = session.closeOperation(op);
-      sessions_.release(session);
-      return rows;
     });
+  }
+
+  /**
+   * HS2 expired the session after it accepted the statement: the statement may have run
+   * (in part), so it is not repeated on a new session (onSession) but fails.
+   */
+  private static LoopbackException ranBeforeExpiry(
+      LoopbackSession.SessionExpiredException e) {
+    return new LoopbackException("The Impala session expired after the statement was "
+        + "started, it is not run again: " + e.getMessage(), true, e);
+  }
+
+  /**
+   * Closes a procedure batch that ran at prepare time but is executed as an update (its
+   * rows are not read); returns the rows it modified (-1: unknown).
+   */
+  private long finishUnread(StartedStatement s) {
+    if (s == null || s.session == null) return -1;
+    try {
+      return s.session.closeOperation(s.operation);
+    } catch (LoopbackException e) {
+      LOG.debug("Closing a Flight SQL procedure batch failed: {}", e.getMessage());
+      return -1;
+    } finally {
+      sessions_.release(s.session);
+    }
   }
 
   /** Cancels and closes an unused started statement and releases its session. */
@@ -703,7 +738,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   // first execution gets that result; other statements run only when executed (as in
   // Kyuubi). A procedure batch (LPSQL / T-SQL) is started at prepare time like a query:
   // its schema exists only once it has run, and without one the JDBC driver would take
-  // the update path and drop its rows. No parameters.
+  // the update path and drop its rows. As it has run by then, it is never run again in
+  // place of that run: not for an update, not after USE / SET, and not when its kept
+  // result was discarded (its first execution fails instead). No parameters.
 
   @Override
   public void createPreparedStatement(ActionCreatePreparedStatementRequest request,
@@ -767,8 +804,9 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     switch (PreparedRegistry.nextExecution(pending)) {
       case USE_CACHED: {
         ClientStates.State state = clientState(context);
-        if (state != null && state.version() != p.stateVersion) {
-          // USE / SET since the prepare: that result ran with the old state
+        if (!p.procedure && state != null && state.version() != p.stateVersion) {
+          // USE / SET since the prepare: that result ran with the old state (a procedure
+          // batch has run already: its result is taken, it is not run twice)
           discard(sessions_, pending.cached);
           started = start(p.owner, state, p.sql, context::isCancelled);
         } else {
@@ -782,6 +820,15 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
             + "({})", p.owner, now - pending.atMs, pending.kind);
         started = new StartedStatement(null, null, EMPTY_SCHEMA);
         break;
+      case RESULT_EXPIRED:
+        // running it again would repeat its changes
+        LOG.info("Flight SQL prepared procedure of {} not run again: it ran {} ms ago, "
+            + "its result was discarded", p.owner, now - pending.atMs);
+        throw CallStatus.NOT_FOUND.withDescription("The procedure batch ran when it was "
+            + "prepared, but its result was discarded before this execution (not "
+            + "executed in time, or no loopback session left). It was not run again; "
+            + "executing this statement again runs the batch a second time.")
+            .toRuntimeException();
       default:
         started = start(p.owner, clientState(context), p.sql, context::isCancelled);
     }
@@ -811,6 +858,12 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         if (pending.kind == PreparedRegistry.Pending.Kind.RAN_AT_PREPARE) {
           // it ran when it was prepared: report that run, do not run it twice
           rows = pending.updateCount;
+        } else if (p.procedure && pending.kind == PreparedRegistry.Pending.Kind.CACHED) {
+          // a procedure batch ran to its end when it was prepared: report that run
+          rows = finishUnread(pending.cached);
+        } else if (pending.kind == PreparedRegistry.Pending.Kind.EXPIRED) {
+          // it ran when it was prepared, only its unread result was discarded
+          rows = -1;
         } else {
           // a query sent through the update path: its prepare-time result is not needed
           discard(sessions_, pending.cached);

@@ -89,6 +89,16 @@ final class FakeHs2 implements AutoCloseable {
     String fetchError;
     /** Error of a statement that fails while running (GetOperationStatus). */
     String operationError;
+    /**
+     * Error status of GetOperationStatus itself, e.g. HS2 expired the session while the
+     * statement ran.
+     */
+    String statusError;
+    /**
+     * GetResultSetMetadata calls answered "session expired" (HS2 expired the session
+     * after the statement was started).
+     */
+    volatile int expiredMetadataCalls;
     Map<String, Long> dmlRows; // CloseImpalaOperation result for DML
     /** FetchResults calls answered STILL_EXECUTING before the first page. */
     int stillExecutingFetches;
@@ -319,6 +329,11 @@ final class FakeHs2 implements AutoCloseable {
       case "GetResultSetMetadata": {
         Operation op =
             operation(((TGetResultSetMetadataReq) args[0]).getOperationHandle());
+        if (op.script.expiredMetadataCalls > 0) {
+          op.script.expiredMetadataCalls--;
+          return new TGetResultSetMetadataResp(
+              error("Client session expired due to more than 1s of inactivity"));
+        }
         TGetResultSetMetadataResp resp = new TGetResultSetMetadataResp(ok());
         resp.setSchema(op.script.schema);
         return resp;
@@ -354,6 +369,9 @@ final class FakeHs2 implements AutoCloseable {
       case "GetOperationStatus": {
         Operation op =
             operation(((TGetOperationStatusReq) args[0]).getOperationHandle());
+        if (op != null && op.script.statusError != null) {
+          return new TGetOperationStatusResp(error(op.script.statusError));
+        }
         TGetOperationStatusResp resp = new TGetOperationStatusResp(ok());
         if (op != null && op.cancelled) {
           resp.setOperationState(TOperationState.CANCELED_STATE);
