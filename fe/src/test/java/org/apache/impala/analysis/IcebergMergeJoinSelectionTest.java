@@ -18,8 +18,16 @@
 package org.apache.impala.analysis;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 import org.junit.Test;
+
+import com.google.common.collect.ImmutableList;
 
 /**
  * Catalog-free coverage of the MERGE join choice. Planner tests that need the
@@ -44,5 +52,31 @@ public class IcebergMergeJoinSelectionTest {
         IcebergMergeImpl.chooseJoinOp(true, true, true));
     assertEquals(JoinOperator.FULL_OUTER_JOIN,
         IcebergMergeImpl.chooseJoinOp(true, true, false));
+  }
+
+  @Test
+  public void testCanSplitNotMatchedBySource() {
+    List<Expr> targetOnly = ImmutableList.<Expr>of(
+        new SlotRef(ImmutableList.of("tgt", "id")));
+    List<Expr> sourceCol = ImmutableList.<Expr>of(
+        new SlotRef(ImmutableList.of("src", "id")));
+    List<Expr> unqualified = ImmutableList.<Expr>of(new SlotRef(ImmutableList.of("id")));
+
+    assertTrue(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Collections.singletonList(targetOnly), "src"));
+    assertTrue(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Collections.singletonList(unqualified), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Collections.singletonList(sourceCol), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Collections.singletonList(Collections.emptyList()), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, false, Collections.singletonList(targetOnly), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        false, true, Collections.singletonList(targetOnly), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Collections.emptyList(), "src"));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Arrays.asList(targetOnly, Collections.emptyList()), "src"));
   }
 }

@@ -18,6 +18,10 @@
 #include "testutil/gtest-util.h"
 #include "util/in-list-filter.h"
 
+#include "exec/iceberg-file-bounds.h"
+
+#include <cstring>
+
 #include "runtime/date-value.h"
 #include "runtime/test-env.h"
 
@@ -257,4 +261,84 @@ TEST(InListFilterTest, TestChar) {
     EXPECT_FALSE(f->Find(ptr, col_type));
     f->Close();
   }
+}
+
+TEST(InListFilterTest, OverlapsRangeSkipsPagesOutsideTheKeySet) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* filter = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  int64_t keys[] = {10, 1000, 50000};
+  for (int64_t key : keys) filter->Insert(&key);
+
+  int64_t page_min = 0;
+  int64_t page_max = 9;
+  EXPECT_FALSE(filter->OverlapsRange(&page_min, &page_max, col_type));
+  page_min = 1000;
+  page_max = 1000;
+  EXPECT_TRUE(filter->OverlapsRange(&page_min, &page_max, col_type));
+  page_min = 20;
+  page_max = 30;
+  EXPECT_FALSE(filter->OverlapsRange(&page_min, &page_max, col_type));
+  page_min = 40000;
+  page_max = 60000;
+  EXPECT_TRUE(filter->OverlapsRange(&page_min, &page_max, col_type));
+}
+
+TEST(InListFilterTest, UnionMergesProducersAndDropsOverTheLimit) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* first = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t a = 1;
+  int64_t b = 2;
+  first->Insert(&a);
+  first->Insert(&b);
+  InListFilterPB accumulated;
+  InListFilter::ToProtobuf(first, &accumulated);
+
+  InListFilter* second = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t c = 3;
+  second->Insert(&c);
+  InListFilterPB incoming;
+  InListFilter::ToProtobuf(second, &incoming);
+  InListFilter::Union(&accumulated, incoming, col_type, 4, &obj_pool, &mem_tracker);
+  EXPECT_FALSE(accumulated.always_true());
+  EXPECT_EQ(3, accumulated.value_size());
+
+  InListFilter* third = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t d = 4;
+  int64_t e = 5;
+  third->Insert(&d);
+  third->Insert(&e);
+  InListFilterPB overflow;
+  InListFilter::ToProtobuf(third, &overflow);
+  InListFilter::Union(&accumulated, overflow, col_type, 4, &obj_pool, &mem_tracker);
+  EXPECT_TRUE(accumulated.always_true());
+}
+
+TEST(InListFilterTest, IcebergFileBoundsRejectKeysOutsideTheFile) {
+  uint8_t lower_bytes[8];
+  uint8_t upper_bytes[8];
+  int64_t lower = 100;
+  int64_t upper = 200;
+  memcpy(lower_bytes, &lower, 8);
+  memcpy(upper_bytes, &upper, 8);
+  alignas(16) uint8_t lower_slot[16];
+  alignas(16) uint8_t upper_slot[16];
+  ColumnType col_type(TYPE_BIGINT);
+  ASSERT_TRUE(DecodeIcebergBound(lower_bytes, 8, col_type, lower_slot));
+  ASSERT_TRUE(DecodeIcebergBound(upper_bytes, 8, col_type, upper_slot));
+
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  InListFilter* inside = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t key = 150;
+  inside->Insert(&key);
+  EXPECT_TRUE(IcebergBoundsOverlapInList(inside, col_type, lower_slot, upper_slot));
+
+  InListFilter* outside = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t far = 1000;
+  outside->Insert(&far);
+  EXPECT_FALSE(IcebergBoundsOverlapInList(outside, col_type, lower_slot, upper_slot));
 }

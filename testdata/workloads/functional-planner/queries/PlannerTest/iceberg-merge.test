@@ -1069,6 +1069,65 @@ when not matched by source then update set s = 'gone'
 |
 00:SCAN HDFS [functional_parquet.iceberg_v2_no_deletes target]
 ====
+# NOT MATCHED BY SOURCE with a target-only predicate is a UNION ALL of a filtered
+# upsert and a left anti join. There is no EXCHANGE between the upsert join and MERGE.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched then insert values(source.id, source.user)
+when not matched by source and target.i % 100000 = 7 then delete
+---- DISTRIBUTEDPLAN
+04:MERGE
+|
+03:UNION
+|
+|--02:HASH JOIN [LEFT ANTI JOIN]
+|  hash predicates: target.i = source.id
+|
+01:HASH JOIN [RIGHT OUTER JOIN, PARTITIONED]
+|  hash predicates: target.i = source.id
+|  runtime filters: RF000 <- source.id
+====
+# A NOT MATCHED BY SOURCE case with no predicate is not split. With no insert
+# the join stays LEFT OUTER.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched by source then delete
+---- DISTRIBUTEDPLAN
+02:HASH JOIN [LEFT OUTER JOIN]
+|  hash predicates: target.i = source.id
+====
+# A NOT MATCHED BY SOURCE predicate on the source is not split. With an insert
+# the join stays FULL OUTER.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched then insert values(source.id, source.user)
+when not matched by source and source.id > 0 then delete
+---- DISTRIBUTEDPLAN
+02:HASH JOIN [FULL OUTER JOIN]
+|  hash predicates: target.i = source.id
+====
+# Option off keeps the full outer join even when the predicate is target-only.
+# To be verified on a minicluster.
+merge into functional_parquet.iceberg_v2_no_deletes target
+using functional_parquet.iceberg_partitioned source
+on target.i = source.id
+when matched then update set s = source.action
+when not matched by source and target.i % 100000 = 7 then delete
+---- QUERYOPTIONS
+iceberg_merge_optimize_join=false
+---- DISTRIBUTEDPLAN
+02:HASH JOIN [FULL OUTER JOIN]
+|  hash predicates: target.i = source.id
+====
 # Option off keeps the FULL OUTER JOIN.
 # To be verified on a minicluster.
 merge into functional_parquet.iceberg_v2_no_deletes target

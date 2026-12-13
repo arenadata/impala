@@ -40,9 +40,11 @@ import org.apache.impala.planner.PlanNode;
 import org.apache.impala.planner.PlannerContext;
 import org.apache.impala.planner.TableSink;
 import org.apache.impala.service.BackendConfig;
+import org.apache.impala.thrift.TMergeMatchType;
 import org.apache.impala.thrift.TSortingOrder;
 import org.apache.impala.util.IcebergUtil;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -75,7 +77,12 @@ public class IcebergMergeImpl implements MergeImpl {
   private final Expr on_;
   private FeIcebergTable icebergTable_;
   private IcebergPositionDeleteTable icebergPositionalDeleteTable_;
-  private SelectStmt queryStmt_;
+  private QueryStmt queryStmt_;
+  // True when NOT MATCHED BY SOURCE is planned as its own anti-join leg.
+  private boolean splitPlan_;
+  // Identity copies that pad a UNION tuple out to the full select list.
+  private List<Expr> materializePrefixExprs_ = Collections.emptyList();
+  private List<Expr> materializeSuffixExprs_ = Collections.emptyList();
   private int deleteTableId_;
   private final FeTable table_;
   private TupleDescriptor mergeActionTuple_;
@@ -103,12 +110,13 @@ public class IcebergMergeImpl implements MergeImpl {
 
   @Override
   public void analyze(Analyzer analyzer) throws AnalysisException {
-    if (queryStmt_ != null ) {
-      Preconditions.checkState(queryStmt_.fromClause_.size() == 2);
+    if (queryStmt_ != null && !splitPlan_) {
+      SelectStmt select = (SelectStmt) queryStmt_;
+      Preconditions.checkState(select.fromClause_.size() == 2);
       sourceTableRef_ = analyzer.resolveTableRef(sourceTableRef_);
       targetTableRef_ = analyzer.resolveTableRef(targetTableRef_);
-      queryStmt_.fromClause_.set(0, targetTableRef_);
-      queryStmt_.fromClause_.set(1, sourceTableRef_);
+      select.fromClause_.set(0, targetTableRef_);
+      select.fromClause_.set(1, sourceTableRef_);
     }
     setJoinParams(analyzer);
     targetTableRef_.analyze(analyzer);
@@ -143,7 +151,15 @@ public class IcebergMergeImpl implements MergeImpl {
     }
     sourceTableRef_.analyze(analyzer);
 
-    queryStmt_ = prepareQuery();
+    if (canSplit(analyzer)) {
+      queryStmt_ = prepareSplitQuery(analyzer);
+      splitPlan_ = true;
+    } else {
+      queryStmt_ = prepareQuery();
+      splitPlan_ = false;
+      materializePrefixExprs_ = Collections.emptyList();
+      materializeSuffixExprs_ = Collections.emptyList();
+    }
     queryStmt_.analyze(analyzer);
 
     targetTupleId_ = targetTableRef_.getId();
@@ -172,8 +188,9 @@ public class IcebergMergeImpl implements MergeImpl {
    * Only MATCHED cases: INNER JOIN. NOT MATCHED BY TARGET without NOT MATCHED BY
    * SOURCE: RIGHT OUTER JOIN, which lets runtime filters prune the target scan.
    * NOT MATCHED BY SOURCE without NOT MATCHED BY TARGET: LEFT OUTER JOIN, which lets
-   * the source be broadcast. Both: FULL OUTER JOIN. ICEBERG_MERGE_OPTIMIZE_JOIN=false
-   * falls back to INNER or FULL OUTER JOIN.
+   * the source be broadcast. Both unmatched shapes, or the option off: FULL OUTER JOIN.
+   * A statement that also has NOT MATCHED BY SOURCE with a target-only predicate is
+   * not planned here; canSplit() sends it through a UNION ALL instead.
    */
   static JoinOperator chooseJoinOp(boolean byTarget, boolean bySource, boolean optimize) {
     if (!byTarget && !bySource) return JoinOperator.INNER_JOIN;
@@ -216,6 +233,10 @@ public class IcebergMergeImpl implements MergeImpl {
         Expr.substituteList(targetPartitionMetaExpressions_, smap, analyzer, true);
     targetPositionMetaExpressions_ =
         Expr.substituteList(targetPositionMetaExpressions_, smap, analyzer, true);
+    materializePrefixExprs_ =
+        Expr.substituteList(materializePrefixExprs_, smap, analyzer, true);
+    materializeSuffixExprs_ =
+        Expr.substituteList(materializeSuffixExprs_, smap, analyzer, true);
     mergeActionExpression_ = mergeActionExpression_.substitute(smap, analyzer, true);
     targetPartitionExpressions_ =
         Expr.substituteList(targetPartitionExpressions_, smap, analyzer, true);
@@ -256,6 +277,7 @@ public class IcebergMergeImpl implements MergeImpl {
     List<Expr> partitionMetaExprs = Expr.cloneList(targetPartitionMetaExpressions_);
     IcebergMergeNode mergeNode = new IcebergMergeNode(ctx.getNextNodeId(), child,
         copyOfCases, rowPresentExpression_.clone(), positionMetaExprs, partitionMetaExprs,
+        Expr.cloneList(materializePrefixExprs_), Expr.cloneList(materializeSuffixExprs_),
         mergeActionTuple_, targetTupleId_);
     mergeNode.init(analyzer);
     return mergeNode;
@@ -264,10 +286,15 @@ public class IcebergMergeImpl implements MergeImpl {
   @Override
   public void reset() {
     queryStmt_.reset();
-    // TableRef resets are replacing references instead of resetting the object state
-    targetTableRef_ = queryStmt_.fromClause_.get(0);
-    sourceTableRef_ = queryStmt_.fromClause_.get(1);
+    // TableRef resets replace the objects. The upsert leg holds them when split.
+    SelectStmt select = splitPlan_
+        ? (SelectStmt) ((UnionStmt) queryStmt_).getOperands().get(0).getQueryStmt()
+        : (SelectStmt) queryStmt_;
+    targetTableRef_ = select.getTableRefs().get(0);
+    sourceTableRef_ = select.getTableRefs().get(1);
     targetPartitionExpressions_.clear();
+    materializePrefixExprs_ = Collections.emptyList();
+    materializeSuffixExprs_ = Collections.emptyList();
   }
 
   @Override
@@ -400,6 +427,223 @@ public class IcebergMergeImpl implements MergeImpl {
     return new CastExpr(new TypeDef(Type.TINYINT),
         new ArithmeticExpr(
             ArithmeticExpr.Operator.ADD, targetPresentAsTinyInt, sourcePresentShifted));
+  }
+
+  /**
+   * Split when the option is on, some case is not NOT MATCHED BY SOURCE, and every
+   * NOT MATCHED BY SOURCE case has a predicate that does not mention the source.
+   * A missing predicate, or one that uses the source, would scan the target twice
+   * without a filter, so the single full or left outer join stays.
+   */
+  static boolean canSplitNotMatchedBySource(boolean optimize, boolean hasOtherCase,
+      List<List<Expr>> notMatchedBySourceFilters, String sourceAlias) {
+    if (!optimize || !hasOtherCase || notMatchedBySourceFilters.isEmpty()) return false;
+    for (List<Expr> filters : notMatchedBySourceFilters) {
+      if (filters == null || filters.isEmpty()) return false;
+      for (Expr filter : filters) {
+        if (filter == null || referencesAlias(filter, sourceAlias)) return false;
+      }
+    }
+    return true;
+  }
+
+  private boolean canSplit(Analyzer analyzer) {
+    boolean hasOther = mergeStmt_.hasNotMatchedByTargetCase()
+        || mergeStmt_.getCases().stream().anyMatch(
+            c -> c.matchType() == TMergeMatchType.MATCHED);
+    List<List<Expr>> filters = new ArrayList<>();
+    for (MergeCase mergeCase : mergeStmt_.getCases()) {
+      if (mergeCase.matchType() != TMergeMatchType.NOT_MATCHED_BY_SOURCE) continue;
+      filters.add(mergeCase.getFilterExprs());
+    }
+    if (!canSplitNotMatchedBySource(
+        analyzer.getQueryOptions().isIceberg_merge_optimize_join(), hasOther, filters,
+        sourceTableRef_.getUniqueAlias())) {
+      return false;
+    }
+    List<String> path = sourceTableRef_.getPath();
+    if (path != null && !path.isEmpty()) {
+      String tableName = path.get(path.size() - 1);
+      if (!tableName.equalsIgnoreCase(sourceTableRef_.getUniqueAlias())) {
+        for (List<Expr> group : filters) {
+          for (Expr filter : group) {
+            if (referencesAlias(filter, tableName)) return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * UNION ALL of an upsert leg (INNER, or RIGHT OUTER when rows are inserted) and a
+   * delete leg (target LEFT ANTI JOIN source). The anti join's WHERE is the OR of the
+   * NOT MATCHED BY SOURCE predicates, so it is pushed into the target scan.
+   * The upsert select is analyzed on this analyzer before the union is, so its slots
+   * are the ones the merge cases bind to.
+   */
+  private UnionStmt prepareSplitQuery(Analyzer analyzer) throws AnalysisException {
+    sourceTableRef_.setJoinOp(mergeStmt_.hasNotMatchedByTargetCase()
+        ? JoinOperator.RIGHT_OUTER_JOIN : JoinOperator.INNER_JOIN);
+    // Clone before the upsert leg analyzes on_, so the delete leg rebinds the ON
+    // clause against its own tables.
+    Expr deleteOn = on_.clone();
+    SelectStmt upsert = buildLeg(targetTableRef_, sourceTableRef_,
+        createRowPresentExpression(targetTableRef_, sourceTableRef_),
+        Collections.singletonList(SelectListItem.createStarItem(
+            Collections.singletonList(sourceTableRef_.getUniqueAlias()))),
+        null, true);
+    upsert.analyze(analyzer);
+
+    TableRef deleteTarget = targetTableRef_.clone();
+    deleteTarget.reset();
+    TableRef deleteSource = sourceTableRef_.clone();
+    deleteSource.reset();
+    deleteSource.setJoinOp(JoinOperator.LEFT_ANTI_JOIN);
+    deleteSource.setOnClause(deleteOn);
+    deleteSource.setLeftTblRef(deleteTarget);
+
+    int numTarget = icebergTable_.getColumns().size();
+    int numPartition = icebergTable_.isPartitioned() ? 2 : 0;
+    int sourceStart = 1 + numTarget + 2 + numPartition;
+    List<Expr> upsertExprs = upsert.getResultExprs();
+    Preconditions.checkState(upsertExprs.size() > sourceStart);
+    List<SelectListItem> sourceNulls = new ArrayList<>();
+    for (int i = sourceStart; i < upsertExprs.size(); ++i) {
+      sourceNulls.add(new SelectListItem(
+          new CastExpr(new TypeDef(upsertExprs.get(i).getType()), new NullLiteral()),
+          null));
+    }
+    Expr rowPresent = new CastExpr(new TypeDef(Type.TINYINT), NumericLiteral.create(2));
+    SelectStmt deleteLeg = buildLeg(deleteTarget, deleteSource, rowPresent, sourceNulls,
+        orOfNotMatchedBySource(), false);
+
+    List<SetOperationStmt.SetOperand> operands = new ArrayList<>();
+    operands.add(new SetOperationStmt.SetOperand(upsert, null, null));
+    operands.add(new SetOperationStmt.SetOperand(deleteLeg,
+        SetOperationStmt.SetOperator.UNION, SetOperationStmt.Qualifier.ALL));
+    return new UnionStmt(operands, null, null);
+  }
+
+  @Override
+  public void rebindSplitExprs(Analyzer analyzer) throws AnalysisException {
+    if (!splitPlan_) return;
+    UnionStmt union = (UnionStmt) queryStmt_;
+    List<Expr> outer = union.getResultExprs();
+    SelectStmt upsert =
+        (SelectStmt) union.getOperands().get(0).getQueryStmt();
+    List<Expr> inner = upsert.getResultExprs();
+    Preconditions.checkState(outer.size() == inner.size());
+
+    ExprSubstitutionMap smap = new ExprSubstitutionMap();
+    for (int i = 0; i < inner.size(); ++i) {
+      SlotRef slot = inner.get(i).unwrapSlotRef(false);
+      if (slot == null) continue;
+      smap.put(slot, outer.get(i));
+    }
+    for (MergeCase mergeCase : mergeStmt_.getCases()) {
+      mergeCase.substituteResultExprs(smap, analyzer);
+    }
+
+    int numTarget = icebergTable_.getColumns().size();
+    int numPartition = icebergTable_.isPartitioned() ? 2 : 0;
+    int posStart = 1 + numTarget;
+    int partStart = posStart + 2;
+    int sourceStart = partStart + numPartition;
+    rowPresentExpression_ = outer.get(0);
+    targetExpressions_ = new ArrayList<>(outer.subList(1, posStart));
+    targetPositionMetaExpressions_ = new ArrayList<>(outer.subList(posStart, partStart));
+    targetPartitionMetaExpressions_ = numPartition == 0 ? Collections.emptyList()
+        : new ArrayList<>(outer.subList(partStart, sourceStart));
+    materializePrefixExprs_ = Collections.singletonList(outer.get(0));
+    materializeSuffixExprs_ = new ArrayList<>(outer.subList(sourceStart, outer.size()));
+    targetTupleId_ = union.getTupleId();
+
+    targetPartitionExpressions_.clear();
+    IcebergUtil.populatePartitionExprs(analyzer, null, table_.getColumns(),
+        getResultExprs(), icebergTable_, targetPartitionExpressions_, null);
+    targetSorting_ = getSorting();
+  }
+
+  private Expr orOfNotMatchedBySource() {
+    Expr result = null;
+    for (MergeCase mergeCase : mergeStmt_.getCases()) {
+      if (mergeCase.matchType() != TMergeMatchType.NOT_MATCHED_BY_SOURCE) continue;
+      Expr pred = null;
+      for (Expr filter : mergeCase.getFilterExprs()) {
+        Expr cloned = filter.clone();
+        pred = pred == null ? cloned
+            : new CompoundPredicate(CompoundPredicate.Operator.AND, pred, cloned);
+      }
+      result = result == null ? pred
+          : new CompoundPredicate(CompoundPredicate.Operator.OR, result, pred);
+    }
+    return result;
+  }
+
+  private static boolean referencesAlias(Expr expr, String alias) {
+    if (expr instanceof SlotRef) {
+      List<String> path = ((SlotRef) expr).getRawPath();
+      // Already-bound slots, or a qualified source reference, block the split.
+      if (path == null || path.isEmpty()) return true;
+      if (path.size() >= 2 && path.get(path.size() - 2).equalsIgnoreCase(alias)) {
+        return true;
+      }
+      return false;
+    }
+    for (Expr child : expr.getChildren()) {
+      if (referencesAlias(child, alias)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * @param recordExprs when true, the leg's expressions become the merge expressions.
+   * The delete leg passes false so it does not replace the upsert leg's expressions.
+   */
+  private SelectStmt buildLeg(TableRef target, TableRef source, Expr rowPresent,
+      List<SelectListItem> sourceItems, Expr where, boolean recordExprs) {
+    List<SelectListItem> selectListItems = Lists.newArrayList();
+    SelectList selectList = new SelectList(selectListItems);
+    selectList.setPlanHints(Collections.singletonList(new PlanHint("straight_join")));
+    // A reset clone has no resolved table yet. The columns are the target's.
+    FeTable columnTable = target.isAnalyzed() ? target.getTable() : icebergTable_;
+    List<Expr> targetSlotRefs = columnTable.getColumns().stream()
+        .map(column -> new SlotRef(ImmutableList.of(target.getUniqueAlias(),
+            column.getName())))
+        .collect(Collectors.toList());
+    List<Expr> partitionMetaExpressions = Collections.emptyList();
+    if (icebergTable_.isPartitioned()) {
+      partitionMetaExpressions = ImmutableList.of(
+          new SlotRef(ImmutableList.of(target.getUniqueAlias(),
+              VirtualColumn.PARTITION_SPEC_ID.getName())),
+          new SlotRef(ImmutableList.of(target.getUniqueAlias(),
+              VirtualColumn.ICEBERG_PARTITION_SERIALIZED.getName())));
+    }
+    List<Expr> positionMetaExpressions = ImmutableList.of(
+        new SlotRef(ImmutableList.of(target.getUniqueAlias(),
+            VirtualColumn.INPUT_FILE_NAME.getName())),
+        new SlotRef(ImmutableList.of(target.getUniqueAlias(),
+            VirtualColumn.FILE_POSITION.getName())));
+
+    selectListItems.add(new SelectListItem(rowPresent, ROW_PRESENT));
+    selectListItems.addAll(targetSlotRefs.stream()
+        .map(expr -> new SelectListItem(expr, null)).collect(Collectors.toList()));
+    selectListItems.addAll(positionMetaExpressions.stream()
+        .map(expr -> new SelectListItem(expr, null)).collect(Collectors.toList()));
+    selectListItems.addAll(partitionMetaExpressions.stream()
+        .map(expr -> new SelectListItem(expr, null)).collect(Collectors.toList()));
+    selectListItems.addAll(sourceItems);
+
+    if (recordExprs) {
+      rowPresentExpression_ = rowPresent;
+      targetPartitionMetaExpressions_ = partitionMetaExpressions;
+      targetPositionMetaExpressions_ = positionMetaExpressions;
+      targetExpressions_ = targetSlotRefs;
+    }
+    return new SelectStmt(selectList,
+        new FromClause(Lists.newArrayList(target, source)), where, null, null, null,
+        null);
   }
 
   private MergeSorting getSorting() throws AnalysisException {

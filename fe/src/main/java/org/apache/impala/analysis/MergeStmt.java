@@ -93,6 +93,7 @@ public class MergeStmt extends DmlStatementBase {
       mergeCase.setParent(this);
       mergeCase.analyze(analyzer);
     }
+    impl_.rebindSplitExprs(analyzer);
   }
 
   @Override

@@ -51,6 +51,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -102,6 +103,8 @@ import org.apache.impala.common.FileSystemUtil;
 import org.apache.impala.common.ImpalaRuntimeException;
 import org.apache.impala.common.Pair;
 import org.apache.impala.fb.FbFileMetadata;
+import org.apache.impala.analysis.AlterTableSortByStmt;
+import org.apache.impala.fb.FbIcebergColumnStats;
 import org.apache.impala.fb.FbIcebergDataFile;
 import org.apache.impala.fb.FbIcebergDataFileFormat;
 import org.apache.impala.fb.FbIcebergMetadata;
@@ -1069,6 +1072,7 @@ public class IcebergUtil {
       eqFieldIdsOffset = FbIcebergMetadata.createEqualityFieldIdsVector(fbb,
           eqFieldIds.stream().mapToInt(i -> i).sorted().toArray());
     }
+    int columnBoundsOffset = createColumnBounds(feTbl, fbb, cf);
     FbIcebergMetadata.startFbIcebergMetadata(fbb);
     byte fileFormat = -1;
     if (cf.format() == FileFormat.PARQUET) fileFormat = FbIcebergDataFileFormat.PARQUET;
@@ -1097,8 +1101,79 @@ public class IcebergUtil {
     if (eqFieldIdsOffset != -1) {
       FbIcebergMetadata.addEqualityFieldIds(fbb, eqFieldIdsOffset);
     }
+    if (columnBoundsOffset != -1) {
+      FbIcebergMetadata.addColumnBounds(fbb, columnBoundsOffset);
+    }
 
     return FbIcebergMetadata.endFbIcebergMetadata(fbb);
+  }
+
+  /**
+   * Bounds for the leading sort column and the identifier fields only. A spread
+   * runtime filter can then drop a file before its footer is opened.
+   */
+  private static int createColumnBounds(FeIcebergTable feTbl, FlatBufferBuilder fbb,
+      ContentFile<?> cf) {
+    Set<Integer> fieldIds = boundFieldIds(feTbl);
+    if (fieldIds.isEmpty()) return -1;
+    Map<Integer, ByteBuffer> lower = cf.lowerBounds();
+    Map<Integer, ByteBuffer> upper = cf.upperBounds();
+    if (lower == null || upper == null || lower.isEmpty() || upper.isEmpty()) return -1;
+    List<Integer> offsets = new ArrayList<>();
+    for (int fieldId : fieldIds) {
+      ByteBuffer lo = lower.get(fieldId);
+      ByteBuffer hi = upper.get(fieldId);
+      if (lo == null || hi == null) continue;
+      byte[] loBytes = copyBytes(lo);
+      byte[] hiBytes = copyBytes(hi);
+      if (loBytes.length == 0 || hiBytes.length == 0) continue;
+      offsets.add(createColumnBound(fbb, fieldId, loBytes, hiBytes));
+    }
+    if (offsets.isEmpty()) return -1;
+    return FbIcebergMetadata.createColumnBoundsVector(fbb,
+        offsets.stream().mapToInt(Integer::intValue).toArray());
+  }
+
+  private static Set<Integer> boundFieldIds(FeIcebergTable feTbl) {
+    Set<Integer> ids = new HashSet<>();
+    org.apache.iceberg.Table table = feTbl.getIcebergApiTable();
+    SortOrder order = table.sortOrder();
+    if (order != null && order.isSorted()) {
+      ids.add(order.fields().get(0).sourceId());
+    }
+    Map<String, String> params = feTbl.getMetaStoreTable() == null
+        ? null : feTbl.getMetaStoreTable().getParameters();
+    if (params != null) {
+      String sortCols = params.get(AlterTableSortByStmt.TBL_PROP_SORT_COLUMNS);
+      if (sortCols != null && !sortCols.isEmpty()) {
+        String first = sortCols.split(",")[0].trim();
+        if (!first.isEmpty()) {
+          Types.NestedField field = table.schema().findField(first);
+          if (field != null) ids.add(field.fieldId());
+        }
+      }
+    }
+    ids.addAll(table.schema().identifierFieldIds());
+    return ids;
+  }
+
+  private static int createColumnBound(FlatBufferBuilder fbb, int fieldId,
+      byte[] lower, byte[] upper) {
+    int lowerOffset = FbIcebergColumnStats.createLowerBoundVector(fbb, lower);
+    int upperOffset = FbIcebergColumnStats.createUpperBoundVector(fbb, upper);
+    FbIcebergColumnStats.startFbIcebergColumnStats(fbb);
+    FbIcebergColumnStats.addFieldId(fbb, fieldId);
+    FbIcebergColumnStats.addLowerBound(fbb, lowerOffset);
+    FbIcebergColumnStats.addUpperBound(fbb, upperOffset);
+    return FbIcebergColumnStats.endFbIcebergColumnStats(fbb);
+  }
+
+  private static byte[] copyBytes(ByteBuffer buf) {
+    ByteBuffer dup = buf.duplicate();
+    if (!dup.hasRemaining() && dup.limit() > 0) dup.rewind();
+    byte[] out = new byte[dup.remaining()];
+    dup.get(out);
+    return out;
   }
 
   private static int createPartitionKeys(FeIcebergTable feTbl, FlatBufferBuilder fbb,

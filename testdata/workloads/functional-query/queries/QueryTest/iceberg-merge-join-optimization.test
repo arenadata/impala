@@ -38,3 +38,42 @@ merge into tgt_dup t using src_dup s on t.id = s.id
 ---- CATCH
 Duplicate row found
 ====
+---- QUERY
+# The split plan and the single full outer join must leave the same rows.
+create table tgt_split (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_plain (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_split values (1, 'a'), (2, 'b'), (7, 'keep'), (8, 'drop');
+insert into tgt_plain select * from tgt_split;
+create table src_split as select 1 id, 'x' v union all select 20, 'new';
+set iceberg_merge_optimize_join=true;
+merge into tgt_split t using src_split s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id % 2 = 0 then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_plain t using src_split s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id % 2 = 0 then delete;
+select count(*) from tgt_split a full outer join tgt_plain b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# Duplicate source keys must still be rejected when NOT MATCHED BY SOURCE is split out.
+create table tgt_split_dup (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_split_dup values (1, 'a'), (2, 'b');
+create table src_split_dup as select 1 id, 'x' v union all select 1, 'y';
+set iceberg_merge_optimize_join=true;
+merge into tgt_split_dup t using src_split_dup s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched by source and t.id = 2 then delete;
+---- CATCH
+Duplicate row found
+====

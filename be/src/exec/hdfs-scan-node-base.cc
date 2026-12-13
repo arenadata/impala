@@ -17,6 +17,11 @@
 
 #include "exec/hdfs-scan-node-base.h"
 
+#include "exec/iceberg-file-bounds.h"
+#include "gen-cpp/IcebergObjects_generated.h"
+
+#include <cstring>
+
 #include "exec/base-sequence-scanner.h"
 #include "exec/hdfs-columnar-scanner.h"
 #include "exec/hdfs-scan-node-mt.h"
@@ -778,8 +783,11 @@ bool HdfsScanNodeBase::FilePassesFilterPredicates(RuntimeState* state, HdfsFileD
   ScanRangeMetadata* metadata =
       static_cast<ScanRangeMetadata*>(file->splits[0]->meta_data());
   if (hdfs_table_->IsIcebergTable()) {
-    return IcebergPartitionPassesFilters(
-        metadata->partition_id, FilterStats::FILES_KEY, filter_ctxs, file, state);
+    if (!IcebergPartitionPassesFilters(
+            metadata->partition_id, FilterStats::FILES_KEY, filter_ctxs, file, state)) {
+      return false;
+    }
+    return IcebergFileBoundsPassFilters(file, filter_ctxs);
   } else {
     return PartitionPassesFilters(metadata->partition_id, FilterStats::FILES_KEY,
         filter_ctxs);
@@ -1069,6 +1077,83 @@ bool HdfsScanNodeBase::IcebergPartitionPassesFilters(int64_t partition_id,
     if (!passed_filter) return false;
   }
   iceberg_partition_filtering_pool_->FreeAll();
+  return true;
+}
+
+bool HdfsScanNodeBase::IcebergFileBoundsPassFilters(HdfsFileDesc* file,
+    const vector<FilterContext>& filter_ctxs) {
+  using namespace org::apache::impala::fb;
+  if (file == nullptr || file->file_metadata == nullptr) return true;
+  const FbIcebergMetadata* ice = file->file_metadata->iceberg_metadata();
+  if (ice == nullptr || ice->column_bounds() == nullptr) return true;
+
+  for (const FilterContext& ctx : filter_ctxs) {
+    const RuntimeFilter* filter = ctx.filter;
+    if (filter == nullptr || !filter->HasFilter()) continue;
+    if (filter->IsBoundByPartitionColumn(id())) continue;
+    if (!filter->is_min_max_filter() && !filter->is_in_list_filter()) continue;
+    if (filter->AlwaysTrue()) continue;
+
+    const TRuntimeFilterDesc& desc = filter->filter_desc();
+    const TRuntimeFilterTargetDesc* target = nullptr;
+    for (const TRuntimeFilterTargetDesc& candidate : desc.targets) {
+      if (candidate.node_id == id()) {
+        target = &candidate;
+        break;
+      }
+    }
+    if (target == nullptr || target->target_expr_slotids.size() != 1) continue;
+    if (target->target_expr.nodes.size() != 1
+        || !target->target_expr.nodes[0].__isset.slot_ref) {
+      continue;
+    }
+    const TSlotId sid = target->target_expr_slotids[0];
+    const SlotDescriptor* slot = nullptr;
+    for (const SlotDescriptor* candidate : tuple_desc()->slots()) {
+      if (candidate->id() == sid) {
+        slot = candidate;
+        break;
+      }
+    }
+    if (slot == nullptr || slot->col_path().size() != 1) continue;
+    const int field_id = hdfs_table_->col_descs()[slot->col_path().front()].field_id();
+    if (field_id < 0) continue;
+
+    const FbIcebergColumnStats* stats = nullptr;
+    for (int i = 0; i < ice->column_bounds()->size(); ++i) {
+      const FbIcebergColumnStats* candidate = ice->column_bounds()->Get(i);
+      if (candidate != nullptr && candidate->field_id() == field_id) {
+        stats = candidate;
+        break;
+      }
+    }
+    if (stats == nullptr || stats->lower_bound() == nullptr
+        || stats->upper_bound() == nullptr) {
+      continue;
+    }
+
+    alignas(16) uint8_t lower_buf[32];
+    alignas(16) uint8_t upper_buf[32];
+    memset(lower_buf, 0, sizeof(lower_buf));
+    memset(upper_buf, 0, sizeof(upper_buf));
+    if (!DecodeIcebergBound(stats->lower_bound()->data(), stats->lower_bound()->size(),
+            slot->type(), lower_buf)
+        || !DecodeIcebergBound(stats->upper_bound()->data(), stats->upper_bound()->size(),
+            slot->type(), upper_buf)) {
+      continue;
+    }
+
+    bool overlaps = true;
+    if (filter->is_min_max_filter()) {
+      overlaps = IcebergBoundsOverlapMinMax(
+          filter->get_min_max(), slot->type(), lower_buf, upper_buf);
+    } else {
+      overlaps = IcebergBoundsOverlapInList(
+          filter->get_in_list_filter(), slot->type(), lower_buf, upper_buf);
+    }
+    ctx.stats->IncrCounters(FilterStats::FILES_KEY, 1, 1, !overlaps);
+    if (!overlaps) return false;
+  }
   return true;
 }
 
