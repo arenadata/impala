@@ -91,6 +91,10 @@ class InListFilter {
   /// contains all elements, i.e. always true.
   static void ToProtobuf(const InListFilter* filter, InListFilterPB* protobuf);
 
+  /// Unions another local producer's values into this filter. The filter becomes
+  /// always-true when the combined list exceeds the entry limit.
+  virtual void Or(const InListFilter& other) = 0;
+
   /// Unions 'incoming' into 'accumulated'. Sets always_true when the combined list
   /// exceeds 'entry_limit'. 'accumulated' may be empty on the first update.
   static void Union(InListFilterPB* accumulated, const InListFilterPB& incoming,
@@ -166,6 +170,24 @@ class InListFilterImpl : public InListFilter {
   void ToProtobuf(InListFilterPB* protobuf) const override;
   void ToOrcLiteralList(std::vector<orc::Literal>* in_list) override {
     for (auto v : values_) in_list->emplace_back(static_cast<int64_t>(v));
+  }
+
+  void Or(const InListFilter& other) override {
+    if (AlwaysTrue()) return;
+    if (other.AlwaysTrue()) {
+      SetAlwaysTrue();
+      return;
+    }
+    if (other.ContainsNull()) Insert(nullptr);
+    const auto* src = dynamic_cast<const InListFilterImpl<T, SLOT_TYPE>*>(&other);
+    if (src == nullptr) {
+      SetAlwaysTrue();
+      return;
+    }
+    for (const T& value : src->values_) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
   }
 
   inline void Reset() {
@@ -249,6 +271,30 @@ class InListFilterImpl<StringValue, SLOT_TYPE> : public InListFilter {
 
   void ToProtobuf(InListFilterPB* protobuf) const override;
   void ToOrcLiteralList(std::vector<orc::Literal>* in_list) override;
+
+  void Or(const InListFilter& other) override {
+    if (AlwaysTrue()) return;
+    if (other.AlwaysTrue()) {
+      SetAlwaysTrue();
+      return;
+    }
+    if (other.ContainsNull()) Insert(nullptr);
+    const auto* src =
+        dynamic_cast<const InListFilterImpl<StringValue, SLOT_TYPE>*>(&other);
+    if (src == nullptr) {
+      SetAlwaysTrue();
+      return;
+    }
+    for (const StringValue& value : src->values_.values) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
+    for (const StringValue& value : src->newly_inserted_values_.values) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
+    MaterializeValues();
+  }
 
   inline void Reset() {
     always_true_ = true;

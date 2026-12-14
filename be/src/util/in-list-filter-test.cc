@@ -285,6 +285,32 @@ TEST(InListFilterTest, OverlapsRangeSkipsPagesOutsideTheKeySet) {
   EXPECT_TRUE(filter->OverlapsRange(&page_min, &page_max, col_type));
 }
 
+TEST(InListFilterTest, OrMergesLocalProducersAndDropsOverTheLimit) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* left = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t a = 1;
+  int64_t b = 2;
+  left->Insert(&a);
+  left->Insert(&b);
+  InListFilter* right = InListFilter::Create(col_type, 4, &obj_pool, &mem_tracker);
+  int64_t c = 3;
+  right->Insert(&c);
+  left->Or(*right);
+  EXPECT_FALSE(left->AlwaysTrue());
+  EXPECT_TRUE(left->Find(&a, col_type));
+  EXPECT_TRUE(left->Find(&c, col_type));
+
+  InListFilter* full = InListFilter::Create(col_type, 2, &obj_pool, &mem_tracker);
+  full->Insert(&a);
+  full->Insert(&b);
+  InListFilter* extra = InListFilter::Create(col_type, 2, &obj_pool, &mem_tracker);
+  extra->Insert(&c);
+  full->Or(*extra);
+  EXPECT_TRUE(full->AlwaysTrue());
+}
+
 TEST(InListFilterTest, UnionMergesProducersAndDropsOverTheLimit) {
   MemTracker mem_tracker;
   ObjectPool obj_pool;

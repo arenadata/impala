@@ -795,6 +795,21 @@ public class TableRef extends StmtNode {
   @Override
   protected TableRef clone() { return new TableRef(this); }
 
+  /**
+   * Drops the tuple and join-analysis state so this ref can be analyzed again in a
+   * nested statement, but keeps the resolved path and aliases. {@link #reset()} also
+   * drops the path. A {@code BaseTableRef} is still treated as resolved without one,
+   * and analysis then calls {@code resolvedPath_.getRootTable()} on null.
+   */
+  public void resetAnalysisKeepPath() {
+    isAnalyzed_ = false;
+    leftTblRef_ = null;
+    allTableRefIds_.clear();
+    allMaterializedTupleIds_.clear();
+    correlatedTupleIds_.clear();
+    desc_ = null;
+  }
+
   public void reset() {
     isAnalyzed_ = false;
     resolvedPath_ = null;
