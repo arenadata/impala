@@ -303,12 +303,15 @@ final class PreparedRegistry implements AutoCloseable {
       // null if an execution took it meanwhile: look again
       StartedStatement s = oldest.takeCachedOlderThan(oldestMs);
       if (s != null) {
+        // 'owner' is null at the total limit: the result may be another user's
+        String limit = owner == null ? "the endpoint" : owner;
         if (oldest.procedure) {
           LOG.info("{} has no loopback session left, discarding the result of a finished "
-              + "prepared Flight SQL procedure batch not executed yet", owner);
+              + "prepared Flight SQL procedure batch of {} not executed yet", limit,
+              oldest.owner);
         } else {
           LOG.info("{} has no loopback session left, stopping the result of an "
-              + "unexecuted prepared Flight SQL query", owner);
+              + "unexecuted prepared Flight SQL query of {}", limit, oldest.owner);
         }
         discardQuietly(s);
         return true;

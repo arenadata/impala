@@ -78,6 +78,12 @@ public class FlightSqlStatementsTest {
     }
     // a BOM before a query
     assertTrue(FlightSqlStatements.isQuery("\uFEFFselect 1"));
+    assertFalse(FlightSqlStatements.isQuery("\uFEFFWITH a AS (SELECT 1 x) "
+        + "INSERT INTO t SELECT x FROM a"));
+    // and before a session statement: read as without it, not rejected
+    assertSession("USE", "db2", null, "\uFEFFuse db2");
+    assertSession("SET", "mem_limit", "1g", "\uFEFF set mem_limit=1g");
+    assertSession("UNSET_ALL", null, null, "\uFEFF-- c\nUNSET ALL");
   }
 
   /**
@@ -89,7 +95,9 @@ public class FlightSqlStatementsTest {
     for (String q : new String[] {
         "LPSQL\nCREATE OR REPLACE PROCEDURE p () BEGIN SELECT 1; END",
         "TSQL\nCREATE OR ALTER PROCEDURE p @n INT AS\nBEGIN\n  SELECT @n;\nEND\nGO\n",
-        "TSQL\nDROP PROCEDURE p;", "LPSQL DROP PROCEDURE db.p;"}) {
+        "TSQL\nDROP PROCEDURE p;", "LPSQL DROP PROCEDURE db.p;",
+        // LPSQL NULL; does nothing (an empty statement)
+        "LPSQL NULL; DROP PROCEDURE p", "LPSQL DROP PROCEDURE p; NULL;"}) {
       assertTrue(q, FlightSqlStatements.onlyDefinesProcedures(q));
       assertFalse(q, FlightSqlStatements.runsAtPrepare(q));
       assertTrue(q, FlightSqlStatements.isProcedure(q));

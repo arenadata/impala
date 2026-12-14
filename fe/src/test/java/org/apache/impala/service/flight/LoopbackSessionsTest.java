@@ -202,6 +202,74 @@ public class LoopbackSessionsTest {
     }
   }
 
+  /**
+   * A session given back twice is pooled once: otherwise two later borrows would get the
+   * same HS2 session, and a broken one would be counted off twice.
+   */
+  @Test
+  public void testReleaseTwiceIsIgnored() throws Exception {
+    try (LoopbackSessions sessions = sessions("doas")) {
+      LoopbackSession s = sessions.borrow("alice");
+      sessions.release(s);
+      sessions.release(s);
+      assertEquals(1, sessions.idleSessions("alice"));
+      assertEquals(1, sessions.openSessions("alice"));
+      LoopbackSession a = sessions.borrow("alice");
+      LoopbackSession b = sessions.borrow("alice");
+      assertTrue("one HS2 session for two callers", a != b);
+      // borrowed again: it can be given back again
+      sessions.release(a);
+      sessions.release(b);
+      assertEquals(2, sessions.idleSessions("alice"));
+
+      LoopbackSession broken = sessions.borrow("alice");
+      try {
+        broken.execute("break");
+        fail("call on a dead connection should fail");
+      } catch (LoopbackException e) {
+        assertTrue(e.isBroken());
+      }
+      sessions.release(broken);
+      sessions.release(broken);
+      assertEquals(1, sessions.openSessions("alice"));
+      assertEquals(1, sessions.idleSessions("alice"));
+    }
+  }
+
+  /**
+   * Closing a finished statement fails (LoopbackException, or a RuntimeException): the
+   * row count is unknown (-1), nothing escapes (so onSession does not release the
+   * session again) and the session is pooled once.
+   */
+  @Test
+  public void testCloseFinishedFailureReleasesOnce() throws Exception {
+    try (LoopbackSessions sessions = sessions("doas")) {
+      LoopbackSession s = sessions.borrow("alice");
+      assertEquals(-1, ImpalaFlightSqlProducer.closeFinished(sessions, s, () -> {
+        throw new IllegalStateException("close failed");
+      }));
+      assertEquals(1, sessions.idleSessions("alice"));
+      assertEquals(1, sessions.openSessions("alice"));
+
+      s = sessions.borrow("alice");
+      assertEquals(-1, ImpalaFlightSqlProducer.closeFinished(sessions, s, () -> {
+        throw new LoopbackException("Client session expired");
+      }));
+      assertEquals(1, sessions.idleSessions("alice"));
+      assertEquals(1, sessions.openSessions("alice"));
+
+      s = sessions.borrow("alice");
+      assertEquals(7, ImpalaFlightSqlProducer.closeFinished(sessions, s, () -> 7));
+      assertEquals(1, sessions.idleSessions("alice"));
+      // two borrows get two sessions: none was pooled twice
+      LoopbackSession a = sessions.borrow("alice");
+      LoopbackSession b = sessions.borrow("alice");
+      assertTrue(a != b);
+      sessions.release(a);
+      sessions.release(b);
+    }
+  }
+
   @Test
   public void testBrokenSessionIsDiscarded() throws Exception {
     try (LoopbackSessions sessions = sessions("doas")) {

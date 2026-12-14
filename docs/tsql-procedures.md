@@ -113,3 +113,15 @@ A procedure's client result uses the column types of its final `SELECT`.
 A `BINARY` column is returned to the client as `STRING`.
 `NULL` concatenated with `+` or `||` is treated as an empty string. There is no
 separate EXECUTE privilege in Ranger.
+
+## Flight SQL
+
+Over Arrow Flight SQL a procedure batch that may return rows (`CALL`, `EXEC`, a block,
+or a batch mixing these with `DROP PROCEDURE`) runs when it is prepared, because its
+result schema is known only after it has run. The first execution of the prepared
+statement returns the result of that run and does not run the batch again. Every later
+execution of the same prepared statement runs the whole batch again, so a batch that is
+executed more than once must be safe to repeat: for example, a `DROP PROCEDURE` in it
+fails the second time, and an `INSERT` in a block adds its rows again. A batch with
+`CREATE PROCEDURE` has no other statements (see above), and a batch that only drops
+procedures is an update: neither is run at prepare time, both run on each execution.

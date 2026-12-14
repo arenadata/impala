@@ -117,6 +117,11 @@ final class LoopbackSession implements AutoCloseable {
   /** The session's current database (HS2 starts in "default"); changed by useDatabase. */
   private String database_ = DEFAULT_DATABASE;
   private volatile long lastUsedMs_ = System.currentTimeMillis();
+  /**
+   * Given back to the pool (LoopbackSessions.release) since it was last borrowed;
+   * guarded by the pool.
+   */
+  boolean released;
 
   private LoopbackSession(String user, TTransport transport, Socket socket,
       LoopbackConfig config, LoopbackLogin login, SSLSocketFactory tls,

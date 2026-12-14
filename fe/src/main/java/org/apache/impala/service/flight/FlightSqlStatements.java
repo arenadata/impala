@@ -80,11 +80,17 @@ final class FlightSqlStatements {
     for (TsqlAst.Stmt stmt : script.statements) {
       if (stmt instanceof TsqlAst.CreateProc || stmt instanceof TsqlAst.DropProc) {
         defines = true;
-      } else if (!(stmt instanceof TsqlAst.Noop)) {
+      } else if (!isNoop(stmt)) {
         return false;
       }
     }
     return defines;
+  }
+
+  /** A statement that does nothing: Noop, or LPSQL's NULL; (an empty RawSql). */
+  private static boolean isNoop(TsqlAst.Stmt stmt) {
+    return stmt instanceof TsqlAst.Noop || (stmt instanceof TsqlAst.RawSql
+        && ((TsqlAst.RawSql) stmt).sql.trim().isEmpty());
   }
 
   /**
@@ -161,7 +167,8 @@ final class FlightSqlStatements {
     int n = sql.length();
     while (i < n) {
       char c = sql.charAt(i);
-      if (Character.isWhitespace(c)) {
+      // a BOM is skipped as in firstKeyword
+      if (Character.isWhitespace(c) || c == '\uFEFF') {
         i++;
       } else if (sql.startsWith("--", i)) {
         i = lineCommentEnd(sql, i);

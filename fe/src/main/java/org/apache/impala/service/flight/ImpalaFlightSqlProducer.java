@@ -421,6 +421,17 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
     }
   }
 
+  /**
+   * The error of an update: as in start(), a procedure batch's errors (e.g. "Unknown
+   * procedure", a procedure owned by another user) are the client's.
+   */
+  private static FlightRuntimeException updateError(String sql, Exception e) {
+    if (e instanceof LoopbackException && FlightSqlStatements.isProcedure(sql)) {
+      return clientError((LoopbackException) e);
+    }
+    return flightError(e);
+  }
+
   /** Registers a started statement for its DoGet; returns its FlightInfo. */
   private FlightInfo register(String user, StartedStatement s,
       FlightDescriptor descriptor) {
@@ -468,14 +479,31 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
    * session) only loses its row count, it does not fail the statement.
    */
   private long closeFinished(LoopbackSession session, TOperationHandle op) {
+    return closeFinished(sessions_, session, () -> session.closeOperation(op));
+  }
+
+  /** Closes a finished statement: its row count, or a failure (LoopbackException). */
+  @FunctionalInterface
+  interface RowCount {
+    long close() throws LoopbackException;
+  }
+
+  /**
+   * closeFinished with the close call given ('close'): nothing escapes, so the caller
+   * (onSession) does not release the session a second time.
+   */
+  @VisibleForTesting
+  static long closeFinished(LoopbackSessions sessions, LoopbackSession session,
+      RowCount close) {
     try {
-      return session.closeOperation(op);
-    } catch (LoopbackException e) {
+      return close.close();
+    } catch (LoopbackException | RuntimeException e) {
       LOG.warn("Closing a finished Flight SQL statement failed, its row count is "
-          + "unknown: {}", e.getMessage());
+          + "unknown: {}",
+          e instanceof LoopbackException ? e.getMessage() : e.toString());
       return -1;
     } finally {
-      sessions_.release(session);
+      sessions.release(session);
     }
   }
 
@@ -691,7 +719,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         sendUpdateCount(ackStream, runUpdate(context.peerIdentity(),
             clientState(context), command.getQuery(), context::isCancelled));
       } catch (LoopbackException | RuntimeException e) {
-        ackStream.onError(flightError(e));
+        ackStream.onError(updateError(command.getQuery(), e));
       }
     };
   }
@@ -735,13 +763,16 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
   // first execution gets that result; other statements run only when executed (as in
   // Kyuubi). A procedure batch (LPSQL / T-SQL) is started at prepare time like a query:
   // its schema exists only once it has run, and without one the JDBC driver would take
-  // the update path and drop its rows. So preparing a CALL / EXEC / block runs it,
-  // even if the statement is never executed (a client that wants only the schema
-  // without running it uses GetSchema). As it has run by then, it is never run again in
-  // place of that run: not for an update, not after USE / SET, and not when its kept
-  // result was discarded (its first execution fails instead). A batch that only creates
-  // or drops procedures returns no rows: it is an update and runs when executed. No
-  // parameters.
+  // the update path and drop its rows. So preparing a CALL / EXEC / block (alone or with
+  // DROP PROCEDURE) runs it, even if the statement is never executed (a client that wants
+  // only the schema without running it uses GetSchema). As it has run by then, it is
+  // never run again in place of that run: not for an update, not after USE / SET, and not
+  // when its kept result was discarded (its first execution fails instead). Each later
+  // execution of the prepared statement runs the whole batch again: a DROP PROCEDURE in
+  // it then fails, an INSERT in a block adds its rows again. A batch with CREATE
+  // PROCEDURE has no other statements (the parser rejects them), and a batch that only
+  // drops procedures is an update: neither is run at prepare time, both run on each
+  // execution. No parameters.
 
   @Override
   public void createPreparedStatement(ActionCreatePreparedStatementRequest request,
@@ -849,11 +880,13 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
       CommandPreparedStatementUpdate command, CallContext context,
       FlightStream flightStream, StreamListener<PutResult> ackStream) {
     return () -> {
+      String sql = null;
       try {
         // the prepared path completes the client stream: reading it does not block
         rejectParameters(flightStream);
         PreparedRegistry.Prepared p =
             prepared(command.getPreparedStatementHandle(), context);
+        sql = p.sql;
         PreparedRegistry.Pending pending = p.takePending();
         long rows;
         if (pending.kind == PreparedRegistry.Pending.Kind.RAN_AT_PREPARE) {
@@ -872,7 +905,7 @@ public class ImpalaFlightSqlProducer extends NoOpFlightSqlProducer {
         }
         sendUpdateCount(ackStream, rows);
       } catch (LoopbackException | RuntimeException e) {
-        ackStream.onError(flightError(e));
+        ackStream.onError(updateError(sql, e));
       }
     };
   }

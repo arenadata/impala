@@ -327,6 +327,45 @@ public class ImpalaFlightProcedureTest {
     }
   }
 
+  /**
+   * A batch that only drops procedures is an update: its errors (no such procedure, one
+   * owned by another user) are the client's there too, through a statement and a
+   * prepared statement.
+   */
+  @Test
+  public void testProcedureUpdateErrorIsTheClients() throws Exception {
+    String drop = "LPSQL DROP PROCEDURE db.p;";
+    hs2_.on(drop).operationError = "Procedure db.p is owned by 'bob'";
+    String missing = "TSQL\nDROP PROCEDURE missing;";
+    hs2_.on(missing).operationError = "Unknown procedure missing";
+    for (String sql : new String[] {drop, missing}) {
+      try {
+        sql_.executeUpdate(sql, ALICE);
+        fail("no error: " + sql);
+      } catch (FlightRuntimeException e) {
+        assertEquals(
+            e.getMessage(), FlightStatusCode.INVALID_ARGUMENT, e.status().code());
+      }
+      FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
+      try {
+        ps.executeUpdate(ALICE);
+        fail("no error: " + sql);
+      } catch (FlightRuntimeException e) {
+        assertEquals(
+            e.getMessage(), FlightStatusCode.INVALID_ARGUMENT, e.status().code());
+      }
+      ps.close(ALICE);
+    }
+    // a failed statement that is not a procedure batch is still INTERNAL
+    hs2_.on("insert into t values (1)").operationError = "Memory limit exceeded";
+    try {
+      sql_.executeUpdate("insert into t values (1)", ALICE);
+      fail("no error");
+    } catch (FlightRuntimeException e) {
+      assertEquals(e.getMessage(), FlightStatusCode.INTERNAL, e.status().code());
+    }
+  }
+
   /** A client that gives up (deadline) cancels the procedure: no orphan keeps running. */
   @Test
   public void testCallerTimeoutCancelsTheProcedure() throws Exception {
