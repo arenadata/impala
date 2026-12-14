@@ -112,6 +112,7 @@ void InListFilter::Union(InListFilterPB* accumulated, const InListFilterPB& inco
 void InListFilter::ToProtobuf(const InListFilter* filter, InListFilterPB* protobuf) {
   DCHECK(protobuf != nullptr);
   if (filter == nullptr) {
+    protobuf->Clear();
     protobuf->set_always_true(true);
     return;
   }
@@ -208,6 +209,7 @@ IN_LIST_FILTER_INSERT_BATCH(StringValue, TYPE_CHAR, string_val, newly_inserted_v
 #define NUMERIC_IN_LIST_FILTER_TO_PROTOBUF(TYPE, SLOT_TYPE, PB_VAL_METHOD)             \
   template<>                                                                           \
   void InListFilterImpl<TYPE, SLOT_TYPE>::ToProtobuf(InListFilterPB* protobuf) const { \
+    protobuf->Clear();                                                                  \
     protobuf->set_always_true(always_true_);                                           \
     if (always_true_) return;                                                          \
     protobuf->set_contains_null(contains_null_);                                       \
@@ -227,6 +229,7 @@ NUMERIC_IN_LIST_FILTER_TO_PROTOBUF(int32_t, TYPE_DATE, int_val)
   template<>                                                                           \
   void InListFilterImpl<StringValue, SLOT_TYPE>::ToProtobuf(InListFilterPB* protobuf)  \
       const {                                                                          \
+    protobuf->Clear();                                                                 \
     protobuf->set_always_true(always_true_);                                           \
     if (always_true_) return;                                                          \
     protobuf->set_contains_null(contains_null_);                                       \
