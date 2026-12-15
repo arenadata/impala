@@ -25,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.impala.service.Frontend;
+import org.apache.impala.thrift.TQueryCtx;
 import org.apache.impala.thrift.TSqlCell;
 import org.apache.impala.thrift.TSqlFeed;
 import org.apache.impala.thrift.TSqlValueKind;
@@ -64,8 +65,9 @@ public final class TsqlBridge {
       TsqlProcedureStore store = frontend == null || frontend.getMetaStoreClientPool() == null
           ? new TsqlRuntime.MemoryStore()
           : new TsqlHms(frontend.getMetaStoreClientPool());
+      TQueryCtx queryCtx = request.isSetQuery_ctx() ? request.getQuery_ctx() : null;
       TsqlAccess access = frontend == null
-          ? TsqlAccess.OWNER_ONLY : new TsqlImpalaAccess(frontend);
+          ? TsqlAccess.OWNER_ONLY : new TsqlImpalaAccess(frontend, queryCtx);
       long maxSteps = request.isSetMax_steps() ? request.max_steps : 1000000L;
       int maxNesting = request.isSetMax_nesting() ? request.max_nesting : 32;
       TsqlRuntime runtime = new TsqlRuntime(request.source, request.database, request.owner,

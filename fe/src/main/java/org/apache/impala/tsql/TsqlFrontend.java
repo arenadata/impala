@@ -31,7 +31,6 @@ import org.apache.impala.analysis.AnalysisContext.AnalysisResult;
 import org.apache.impala.analysis.Parser;
 import org.apache.impala.analysis.StmtMetadataLoader.StmtTableCache;
 import org.apache.impala.analysis.TableName;
-import org.apache.impala.authorization.AuthorizationException;
 import org.apache.impala.catalog.FeTable;
 import org.apache.impala.catalog.PrimitiveType;
 import org.apache.impala.common.AnalysisException;
@@ -93,15 +92,14 @@ public final class TsqlFrontend {
       if (TsqlRuntime.isSetOption(statement)) continue;
       Parser.parse(SqlText.withPlaceholders(statement), queryCtx.client_request.query_options);
     }
-    TsqlAccess access = frontend == null ? TsqlAccess.OWNER_ONLY : new TsqlImpalaAccess(frontend);
-    for (TsqlAst.Stmt stmt : script.statements) {
-      if (!(stmt instanceof TsqlAst.CreateProc)) continue;
-      TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
-      String target = procedureDatabase(proc, database);
-      if (access.canCreate(target, user)) continue;
-      throw new AuthorizationException(String.format(
-          "User '%s' does not have privileges to CREATE procedures in database '%s'",
-          user, target));
+    // ADH-TSQL. One audited CREATE. The runtime repeats the check without an event.
+    if (!disableAuthorization && frontend != null) {
+      TsqlImpalaAccess access = new TsqlImpalaAccess(frontend, queryCtx);
+      for (TsqlAst.Stmt stmt : script.statements) {
+        if (!(stmt instanceof TsqlAst.CreateProc)) continue;
+        TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
+        access.auditCreate(procedureDatabase(proc, database), proc.name, user);
+      }
     }
     TSqlRequest tsql = new TSqlRequest();
     tsql.setSource(sql);

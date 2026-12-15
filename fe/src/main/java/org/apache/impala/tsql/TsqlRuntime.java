@@ -421,18 +421,18 @@ public final class TsqlRuntime {
     }
     if (stmt instanceof TsqlAst.CreateProc) {
       TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
-      if (!access.canCreate(proc.database == null ? database : proc.database, user)) {
-        throw new TsqlParser.ParseException(String.format(
-            "User '%s' does not have privileges to CREATE procedures in database '%s'",
-            user, proc.database == null ? database : proc.database));
-      }
       String dbName = proc.database == null ? database : proc.database;
+      // Unaudited. TsqlFrontend.auditCreate already wrote the Ranger event.
+      if (!access.canCreate(dbName, proc.name, user)) {
+        throw denied("CREATE", dbName, proc.name);
+      }
       String current = store.getOwner(dbName, proc.name);
-      if (current != null && !current.equals(user) && !access.canReplaceAny(dbName, user)) {
+      if (current != null && !current.equals(user)
+          && !access.canReplaceAny(dbName, proc.name, user)) {
         throw new TsqlParser.ParseException(String.format(
-            "Procedure %s.%s is owned by '%s'. Only the owner or a user with ALL on "
-                + "database %s may replace it",
-            dbName, proc.name, current, dbName));
+            "AuthorizationException: Procedure %s.%s is owned by '%s'. Only the owner "
+                + "or a user with ALL on the procedure may replace it",
+            dbName, proc.name, current));
       }
       String stored = originalSource == null ? "" : originalSource;
       proc.source = stored;
@@ -451,9 +451,9 @@ public final class TsqlRuntime {
       throw new TsqlError("Procedure nesting exceeded " + maxNesting + " (--tsql_max_nesting)");
     }
     String db = call.database == null ? database : call.database;
-    if (call.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
-          "User '%s' does not have privileges to access database '%s'", user, db));
+    // Before the source lookup, so a denial does not reveal whether it exists.
+    if (!access.canExecute(db, call.name, user)) {
+      throw denied("execute", db, call.name);
     }
     String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
     TsqlAst.CreateProc found = defined.get(key);
@@ -614,19 +614,29 @@ public final class TsqlRuntime {
     if (child.returnTarget != null) setVar(parent, child.returnTarget, child.returnValue);
   }
 
+  /** Not a {@link TsqlError}, so TRY/CATCH cannot swallow a privilege denial. */
+  private TsqlParser.ParseException denied(String action, String database, String procedure) {
+    return new TsqlParser.ParseException(String.format(
+        "AuthorizationException: User '%s' does not have privileges to %s procedure '%s.%s'",
+        user, action, database, procedure));
+  }
+
   private void dropProc(TsqlAst.DropProc drop) {
     String db = drop.database == null ? database : drop.database;
-    if (drop.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
-          "User '%s' does not have privileges to access database '%s'", user, db));
+    // Before the owner lookup, so a denial does not reveal whether it exists.
+    if (!access.canDrop(db, drop.name, user)) {
+      throw denied("DROP", db, drop.name);
     }
     String owner = store.getOwner(db, drop.name);
     if (owner == null) {
       if (drop.ifExists) return;
       throw new TsqlError("Unknown procedure " + drop.name);
     }
-    if (!owner.equals(user) && !access.canReplaceAny(db, user)) {
-      throw new TsqlError("Procedure " + db + "." + drop.name + " is owned by '" + owner + "'");
+    if (!owner.equals(user) && !access.canReplaceAny(db, drop.name, user)) {
+      throw new TsqlParser.ParseException(String.format(
+          "AuthorizationException: Procedure %s.%s is owned by '%s'. Only the owner "
+              + "or a user with ALL on the procedure may replace it",
+          db, drop.name, owner));
     }
     store.drop(db, drop.name);
     defined.remove((db + "." + drop.name).toLowerCase(Locale.ROOT));
