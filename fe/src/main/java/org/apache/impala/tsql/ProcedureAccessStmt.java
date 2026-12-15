@@ -1,0 +1,54 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.impala.tsql;
+
+import java.util.Locale;
+
+import org.apache.impala.analysis.Analyzer;
+import org.apache.impala.analysis.StatementBase;
+import org.apache.impala.authorization.Privilege;
+import org.apache.impala.common.AnalysisException;
+
+/**
+ * Registers one privilege on the Hive {@code udf} resource
+ * {@code database=<db>, udf=<procedure>}. The procedure is not a catalog
+ * function, so the name is the procedure name in lowercase with no signature.
+ * The privilege is registered before a missing database is reported, so a
+ * denial wins over "database not found".
+ */
+public final class ProcedureAccessStmt extends StatementBase {
+  private final String database_;
+  private final String procedure_;
+  private final Privilege privilege_;
+
+  public ProcedureAccessStmt(String database, String procedure, Privilege privilege) {
+    database_ = database;
+    procedure_ = procedure;
+    privilege_ = privilege;
+  }
+
+  @Override
+  public void analyze(Analyzer analyzer) throws AnalysisException {
+    super.analyze(analyzer);
+    final String database = database_.toLowerCase(Locale.ROOT);
+    final String procedure = procedure_.toLowerCase(Locale.ROOT);
+    analyzer.registerPrivReq(builder ->
+        builder.onFunction(database, procedure).allOf(privilege_).build());
+    analyzer.getDb(database, true);
+  }
+}

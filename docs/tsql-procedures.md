@@ -13,8 +13,12 @@ batches are not split on semicolons.
   that database. An unqualified name uses the session database, including an
   unqualified `CALL` inside a procedure that was itself called with a qualifier.
   Table names inside the body follow the same rule, because `USE` is rejected.
-  A qualified `CALL` or `DROP PROCEDURE` requires `ANY` on the named database,
-  the same privilege as `USE`.
+  When Ranger is on, a procedure is the Hive `udf` resource
+  `database=<db>, udf=<procedure>` (lowercase name, no signature).
+  `CREATE PROCEDURE` needs `create`. `CALL` and `EXEC proc` need `select`,
+  including an unqualified call and every nested call. `DROP PROCEDURE` needs
+  `drop`. Replacing or dropping a procedure owned by someone else also needs
+  `all`. A `udf=*` policy covers functions and procedures of that name.
   Parameters may have defaults (`@p INT = 5`, or LPSQL `p INT DEFAULT 5`).
   A parameter that is left out keeps its default. A positional argument cannot
   follow a named one, and a parameter name cannot be given twice.
@@ -33,8 +37,13 @@ batches are not split on semicolons.
 
 `WITH EXECUTE AS OWNER` and `SECURITY DEFINER` are rejected. A procedure runs with
 the caller's privileges. Each statement inside it is authorized on its own.
-Replacing or dropping a procedure requires the owner, or `ALL` on the database when
-authorization is enabled. Creating one requires `CREATE` on the database.
+When authorization is off, only the stored owner may replace a procedure.
+When Ranger is on, the checks above also write a Ranger access audit on allow
+and on deny. `CREATE` is audited once, at analysis. `CALL`, `EXEC`, `DROP`,
+and a replace of another user's procedure are audited when the batch runs.
+`SHOW PROCEDURES` is unchanged: `ANY` on the database, the same as `SHOW TABLES`.
+A denial fails the batch with a message that starts with `AuthorizationException`,
+and `TRY`/`CATCH` does not swallow it.
 
 ## Variables
 
@@ -111,5 +120,20 @@ is true only for Impala. `getProcedureColumns()` stays empty.
 
 A procedure's client result uses the column types of its final `SELECT`.
 A `BINARY` column is returned to the client as `STRING`.
-`NULL` concatenated with `+` or `||` is treated as an empty string. There is no
-separate EXECUTE privilege in Ranger.
+`NULL` concatenated with `+` or `||` is treated as an empty string.
+`CALL` and `EXEC proc` need Ranger `select` on the `udf` resource. There is no
+separate execute privilege and no procedure resource in the Hive service definition.
+
+A `CALL` that Ranger allows looks like this access event:
+
+```text
+resourceType: @udf
+accessType: select
+resourcePath: default/ranger_p
+requestData: TSQL EXEC ranger_p;
+accessResult: 1
+```
+
+`accessResult` is `0` when Ranger denies the call. `CREATE` uses `create`,
+`DROP` uses `drop`, and replacing another user's procedure uses `all`.
+`SHOW PROCEDURES` stays `resourceType: @database` and `accessType: any`.

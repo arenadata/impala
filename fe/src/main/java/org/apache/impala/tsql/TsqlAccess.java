@@ -18,25 +18,37 @@
 package org.apache.impala.tsql;
 
 /**
- * Privilege checks for creating, replacing, and naming a procedure.
- * Child statements are authorized on their own. A qualified {@code CALL} or
- * {@code DROP} still requires {@code ANY} on the named database.
+ * Privilege checks for one procedure. Child SQL is authorized on its own.
+ * Names are the database and the procedure, not a catalog signature.
+ * {@link #canCreate} is the runtime re-check and does not write a Ranger
+ * event. The audited create check is {@code TsqlImpalaAccess.auditCreate}.
  */
 public interface TsqlAccess {
-  boolean canCreate(String database, String user);
+  boolean canCreate(String database, String procedure, String user);
 
   /** True when the user may replace a procedure another user owns. */
-  boolean canReplaceAny(String database, String user);
+  boolean canReplaceAny(String database, String procedure, String user);
 
-  /** ANY on a database named by a qualifier. Default allows, matching tests with no catalog. */
-  default boolean canAccessDatabase(String database, String user) { return true; }
+  /** SELECT on the procedure. Default allows, matching tests with no catalog. */
+  default boolean canExecute(String database, String procedure, String user) {
+    return true;
+  }
 
-  /** Anyone may create. Only the stored owner may replace. */
+  /** DROP on the procedure. Default allows, matching tests with no catalog. */
+  default boolean canDrop(String database, String procedure, String user) {
+    return true;
+  }
+
+  /** Anyone may create, execute, and drop. Only the stored owner may replace. */
   TsqlAccess OWNER_ONLY = new TsqlAccess() {
     @Override
-    public boolean canCreate(String database, String user) { return true; }
+    public boolean canCreate(String database, String procedure, String user) {
+      return true;
+    }
 
     @Override
-    public boolean canReplaceAny(String database, String user) { return false; }
+    public boolean canReplaceAny(String database, String procedure, String user) {
+      return false;
+    }
   };
 }
