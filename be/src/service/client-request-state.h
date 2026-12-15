@@ -339,6 +339,8 @@ class ClientRequestState {
   int64_t start_time_us() const { return start_time_us_; }
   int64_t end_time_us() const { return end_time_us_.Load(); }
   const std::string& sql_stmt() const { return query_ctx_.client_request.stmt; }
+  // ADH-TSQL. The procedure runtime audits against this session and statement.
+  const TQueryCtx& query_ctx() const { return query_ctx_; }
   const TQueryOptions& query_options() const {
     return query_ctx_.client_request.query_options;
   }

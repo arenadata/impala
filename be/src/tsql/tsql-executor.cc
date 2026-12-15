@@ -242,6 +242,8 @@ Status TsqlExecutor::RunInternal() {
   TSqlRequest request = parent_->exec_request().tsql_request;
   if (FLAGS_tsql_max_steps > 0) request.__set_max_steps(FLAGS_tsql_max_steps);
   request.__set_max_nesting(FLAGS_tsql_max_nesting);
+  // ADH-TSQL. Ranger audit needs the session and the original batch text.
+  request.__set_query_ctx(parent_->query_ctx());
   ThriftSerializer serializer(false);
   vector<uint8_t> bytes;
   RETURN_IF_ERROR(serializer.SerializeToVector(&request, &bytes));

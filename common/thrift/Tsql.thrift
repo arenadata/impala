@@ -18,6 +18,8 @@
 // Step protocol between the coordinator and the T-SQL runtime.
 // Field ids in this file are independent of Frontend.thrift.
 
+include "Query.thrift"
+
 namespace cpp impala
 namespace java org.apache.impala.thrift
 
@@ -50,6 +52,9 @@ struct TSqlRequest {
   // SHOW PROCEDURES. The coordinator returns these rows and does not start
   // the procedure runtime. Each inner list is one row of strings.
   9: optional list<list<string>> result_rows
+  // ADH-TSQL. Session, statement text, and client address for Ranger audit.
+  // The coordinator fills this before TsqlBridge.start. Unit tests leave it unset.
+  10: optional Query.TQueryCtx query_ctx
 }
 
 struct TSqlCell {
