@@ -41,15 +41,6 @@ table FbIcebergPartitionTransformValue {
   source_id: int;
 }
 
-table FbIcebergMetadata {
-  file_format : FbIcebergDataFileFormat;
-  record_count : long;
-  data_sequence_number : long;
-  spec_id : ushort;
-  partition_keys : [FbIcebergPartitionTransformValue];
-  equality_field_ids : [int];
-}
-
 table FbIcebergColumnStats {
   field_id: int;
   total_compressed_byte_size: long;
@@ -57,6 +48,18 @@ table FbIcebergColumnStats {
   null_count: long;
   lower_bound: [ubyte];
   upper_bound: [ubyte];
+}
+
+table FbIcebergMetadata {
+  file_format : FbIcebergDataFileFormat;
+  record_count : long;
+  data_sequence_number : long;
+  spec_id : ushort;
+  partition_keys : [FbIcebergPartitionTransformValue];
+  equality_field_ids : [int];
+  // Lower and upper bounds for the leading sort column and identifier fields.
+  // Other columns are omitted so catalog memory stays bounded.
+  column_bounds : [FbIcebergColumnStats];
 }
 
 table FbIcebergDataFile {

@@ -17,6 +17,8 @@
 
 #include "util/in-list-filter.h"
 
+#include <algorithm>
+
 #include "common/object-pool.h"
 #include "runtime/string-value.inline.h"
 
@@ -79,9 +81,38 @@ InListFilter* InListFilter::Create(const InListFilterPB& protobuf, ColumnType ty
   return filter;
 }
 
+void InListFilter::Union(InListFilterPB* accumulated, const InListFilterPB& incoming,
+    const ColumnType& type, uint32_t entry_limit, ObjectPool* pool,
+    MemTracker* mem_tracker) {
+  DCHECK(accumulated != nullptr);
+  if (accumulated->always_true() || incoming.always_true()) {
+    accumulated->set_always_true(true);
+    accumulated->clear_value();
+    return;
+  }
+  if (accumulated->value_size() == 0 && !accumulated->contains_null()) {
+    *accumulated = incoming;
+    return;
+  }
+  if (incoming.value_size() == 0 && !incoming.contains_null()) return;
+
+  bool contains_null = accumulated->contains_null() || incoming.contains_null();
+  InListFilter* filter = Create(*accumulated, type, entry_limit, pool, mem_tracker);
+  if (filter == nullptr) {
+    accumulated->set_always_true(true);
+    accumulated->clear_value();
+    return;
+  }
+  filter->InsertBatch(incoming.value());
+  if (contains_null) filter->Insert(nullptr);
+  filter->MaterializeValues();
+  ToProtobuf(filter, accumulated);
+}
+
 void InListFilter::ToProtobuf(const InListFilter* filter, InListFilterPB* protobuf) {
   DCHECK(protobuf != nullptr);
   if (filter == nullptr) {
+    protobuf->Clear();
     protobuf->set_always_true(true);
     return;
   }
@@ -178,6 +209,7 @@ IN_LIST_FILTER_INSERT_BATCH(StringValue, TYPE_CHAR, string_val, newly_inserted_v
 #define NUMERIC_IN_LIST_FILTER_TO_PROTOBUF(TYPE, SLOT_TYPE, PB_VAL_METHOD)             \
   template<>                                                                           \
   void InListFilterImpl<TYPE, SLOT_TYPE>::ToProtobuf(InListFilterPB* protobuf) const { \
+    protobuf->Clear();                                                                  \
     protobuf->set_always_true(always_true_);                                           \
     if (always_true_) return;                                                          \
     protobuf->set_contains_null(contains_null_);                                       \
@@ -197,6 +229,7 @@ NUMERIC_IN_LIST_FILTER_TO_PROTOBUF(int32_t, TYPE_DATE, int_val)
   template<>                                                                           \
   void InListFilterImpl<StringValue, SLOT_TYPE>::ToProtobuf(InListFilterPB* protobuf)  \
       const {                                                                          \
+    protobuf->Clear();                                                                 \
     protobuf->set_always_true(always_true_);                                           \
     if (always_true_) return;                                                          \
     protobuf->set_contains_null(contains_null_);                                       \
@@ -230,5 +263,46 @@ void InListFilterImpl<int32_t, TYPE_DATE>::ToOrcLiteralList(
 STRING_IN_LIST_FILTER_TO_ORC_LITERAL_LIST(TYPE_STRING)
 STRING_IN_LIST_FILTER_TO_ORC_LITERAL_LIST(TYPE_VARCHAR)
 STRING_IN_LIST_FILTER_TO_ORC_LITERAL_LIST(TYPE_CHAR)
+
+template<PrimitiveType SLOT_TYPE>
+bool InListFilterImpl<StringValue, SLOT_TYPE>::OverlapsRange(const void* min_slot,
+    const void* max_slot, const ColumnType&) const {
+  if (AlwaysTrue()) return true;
+  if (values_.size() == 0) return false;
+  const StringValue min_v = GetValue(min_slot, type_len_);
+  const StringValue max_v = GetValue(max_slot, type_len_);
+  if (max_v < min_v) return true;
+  vector<StringValue> sorted;
+  sorted.reserve(values_.size());
+  for (const StringValue& value : values_.values) sorted.push_back(value);
+  std::sort(sorted.begin(), sorted.end());
+  auto it = std::lower_bound(sorted.begin(), sorted.end(), min_v);
+  if (it == sorted.end()) return false;
+  return *it <= max_v;
+}
+
+template bool InListFilterImpl<StringValue, TYPE_STRING>::OverlapsRange(
+    const void*, const void*, const ColumnType&) const;
+template bool InListFilterImpl<StringValue, TYPE_VARCHAR>::OverlapsRange(
+    const void*, const void*, const ColumnType&) const;
+template bool InListFilterImpl<StringValue, TYPE_CHAR>::OverlapsRange(
+    const void*, const void*, const ColumnType&) const;
+
+template<PrimitiveType SLOT_TYPE>
+bool InListFilterImpl<StringValue, SLOT_TYPE>::AnyValue(
+    const std::function<bool(const void*)>& pred) const {
+  if (AlwaysTrue()) return true;
+  for (const StringValue& value : values_.values) {
+    if (pred(&value)) return true;
+  }
+  return false;
+}
+
+template bool InListFilterImpl<StringValue, TYPE_STRING>::AnyValue(
+    const std::function<bool(const void*)>&) const;
+template bool InListFilterImpl<StringValue, TYPE_VARCHAR>::AnyValue(
+    const std::function<bool(const void*)>&) const;
+template bool InListFilterImpl<StringValue, TYPE_CHAR>::AnyValue(
+    const std::function<bool(const void*)>&) const;
 
 } // namespace impala

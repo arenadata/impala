@@ -17,6 +17,8 @@
 
 #include "exec/iceberg-merge-node.h"
 
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/status.h"
@@ -33,6 +35,7 @@
 #include "runtime/runtime-state.h"
 #include "runtime/tuple-row.h"
 #include "runtime/tuple.h"
+#include "udf/udf.h"
 #include "util/debug-util.h"
 #include "util/runtime-profile-counters.h"
 
@@ -55,6 +58,15 @@ Status IcebergMergePlanNode::Init(const TPlanNode& tnode, FragmentState* state) 
 
   RETURN_IF_ERROR(ScalarExpr::Create(tnode.merge_node.partition_meta_exprs,
       *row_descriptor_, state, pool, &partition_meta_exprs_));
+
+  if (tnode.merge_node.__isset.materialize_prefix_exprs) {
+    RETURN_IF_ERROR(ScalarExpr::Create(tnode.merge_node.materialize_prefix_exprs,
+        *row_descriptor_, state, pool, &materialize_prefix_exprs_));
+  }
+  if (tnode.merge_node.__isset.materialize_suffix_exprs) {
+    RETURN_IF_ERROR(ScalarExpr::Create(tnode.merge_node.materialize_suffix_exprs,
+        *row_descriptor_, state, pool, &materialize_suffix_exprs_));
+  }
 
   merge_action_tuple_id_ = tnode.merge_node.merge_action_tuple_id;
   target_tuple_id_ = tnode.merge_node.target_tuple_id;
@@ -100,7 +112,9 @@ IcebergMergeNode::IcebergMergeNode(
     child_eos_(false),
     row_present_(pnode.row_present_),
     position_meta_exprs_(pnode.position_meta_exprs_),
-    partition_meta_exprs_(pnode.partition_meta_exprs_) {
+    partition_meta_exprs_(pnode.partition_meta_exprs_),
+    materialize_prefix_exprs_(pnode.materialize_prefix_exprs_),
+    materialize_suffix_exprs_(pnode.materialize_suffix_exprs_) {
   DCHECK(pnode.merge_action_tuple_id_ != -1);
   DCHECK(pnode.target_tuple_id_ != -1);
 
@@ -139,9 +153,17 @@ Status IcebergMergeNode::Prepare(RuntimeState* state) {
       ScalarExprEvaluator::Create(partition_meta_exprs_, state, state->obj_pool(),
           expr_perm_pool_.get(), expr_results_pool_.get(), &partition_meta_evaluators_));
 
+  RETURN_IF_ERROR(ScalarExprEvaluator::Create(materialize_prefix_exprs_, state,
+      state->obj_pool(), expr_perm_pool_.get(), expr_results_pool_.get(),
+      &materialize_prefix_evaluators_));
+  RETURN_IF_ERROR(ScalarExprEvaluator::Create(materialize_suffix_exprs_, state,
+      state->obj_pool(), expr_perm_pool_.get(), expr_results_pool_.get(),
+      &materialize_suffix_evaluators_));
+
   for (auto* merge_case : all_cases_) {
     RETURN_IF_ERROR(merge_case->Prepare(state, *this));
   }
+  DCHECK_EQ(position_meta_evaluators_.size(), 2);
 
   return Status::OK();
 }
@@ -157,6 +179,8 @@ Status IcebergMergeNode::Open(RuntimeState* state) {
   RETURN_IF_ERROR(row_present_evaluator_->Open(state));
   RETURN_IF_ERROR(ScalarExprEvaluator::Open(position_meta_evaluators_, state));
   RETURN_IF_ERROR(ScalarExprEvaluator::Open(partition_meta_evaluators_, state));
+  RETURN_IF_ERROR(ScalarExprEvaluator::Open(materialize_prefix_evaluators_, state));
+  RETURN_IF_ERROR(ScalarExprEvaluator::Open(materialize_suffix_evaluators_, state));
 
   for (auto* merge_case : all_cases_) {
     RETURN_IF_ERROR(merge_case->Open(state));
@@ -181,6 +205,10 @@ Status IcebergMergeNode::GetNext(RuntimeState* state, RowBatch* row_batch, bool*
         ReachedLimit() || (child_row_idx_ == child_row_batch_->num_rows() && child_eos_);
     if (*eos || child_row_idx_ == child_row_batch_->num_rows()) {
       child_row_idx_ = 0;
+      // The file path view points into the child batch. Copy it before Reset()
+      // reuses that memory.
+      previous_row_file_path_materialized_ = std::string(previous_row_file_path_);
+      previous_row_file_path_ = previous_row_file_path_materialized_;
       child_row_batch_->Reset();
     }
   } while (!*eos && !row_batch->AtCapacity());
@@ -196,7 +224,7 @@ Status IcebergMergeNode::EvaluateCases(RowBatch* output_batch) {
       return Status(
           "Duplicate row found: one target table row matched more than one source row");
     }
-    previous_row_target_tuple_ = row->GetTuple(target_tuple_idx_);
+    SavePreviousRow(row);
 
     auto row_present = row_present_evaluator_->GetTinyIntVal(row).val;
     IcebergMergeCase* selected_case = nullptr;
@@ -273,16 +301,41 @@ void IcebergMergeNode::AddRow(
 }
 
 bool IcebergMergeNode::IsDuplicateRow(TupleRow* actual_row) {
-  if (previous_row_target_tuple_ == nullptr) { return false; }
-  auto actual_row_target_tuple = actual_row->GetTuple(target_tuple_idx_);
-  return previous_row_target_tuple_ == actual_row_target_tuple;
+  // Identity is the Iceberg file path and position. A union materializes a new
+  // tuple, so the target tuple pointer is not stable across legs (IMPALA-13932).
+  if (!has_previous_target_row_) return false;
+  impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
+  if (path.is_null) return false;
+  impala_udf::BigIntVal pos = position_meta_evaluators_[1]->GetBigIntVal(actual_row);
+  if (pos.is_null || pos.val != previous_row_file_pos_) return false;
+  return std::string_view(reinterpret_cast<const char*>(path.ptr), path.len)
+      == previous_row_file_path_;
+}
+
+void IcebergMergeNode::SavePreviousRow(TupleRow* actual_row) {
+  impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
+  impala_udf::BigIntVal pos = position_meta_evaluators_[1]->GetBigIntVal(actual_row);
+  if (path.is_null || pos.is_null) {
+    has_previous_target_row_ = false;
+    previous_row_file_path_ = std::string_view();
+    previous_row_file_pos_ = -1;
+    return;
+  }
+  has_previous_target_row_ = true;
+  previous_row_file_pos_ = pos.val;
+  previous_row_file_path_materialized_.assign(
+      reinterpret_cast<const char*>(path.ptr), path.len);
+  previous_row_file_path_ = previous_row_file_path_materialized_;
 }
 
 Status IcebergMergeNode::Reset(RuntimeState* state, RowBatch* row_batch) {
   child_row_batch_->TransferResourceOwnership(row_batch);
   child_row_idx_ = 0;
   child_eos_ = false;
-  previous_row_target_tuple_ = nullptr;
+  has_previous_target_row_ = false;
+  previous_row_file_path_ = {};
+  previous_row_file_path_materialized_.clear();
+  previous_row_file_pos_ = -1;
   return ExecNode::Reset(state, row_batch);
 }
 
@@ -295,10 +348,14 @@ void IcebergMergeNode::Close(RuntimeState* state) {
   row_present_evaluator_->Close(state);
   ScalarExprEvaluator::Close(position_meta_evaluators_, state);
   ScalarExprEvaluator::Close(partition_meta_evaluators_, state);
+  ScalarExprEvaluator::Close(materialize_prefix_evaluators_, state);
+  ScalarExprEvaluator::Close(materialize_suffix_evaluators_, state);
 
   row_present_->Close();
   ScalarExpr::Close(position_meta_exprs_);
   ScalarExpr::Close(partition_meta_exprs_);
+  ScalarExpr::Close(materialize_prefix_exprs_);
+  ScalarExpr::Close(materialize_suffix_exprs_);
 
   ExecNode::Close(state);
 }
@@ -309,6 +366,14 @@ const std::vector<ScalarExprEvaluator*>& IcebergMergeNode::PositionMetaEvals() {
 
 const std::vector<ScalarExprEvaluator*>& IcebergMergeNode::PartitionMetaEvals() {
   return partition_meta_evaluators_;
+}
+
+const std::vector<ScalarExprEvaluator*>& IcebergMergeNode::MaterializePrefixEvals() {
+  return materialize_prefix_evaluators_;
+}
+
+const std::vector<ScalarExprEvaluator*>& IcebergMergeNode::MaterializeSuffixEvals() {
+  return materialize_suffix_evaluators_;
 }
 
 IcebergMergeCase::IcebergMergeCase(const IcebergMergeCasePlan* merge_case_plan)
@@ -322,15 +387,19 @@ Status IcebergMergeCase::Prepare(RuntimeState* state, IcebergMergeNode& parent) 
       parent.expr_perm_pool(), parent.expr_results_pool(), &output_evaluators_));
   RETURN_IF_ERROR(ScalarExprEvaluator::Create(filter_conjuncts_, state, state->obj_pool(),
       parent.expr_perm_pool(), parent.expr_results_pool(), &filter_evaluators_));
-  /// Combining output expression, Iceberg position related columns, and
-  /// Iceberg partition related columns into one vector. The order of the evaluators
-  /// matches the order of expressions in the merge query.
+  /// Slot order of a single-join target tuple is data, position, partition.
+  /// A UNION tuple is row_present, data, position, partition, source columns, so the
+  /// prefix and suffix pad the case outputs out to that tuple.
+  combined_evaluators_.insert(combined_evaluators_.end(),
+      parent.MaterializePrefixEvals().begin(), parent.MaterializePrefixEvals().end());
   combined_evaluators_.insert(
       combined_evaluators_.end(), output_evaluators_.begin(), output_evaluators_.end());
   combined_evaluators_.insert(combined_evaluators_.end(),
       parent.PositionMetaEvals().begin(), parent.PositionMetaEvals().end());
   combined_evaluators_.insert(combined_evaluators_.end(),
       parent.PartitionMetaEvals().begin(), parent.PartitionMetaEvals().end());
+  combined_evaluators_.insert(combined_evaluators_.end(),
+      parent.MaterializeSuffixEvals().begin(), parent.MaterializeSuffixEvals().end());
   return Status::OK();
 }
 

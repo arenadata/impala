@@ -106,8 +106,18 @@ WHEN NOT MATCHED THEN
       The <codeph>MERGE</codeph> statement is only supported for Iceberg tables.
     </p>
     <p>
-      For Iceberg tables, this operation generally uses a full outer join with the <codeph>STRAIGHT_JOIN</codeph> hint
-      to combine the target and source datasets.
+      For Iceberg tables, Impala keeps the target on the probe side
+      (<codeph>STRAIGHT_JOIN</codeph>) and picks the narrowest join the
+      <codeph>WHEN</codeph> clauses allow. Only <codeph>WHEN MATCHED</codeph>
+      uses an inner join. <codeph>WHEN NOT MATCHED</codeph> without
+      <codeph>WHEN NOT MATCHED BY SOURCE</codeph> uses a right outer join, so
+      runtime filters can prune the target scan. The opposite shape uses a left
+      outer join, so the source can be broadcast. Both shapes together stay a
+      full outer join. <codeph>ICEBERG_MERGE_OPTIMIZE_JOIN=false</codeph>
+      restores the historical inner or full outer join. Put partition columns
+      in the <codeph>ON</codeph> clause, sort the target by the merge key, run
+      <codeph>COMPUTE STATS</codeph> on the source, and on a cluster set
+      <codeph>MT_DOP</codeph> above 0 so each node writes in parallel.
     </p>
   </conbody>
 </concept>

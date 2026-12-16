@@ -49,6 +49,16 @@ struct FbFileMetadata;
 
 namespace impala {
 
+// file_length exists only on trees with the native S3 reader. Older trees still
+// build this header; the length is set when the member is present.
+template <typename FileInfoT>
+inline auto SetScanRangeFileLength(FileInfoT* info, int64_t len, int)
+    -> decltype((void)info->file_length, void()) {
+  info->file_length = len;
+}
+template <typename FileInfoT>
+inline void SetScanRangeFileLength(FileInfoT*, int64_t, long) {}
+
 class ScannerContext;
 class DescriptorTbl;
 class HdfsScanner;
@@ -71,8 +81,10 @@ struct HdfsFileDesc {
       file_format(THdfsFileFormat::TEXT) {}
 
   io::ScanRange::FileInfo GetFileInfo() const {
-    return io::ScanRange::FileInfo{
-        filename.c_str(), fs, mtime, is_encrypted, is_erasure_coded, file_length};
+    io::ScanRange::FileInfo info{
+        filename.c_str(), fs, mtime, is_encrypted, is_erasure_coded};
+    SetScanRangeFileLength(&info, file_length, 0);
+    return info;
   }
 
   /// Connection to the filesystem containing the file.
@@ -639,6 +651,12 @@ class HdfsScanNodeBase : public ScanNode {
   bool IcebergPartitionPassesFilters(int64_t partition_id, const std::string& stats_name,
       const std::vector<FilterContext>& filter_ctxs, HdfsFileDesc* file,
       RuntimeState* state);
+
+  /// Drops an Iceberg file when a min/max or IN_LIST runtime filter does not overlap
+  /// the file's lower/upper bounds. Partition-column filters are left to
+  /// IcebergPartitionPassesFilters.
+  bool IcebergFileBoundsPassFilters(HdfsFileDesc* file,
+      const std::vector<FilterContext>& filter_ctxs);
 
   /// Update book-keeping to skip the scan range if it has been issued but will not be
   /// processed by a scanner. E.g. used to cancel ranges that are filtered out by

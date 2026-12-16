@@ -64,9 +64,19 @@ void RuntimeFilter::Or(RuntimeFilter* other) {
     } else {
       bloom_filter_.Load()->Or(*bloom_filter);
     }
-  } else {
-    DCHECK(is_min_max_filter());
+  } else if (is_min_max_filter()) {
+    DCHECK(min_max_filter_.Load() != nullptr);
     min_max_filter_.Load()->Or(*other->get_min_max());
+  } else {
+    DCHECK(is_in_list_filter());
+    InListFilter* in_list = in_list_filter_.Load();
+    DCHECK(in_list != nullptr);
+    InListFilter* other_list = other->get_in_list_filter();
+    if (other_list == nullptr || other->AlwaysTrue()) {
+      in_list->SetAlwaysTrue();
+    } else {
+      in_list->Or(*other_list);
+    }
   }
 }
 

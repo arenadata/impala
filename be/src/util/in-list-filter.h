@@ -17,6 +17,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <functional>
+#include <vector>
+
 #include <boost/unordered_set.hpp>
 #include <orc/sargs/Literal.hh>
 
@@ -55,9 +59,9 @@ class InListFilter {
 
   std::string DebugString() const noexcept;
 
-  bool ContainsNull() { return contains_null_; }
-  bool AlwaysTrue() { return always_true_; }
-  bool AlwaysFalse() {
+  bool ContainsNull() const { return contains_null_; }
+  bool AlwaysTrue() const { return always_true_; }
+  bool AlwaysFalse() const {
     return !always_true_ && !contains_null_ && total_entries_ == 0;
   }
   static bool AlwaysFalse(const InListFilterPB& filter);
@@ -86,6 +90,32 @@ class InListFilter {
   /// If the first argument is NULL, it is interpreted as a complete filter which
   /// contains all elements, i.e. always true.
   static void ToProtobuf(const InListFilter* filter, InListFilterPB* protobuf);
+
+  /// Unions another local producer's values into this filter. The filter becomes
+  /// always-true when the combined list exceeds the entry limit.
+  virtual void Or(const InListFilter& other) = 0;
+
+  /// Unions 'incoming' into 'accumulated'. Sets always_true when the combined list
+  /// exceeds 'entry_limit'. 'accumulated' may be empty on the first update.
+  static void Union(InListFilterPB* accumulated, const InListFilterPB& incoming,
+      const ColumnType& type, uint32_t entry_limit, ObjectPool* pool,
+      MemTracker* mem_tracker);
+
+  /// True when some stored value v satisfies min <= v <= max. 'min_slot' and
+  /// 'max_slot' are native slot values of 'col_type' (DateValue for DATE,
+  /// StringValue for strings). Always-true filters overlap every range.
+  /// The default returns true so an unsupported type does not drop rows.
+  virtual bool OverlapsRange(const void* min_slot, const void* max_slot,
+      const ColumnType& col_type) const {
+    return true;
+  }
+
+  /// True if 'pred' accepts any stored value. Always-true filters return true.
+  /// The default returns true so a type that cannot be iterated is not used to
+  /// drop a row group.
+  virtual bool AnyValue(const std::function<bool(const void*)>& pred) const {
+    return true;
+  }
 
   /// Return a debug string for 'filter'
   static std::string DebugString(const InListFilterPB& filter);
@@ -116,10 +146,48 @@ class InListFilterImpl : public InListFilter {
   void Insert(const void* val) override;
   void InsertBatch(const ColumnValueBatchPB& batch) override;
   bool Find(const void* val, const ColumnType& col_type) const noexcept override;
+  bool OverlapsRange(const void* min_slot, const void* max_slot,
+      const ColumnType& col_type) const override {
+    if (AlwaysTrue()) return true;
+    if (values_.empty()) return false;
+    T min_v = GetValue(min_slot);
+    T max_v = GetValue(max_slot);
+    if (max_v < min_v) return true;
+    EnsureSorted();
+    auto it = std::lower_bound(sorted_values_.begin(), sorted_values_.end(), min_v);
+    if (it == sorted_values_.end()) return false;
+    return *it <= max_v;
+  }
+
+  bool AnyValue(const std::function<bool(const void*)>& pred) const override {
+    if (AlwaysTrue()) return true;
+    for (const T& value : values_) {
+      if (pred(&value)) return true;
+    }
+    return false;
+  }
 
   void ToProtobuf(InListFilterPB* protobuf) const override;
   void ToOrcLiteralList(std::vector<orc::Literal>* in_list) override {
     for (auto v : values_) in_list->emplace_back(static_cast<int64_t>(v));
+  }
+
+  void Or(const InListFilter& other) override {
+    if (AlwaysTrue()) return;
+    if (other.AlwaysTrue()) {
+      SetAlwaysTrue();
+      return;
+    }
+    if (other.ContainsNull()) Insert(nullptr);
+    const auto* src = dynamic_cast<const InListFilterImpl<T, SLOT_TYPE>*>(&other);
+    if (src == nullptr) {
+      SetAlwaysTrue();
+      return;
+    }
+    for (const T& value : src->values_) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
   }
 
   inline void Reset() {
@@ -133,7 +201,16 @@ class InListFilterImpl : public InListFilter {
     return *reinterpret_cast<const T*>(val);
   }
  private:
+  void EnsureSorted() const {
+    if (sorted_ready_ && sorted_values_.size() == values_.size()) return;
+    sorted_values_.assign(values_.begin(), values_.end());
+    std::sort(sorted_values_.begin(), sorted_values_.end());
+    sorted_ready_ = true;
+  }
+
   std::unordered_set<T> values_;
+  mutable bool sorted_ready_ = false;
+  mutable std::vector<T> sorted_values_;
 };
 
 /// String set that wraps a boost::unordered_set<StringValue> and tracks the total length
@@ -188,9 +265,36 @@ class InListFilterImpl<StringValue, SLOT_TYPE> : public InListFilter {
   void InsertBatch(const ColumnValueBatchPB& batch) override;
   void MaterializeValues() override;
   bool Find(const void* val, const ColumnType& col_type) const noexcept override;
+  bool OverlapsRange(const void* min_slot, const void* max_slot,
+      const ColumnType& col_type) const override;
+  bool AnyValue(const std::function<bool(const void*)>& pred) const override;
 
   void ToProtobuf(InListFilterPB* protobuf) const override;
   void ToOrcLiteralList(std::vector<orc::Literal>* in_list) override;
+
+  void Or(const InListFilter& other) override {
+    if (AlwaysTrue()) return;
+    if (other.AlwaysTrue()) {
+      SetAlwaysTrue();
+      return;
+    }
+    if (other.ContainsNull()) Insert(nullptr);
+    const auto* src =
+        dynamic_cast<const InListFilterImpl<StringValue, SLOT_TYPE>*>(&other);
+    if (src == nullptr) {
+      SetAlwaysTrue();
+      return;
+    }
+    for (const StringValue& value : src->values_.values) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
+    for (const StringValue& value : src->newly_inserted_values_.values) {
+      Insert(&value);
+      if (AlwaysTrue()) return;
+    }
+    MaterializeValues();
+  }
 
   inline void Reset() {
     always_true_ = true;

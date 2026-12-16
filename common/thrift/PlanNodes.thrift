@@ -762,6 +762,11 @@ struct TIcebergMergeNode {
   4: required list<Exprs.TExpr> partition_meta_exprs
   5: required Types.TTupleId merge_action_tuple_id
   6: required Types.TTupleId target_tuple_id
+  // Identity copies placed before and after the case outputs so a UNION tuple,
+  // whose slots are the whole select list, still lines up with MaterializeExprs.
+  // Empty for the single-join plan.
+  7: optional list<Exprs.TExpr> materialize_prefix_exprs
+  8: optional list<Exprs.TExpr> materialize_suffix_exprs
 }
 
 // See PipelineMembership in the frontend for details.
