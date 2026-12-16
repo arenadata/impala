@@ -148,7 +148,10 @@ final class LoopbackSessions implements AutoCloseable {
         Deque<LoopbackSession> idle = idle_.get(user);
         while (idle != null && !idle.isEmpty()) {
           LoopbackSession s = idle.pollFirst();
-          if (!s.isBroken()) return s;
+          if (!s.isBroken()) {
+            s.released = false;
+            return s;
+          }
           broken.add(s);
           decrement(user);
         }
@@ -179,10 +182,21 @@ final class LoopbackSessions implements AutoCloseable {
     }
   }
 
-  /** Gives a borrowed session back; broken ones (and all after close()) are closed. */
+  /**
+   * Gives a borrowed session back; broken ones (and all after close()) are closed. A
+   * second release of a session not borrowed again since is ignored: a guard against a
+   * double release on an error path (pooled twice, two callers would share it). It does
+   * not detect a release by a caller that no longer owns the session (borrowed by
+   * another meanwhile): each caller releases a session once.
+   */
   void release(LoopbackSession session) {
     boolean keep;
     synchronized (this) {
+      if (session.released) {
+        LOG.warn("HS2 loopback session of {} given back twice, ignored", session.user);
+        return;
+      }
+      session.released = true;
       keep = !closed_ && !session.isBroken();
       if (keep) {
         session.touch();

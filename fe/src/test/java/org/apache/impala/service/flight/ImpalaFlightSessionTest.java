@@ -225,6 +225,34 @@ public class ImpalaFlightSessionTest {
     assertEquals("select 1 {mem_limit=1g}", a.query("select 1"));
   }
 
+  /**
+   * A prepared procedure batch ran at prepare time: a USE / SET before its execution
+   * does not run it again (a prepared query is), the execution gets the prepare-time run.
+   */
+  @Test
+  public void testPreparedProcedureNotRunAgainAfterUse() throws Exception {
+    // the kept procedure result holds one session, USE / SET need another
+    server_.close();
+    FlightSqlConfig conf = new FlightSqlConfig();
+    conf.bindHost = "127.0.0.1";
+    conf.port = 0;
+    conf.authMethods = "none";
+    conf.loopbackHost = "127.0.0.1";
+    conf.loopbackPort = hs2_.port;
+    conf.loopbackSsl = false;
+    conf.loopbackDoAs = true;
+    conf.loopbackMaxSessionsPerUser = 2;
+    server_ = ImpalaFlightSqlServer.start(conf);
+    String call = "LPSQL CALL p()";
+    Client a = new Client("alice");
+    FlightSqlClient.PreparedStatement ps = a.sql.prepare(call, a.bearer);
+    a.update("use db2");
+    a.update("set mem_limit=1g");
+    drain(ps.execute(a.bearer), a.bearer, a.sql);
+    assertEquals(1, hs2_.statements.stream().filter(call::equals).count());
+    ps.close(a.bearer);
+  }
+
   /** Each user has its own sessions and states. */
   @Test
   public void testStatesOfUsersAreSeparate() throws Exception {

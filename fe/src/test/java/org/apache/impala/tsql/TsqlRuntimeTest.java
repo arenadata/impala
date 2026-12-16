@@ -73,6 +73,7 @@ public final class TsqlRuntimeTest {
     stringCompareDoesNotCoerce();
     stringPlusConcatenatesDigits();
     ownerCanReplaceAndStrangerCannot();
+    principalOwnerIsTheShortNameUser();
     memoryStoreListsNames();
     if (failed > 0) {
       System.err.println(failed + " test(s) failed");
@@ -538,6 +539,43 @@ public final class TsqlRuntimeTest {
         "default", "dave", store, noCreate).next(null);
     check(step.kind == TsqlRuntime.Kind.FAILED, "create should fail");
     check(step.errorMessage.contains("CREATE"), "dave message was " + step.errorMessage);
+  }
+
+  /**
+   * A procedure created over Kerberos was stored with the full principal; the same user
+   * logged in over LDAP has the short name and still owns it.
+   */
+  private static void principalOwnerIsTheShortNameUser() {
+    String rules = org.apache.hadoop.security.authentication.util.KerberosName.getRules();
+    org.apache.hadoop.security.authentication.util.KerberosName.setRules(
+        "RULE:[1:$1@$0](.*@EXAMPLE\\.COM)s/@.*//\nDEFAULT");
+    try {
+      check("alice".equals(TsqlAccess.shortName("alice@EXAMPLE.COM")),
+          "short name " + TsqlAccess.shortName("alice@EXAMPLE.COM"));
+      check("alice".equals(TsqlAccess.shortName("alice")), "LDAP name");
+      check(TsqlAccess.isOwner("alice@EXAMPLE.COM", "alice"), "principal owner");
+      check(!TsqlAccess.isOwner("alice@EXAMPLE.COM", "bob"), "other user");
+
+      TsqlAccess noReplace = new TsqlAccess() {
+        public boolean canCreate(String database, String user) { return true; }
+        public boolean canReplaceAny(String database, String user) { return false; }
+      };
+      TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+      store.upsert("default", "p", "alice@EXAMPLE.COM",
+          "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END");
+      String replace = "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 2 AS result; END\n";
+      TsqlRuntime.Step step =
+          new TsqlRuntime(batch(replace), "default", "bob", store, noReplace).next(null);
+      check(step.kind == TsqlRuntime.Kind.FAILED, "bob should not replace it");
+      step = new TsqlRuntime(batch(replace), "default", "alice", store, noReplace).next(null);
+      check(step.kind == TsqlRuntime.Kind.FINISHED, "alice replace: " + step.errorMessage);
+      step = new TsqlRuntime("TSQL\nDROP PROCEDURE p;\n", "default", "alice", store,
+          noReplace).next(null);
+      check(step.kind == TsqlRuntime.Kind.FINISHED, "alice drop: " + step.errorMessage);
+      check(store.getOwner("default", "p") == null, "dropped");
+    } finally {
+      org.apache.hadoop.security.authentication.util.KerberosName.setRules(rules);
+    }
   }
 
   private static void memoryStoreListsNames() {
