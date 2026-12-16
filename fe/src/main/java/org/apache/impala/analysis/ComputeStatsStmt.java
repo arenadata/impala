@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -271,8 +272,11 @@ public class ComputeStatsStmt extends StatementBase {
         if (isIncremental_) {
           columnStatsSelectList.add("NDV_NO_FINALIZE(" + colRefSql + ") AS " + colRefSql);
         } else if (isSampling()) {
-          columnStatsSelectList.add(String.format("SAMPLED_NDV(%s, %.10f) AS %s",
-              colRefSql, effectiveSamplePerc_, colRefSql));
+          // Locale.ROOT: the default locale may use a decimal comma (e.g. ru_RU), which
+          // would turn the sample rate into two arguments of SAMPLED_NDV().
+          columnStatsSelectList.add(String.format(Locale.ROOT,
+              "SAMPLED_NDV(%s, %.10f) AS %s", colRefSql, effectiveSamplePerc_,
+              colRefSql));
         } else {
           // Regular (non-incremental) compute stats without sampling.
           columnStatsSelectList.add("NDV(" + colRefSql + ") AS " + colRefSql);
@@ -617,8 +621,9 @@ public class ComputeStatsStmt extends StatementBase {
     String countSql = "COUNT(*)";
     if (isSampling()) {
       // Extrapolate the count based on the effective sampling rate. Add an explicit CAST
-      // to BIGINT, which is the expected data type for row count.
-      countSql = String.format("CAST(ROUND(COUNT(*) / %.10f) AS BIGINT)",
+      // to BIGINT, which is the expected data type for row count. Locale.ROOT keeps the
+      // decimal point under locales with a decimal comma.
+      countSql = String.format(Locale.ROOT, "CAST(ROUND(COUNT(*) / %.10f) AS BIGINT)",
         effectiveSamplePerc_);
     }
     List<String> tableStatsSelectList = Lists.newArrayList(countSql);
