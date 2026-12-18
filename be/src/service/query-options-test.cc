@@ -17,7 +17,11 @@
 
 #include "service/query-options.h"
 
+#include <clocale>
+#include <cstdio>
+
 #include <zstd.h>
+#include <boost/algorithm/string/join.hpp>
 #include <boost/preprocessor/seq/for_each.hpp>
 #include <boost/preprocessor/tuple/to_seq.hpp>
 
@@ -541,6 +545,58 @@ TEST(QueryOptions, MapOptionalDefaultlessToEmptyString) {
   EXPECT_EQ(map["MT_DOP"], "");
   // Has defaults
   EXPECT_EQ(map["EXPLAIN_LEVEL"], "STANDARD");
+}
+
+// TQueryOptionsToMap() output is parsed back by SetQueryOption() (child queries of
+// COMPUTE STATS). Floating-point values must not use the decimal comma of the process
+// locale, or the child query fails with
+// "Failed to parse query option 'AGG_MEM_CORRELATION_FACTOR': 0,500000".
+TEST(QueryOptions, MapRoundTripUnderCommaDecimalLocale) {
+  const char* old_locale = setlocale(LC_NUMERIC, nullptr);
+  ASSERT_TRUE(old_locale != nullptr);
+  const string saved_locale = old_locale;
+  const char* comma_locale = nullptr;
+  // en_DK uses a decimal comma too and is present in images with only English locales.
+  for (const char* name : {"ru_RU.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "en_DK.UTF-8"}) {
+    if (setlocale(LC_NUMERIC, name) != nullptr) {
+      comma_locale = name;
+      break;
+    }
+  }
+  if (comma_locale == nullptr) {
+    GTEST_SKIP() << "No comma-decimal locale (ru_RU, de_DE, fr_FR, en_DK) is installed";
+  }
+  // Make sure the locale really uses a comma, so the test checks what it means to.
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.1f", 0.5);
+  EXPECT_EQ(string("0,5"), string(buf)) << comma_locale;
+
+  TQueryOptions options;
+  options.__set_agg_mem_correlation_factor(0.25);
+  options.__set_runtime_filter_error_rate(0.125);
+  options.__set_broadcast_to_partition_factor(1.5);
+  options.__set_report_skew_limit(2.75);
+  map<string, string> map;
+  TQueryOptionsToMap(options, &map);
+
+  TQueryOptions parsed;
+  vector<string> errors;
+  for (const auto& kv : map) {
+    if (kv.second.empty()) continue;
+    Status status = SetQueryOption(kv.first, kv.second, &parsed, nullptr);
+    if (!status.ok()) errors.push_back(status.GetDetail());
+  }
+  setlocale(LC_NUMERIC, saved_locale.c_str());
+
+  EXPECT_TRUE(errors.empty()) << join(errors, "; ");
+  EXPECT_EQ("0.250000", map["AGG_MEM_CORRELATION_FACTOR"]);
+  EXPECT_EQ("0.125000", map["RUNTIME_FILTER_ERROR_RATE"]);
+  EXPECT_EQ("1.500000", map["BROADCAST_TO_PARTITION_FACTOR"]);
+  EXPECT_EQ("2.750000", map["REPORT_SKEW_LIMIT"]);
+  EXPECT_EQ(0.25, parsed.agg_mem_correlation_factor);
+  EXPECT_EQ(0.125, parsed.runtime_filter_error_rate);
+  EXPECT_EQ(1.5, parsed.broadcast_to_partition_factor);
+  EXPECT_EQ(2.75, parsed.report_skew_limit);
 }
 
 /// Overlay a with b. batch_size is set in both places.

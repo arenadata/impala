@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
@@ -1956,6 +1957,27 @@ public class AnalyzeDDLTest extends FrontendTestBase {
       // changes. Expect a sample between 4 and 6 of the 24 total files.
       Assert.assertTrue(adjustedStmt.getEffectiveSamplingPerc() >= 4.0 / 24);
       Assert.assertTrue(adjustedStmt.getEffectiveSamplingPerc() <= 6.0 / 24);
+
+      // The sampling rate in the child queries must use a decimal point even if the
+      // default locale uses a decimal comma (ru_RU). Otherwise SAMPLED_NDV() gets an
+      // extra argument and the child queries fail to analyze.
+      Locale origLocale = Locale.getDefault();
+      try {
+        Locale.setDefault(new Locale("ru", "RU"));
+        Assert.assertEquals("0,5", String.format("%.1f", 0.5));
+        queryOpts.setCompute_stats_min_sample_size(0);
+        ComputeStatsStmt commaLocaleStmt = checkComputeStatsStmt(
+            "compute stats functional.alltypes tablesample system (10) repeatable(1)",
+            createAnalysisCtx(queryOpts));
+        String expectedRate = String.format(Locale.ROOT, "%.10f",
+            commaLocaleStmt.getEffectiveSamplingPerc());
+        Assert.assertTrue(commaLocaleStmt.getColStatsQuery(),
+            commaLocaleStmt.getColStatsQuery().contains(", " + expectedRate + ")"));
+        Assert.assertTrue(commaLocaleStmt.getTblStatsQuery(),
+            commaLocaleStmt.getTblStatsQuery().contains("/ " + expectedRate + ")"));
+      } finally {
+        Locale.setDefault(origLocale);
+      }
     } finally {
       gflags.setEnable_stats_extrapolation(origEnableStatsExtrapolation);
     }

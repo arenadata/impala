@@ -17,7 +17,9 @@
 
 #include "service/query-options.h"
 
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -82,9 +84,23 @@ static string PrintQueryOptionValue(const T& option) {
   return PrintValue(option);
 }
 
-template <typename T, typename std::enable_if_t<std::is_arithmetic<T>::value>* = nullptr>
+template <typename T, typename std::enable_if_t<std::is_integral<T>::value>* = nullptr>
 static string PrintQueryOptionValue(const T& option) {
   return std::to_string(option);
+}
+
+// std::to_string() formats floating-point values like printf("%f"), which uses the
+// decimal separator of the process C locale (LC_NUMERIC), e.g. "0,500000" under
+// ru_RU.UTF-8. The output of TQueryOptionsToMap() is parsed back by SetQueryOption()
+// (child queries of COMPUTE STATS), which accepts only '.', so format with the classic
+// locale and keep the "%f" form ("0.500000").
+template <typename T,
+    typename std::enable_if_t<std::is_floating_point<T>::value>* = nullptr>
+static string PrintQueryOptionValue(const T& option) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::fixed << std::setprecision(6) << option;
+  return out.str();
 }
 
 static const string& PrintQueryOptionValue(const string& option) {

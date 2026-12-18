@@ -19,8 +19,10 @@
 #include "tsql/tsql-child-query.h"
 
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <utility>
 
 #include "gen-cpp/TCLIService_types.h"
@@ -33,6 +35,18 @@
 using namespace apache::hive::service::cli::thrift;
 
 namespace impala {
+
+// std::to_string(double) is snprintf %f and drops digits; 17 significant digits
+// round-trip. snprintf() and std::to_string() also use the decimal separator of the
+// process C locale (LC_NUMERIC), which follows the environment once the embedded JVM
+// has started, e.g. "0,5" under ru_RU.UTF-8. The FE parses this text as a number, so
+// format with the classic locale. The output is the same as "%.17g" in the C locale.
+string TsqlDoubleText(double v) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(17) << v;
+  return out.str();
+}
 
 namespace {
 
@@ -65,13 +79,6 @@ TSqlValueKind::type ValueKindOf(const TTypeDesc& desc) {
     default:
       return TSqlValueKind::TEXT;
   }
-}
-
-// std::to_string(double) is snprintf %f and drops digits. %.17g round-trips.
-string DoubleText(double v) {
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%.17g", v);
-  return buf;
 }
 
 bool NullBit(const string& nulls, uint32_t row_idx) {
@@ -180,7 +187,7 @@ string CellText(const FetchedCell& cell) {
   if (cell.has_text) return cell.text;
   if (cell.has_bool) return cell.bool_val ? "true" : "false";
   if (cell.has_i64) return std::to_string(cell.i64_val);
-  if (cell.has_double) return DoubleText(cell.double_val);
+  if (cell.has_double) return TsqlDoubleText(cell.double_val);
   return "";
 }
 

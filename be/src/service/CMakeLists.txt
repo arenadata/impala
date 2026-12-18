@@ -146,6 +146,7 @@ add_library(ServiceTests STATIC
   query-options-test.cc
   query-state-record-test.cc
   workload-management-worker-test.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-child-query-test.cc
 )
 add_dependencies(ServiceTests gen-deps)
 
@@ -156,4 +157,5 @@ ADD_UNIFIED_BE_LSAN_TEST(query-options-test QueryOptions.*)
 ADD_UNIFIED_BE_LSAN_TEST(impala-server-test ImpalaServerTest.*)
 ADD_UNIFIED_BE_LSAN_TEST(query-state-record-test QueryStateRecordTest.*)
 ADD_UNIFIED_BE_LSAN_TEST(workload-management-worker-test WorkloadManagementWorkerTest.*)
+ADD_UNIFIED_BE_LSAN_TEST(tsql-child-query-test TsqlChildQuery.*)
 ADD_BE_LSAN_TEST(internal-server-test)
