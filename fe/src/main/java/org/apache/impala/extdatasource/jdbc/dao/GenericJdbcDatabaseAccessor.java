@@ -41,10 +41,6 @@ import org.apache.impala.extdatasource.jdbc.conf.JdbcStorageConfig;
 import org.apache.impala.extdatasource.jdbc.conf.JdbcStorageConfigManager;
 import org.apache.impala.extdatasource.jdbc.exception.JdbcDatabaseAccessException;
 import org.apache.impala.service.BackendConfig;
-import org.apache.impala.service.FeSupport;
-import org.apache.impala.thrift.TCacheJarResult;
-import org.apache.impala.thrift.TErrorCode;
-import org.apache.impala.thrift.TStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -121,10 +117,12 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
 
       LOG.info("Query to execute is [{}]", partitionQuery);
 
+      int fetchSize = getFetchSize(conf);
       conn = dbcpDataSource.getConnection();
+      configureScanConnection(conn, fetchSize);
       ps = conn.prepareStatement(partitionQuery, ResultSet.TYPE_FORWARD_ONLY,
           ResultSet.CONCUR_READ_ONLY);
-      ps.setFetchSize(getFetchSize(conf));
+      ps.setFetchSize(fetchSize);
       rs = ps.executeQuery();
 
       return new JdbcRecordIterator(conn, ps, rs, conf);
@@ -136,6 +134,8 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
     }
   }
 
+  /** Applies driver-specific settings before preparing a scan statement. */
+  protected void configureScanConnection(Connection conn, int fetchSize) throws SQLException {}
 
   @Override
   public void close(Connection connToBeClosed, boolean cleanDbcpDSCache) {
@@ -230,7 +230,7 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
       if (rs != null) {
         rs.close();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       LOG.warn("Caught exception during resultset cleanup.", e);
     }
 
@@ -238,7 +238,7 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
       if (ps != null) {
         ps.close();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       LOG.warn("Caught exception during statement cleanup.", e);
     }
 
@@ -270,14 +270,17 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
       synchronized (this) {
         if (dbcpDataSource == null) {
           Properties props = getConnectionPoolProperties(conf);
-          String jdbcUrl = props.getProperty("url");
-          String username = props.getProperty("username", "-");
-          dataSourceCacheKey = String.format("%s.%s", jdbcUrl, username);
+          dataSourceCacheKey = getDataSourceCacheKey(props);
           Preconditions.checkNotNull(dataSourceCache);
           dbcpDataSource = dataSourceCache.get(dataSourceCacheKey, props);
         }
       }
     }
+  }
+
+  protected String getDataSourceCacheKey(Properties props) {
+    return String.format("%s.%s", props.getProperty("url"),
+        props.getProperty("username", "-"));
   }
 
   protected Properties getConnectionPoolProperties(Configuration conf) {
@@ -301,7 +304,8 @@ public class GenericJdbcDatabaseAccessor implements DatabaseAccessor {
 
     // essential properties
     String jdbcUrl = conf.get(JdbcStorageConfig.JDBC_URL.getPropertyName());
-    boolean precededDelimiter = true;
+    boolean precededDelimiter = !"?".equals(getPropertiesDelimiter(true))
+        || !jdbcUrl.contains("?");
     String jdbcAuth = conf.get(JdbcStorageConfig.JDBC_AUTH.getPropertyName());
     if (!Strings.isNullOrEmpty(jdbcAuth)) {
       jdbcUrl += getPropertiesDelimiter(precededDelimiter) + jdbcAuth;

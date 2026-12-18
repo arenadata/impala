@@ -17,11 +17,43 @@
 
 package org.apache.impala.extdatasource.jdbc.dao;
 
+import java.util.Properties;
+import java.util.regex.Pattern;
+
+import org.apache.hadoop.conf.Configuration;
+
 /**
  * MySQL specific data accessor. This is needed because MySQL JDBC drivers do not support
  * generic LIMIT and OFFSET escape functions
  */
 public class MySqlDatabaseAccessor extends GenericJdbcDatabaseAccessor {
+  private static final Pattern URL_CURSOR_FETCH_PROPERTY = Pattern.compile(
+      "(?:^|&)\\s*useCursorFetch\\s*=", Pattern.CASE_INSENSITIVE);
+  private static final Pattern DBCP_CURSOR_FETCH_PROPERTY = Pattern.compile(
+      "(?:^|;)\\s*useCursorFetch\\s*=", Pattern.CASE_INSENSITIVE);
+
+  @Override
+  protected Properties getConnectionPoolProperties(Configuration conf) {
+    Properties props = super.getConnectionPoolProperties(conf);
+    String driver = props.getProperty("driverClassName");
+    if (getFetchSize(conf) <= 0 || (!"com.mysql.cj.jdbc.Driver".equals(driver)
+        && !"com.mysql.jdbc.Driver".equals(driver))) {
+      return props;
+    }
+
+    String jdbcUrl = props.getProperty("url");
+    int optionsStart = jdbcUrl.indexOf('?');
+    String jdbcOptions = optionsStart < 0 ? "" : jdbcUrl.substring(optionsStart + 1);
+    if (!URL_CURSOR_FETCH_PROPERTY.matcher(jdbcOptions).find()
+        && !DBCP_CURSOR_FETCH_PROPERTY.matcher(
+            props.getProperty("connectionProperties", "")).find()) {
+      // Connector/J needs this connection property in addition to setFetchSize().
+      // Include it in the URL so the pool cache distinguishes the two modes.
+      props.setProperty("url",
+          jdbcUrl + getPropertiesDelimiter(optionsStart < 0) + "useCursorFetch=true");
+    }
+    return props;
+  }
 
   @Override
   protected String addLimitAndOffsetToQuery(String sql, int limit, int offset) {
