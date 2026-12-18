@@ -95,7 +95,7 @@ public class JdbcRecordIterator {
   }
 
   public void next(List<TColumnDesc> colDescs, List<TColumnData> colDatas)
-      throws UnsupportedOperationException {
+      throws JdbcDatabaseAccessException {
     Preconditions.checkState(colDescs.size() == colDatas.size());
     for (int i = 0; i < colDescs.size(); ++i) {
       TColumnType type = colDescs.get(i).getType();
@@ -178,8 +178,9 @@ public class JdbcRecordIterator {
                 scalarType.getType());
         }
         colData.addToIs_null(false);
-      } catch (SQLException throwables) {
-        colData.addToIs_null(true);
+      } catch (SQLException e) {
+        throw new JdbcDatabaseAccessException("Error while reading JDBC column "
+            + colDescs.get(i).getName() + ": " + e.getMessage(), e);
       }
     }
   }
@@ -188,10 +189,9 @@ public class JdbcRecordIterator {
    * Release all DB resources
    */
   public void close() throws JdbcDatabaseAccessException {
-    try {
+    // Close the statement even if closing the result set fails.
+    try (ps) {
       rs.close();
-      ps.close();
-      // Connection is closed in GenericJdbcDatabaseAccessor.close().
     } catch (Exception e) {
       LOGGER.warn("Caught exception while trying to close database objects", e);
       throw new JdbcDatabaseAccessException(
