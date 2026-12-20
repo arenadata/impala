@@ -1,4 +1,4 @@
-# To be verified on a minicluster. Regression test for IMPALA-13932:
+# Regression test for IMPALA-13932:
 # a reused row-batch slot must not be reported as a duplicate target row.
 ====
 ---- QUERY

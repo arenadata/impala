@@ -1,4 +1,3 @@
-# To be verified on a minicluster.
 # Same MERGE with ICEBERG_MERGE_OPTIMIZE_JOIN on and off must leave identical tables.
 ====
 ---- QUERY

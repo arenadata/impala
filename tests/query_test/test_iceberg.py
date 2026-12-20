@@ -2054,7 +2054,7 @@ class TestIcebergV2Table(IcebergTestSuite):
         unique_database)
 
   def test_merge_duplicate_check(self, vector, unique_database):
-    # To be verified on a minicluster. Regression test for IMPALA-13932.
+    # Regression test for IMPALA-13932.
     vector.unset_exec_option('num_nodes')
     self.run_test_case('QueryTest/iceberg-merge-duplicate-check', vector, unique_database)
 
