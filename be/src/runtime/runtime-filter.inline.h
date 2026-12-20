@@ -36,7 +36,8 @@ inline bool RuntimeFilter::AlwaysTrue() const {
       return HasFilter() && min_max_filter_.Load()->AlwaysTrue();
     case TRuntimeFilterType::IN_LIST: {
       InListFilter* filter = in_list_filter_.Load();
-      return HasFilter() && filter != nullptr && filter->AlwaysTrue();
+      // A null in-list filter is complete, the same as InListFilter::ToProtobuf(nullptr).
+      return HasFilter() && (filter == nullptr || filter->AlwaysTrue());
     }
   }
   return false;

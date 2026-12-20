@@ -1714,12 +1714,13 @@ void Coordinator::FilterState::ApplyUpdate(
       // filter once the combined list exceeds the entry limit.
       ColumnType col_type = ColumnType::FromThrift(desc_.src_expr.nodes[0].type);
       const TQueryOptions& options = coord->query_ctx().client_request.query_options;
+      static const int32_t DEFAULT_ENTRY_LIMIT =
+          TQueryOptions().runtime_in_list_filter_entry_limit;
       int32_t entry_limit = options.__isset.runtime_in_list_filter_entry_limit
-          ? options.runtime_in_list_filter_entry_limit : 1024;
+          ? options.runtime_in_list_filter_entry_limit : DEFAULT_ENTRY_LIMIT;
       if (entry_limit < 0) entry_limit = 0;
       InListFilter::Union(&in_list_filter_, params.in_list_filter(), col_type,
-          static_cast<uint32_t>(entry_limit), coord->obj_pool(),
-          coord->filter_mem_tracker_);
+          static_cast<uint32_t>(entry_limit), coord->filter_mem_tracker_);
       if (in_list_filter_.always_true()) {
         always_true_filter_received_ = true;
         DisableAndRelease(coord->filter_mem_tracker_, true);

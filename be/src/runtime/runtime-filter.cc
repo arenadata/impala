@@ -70,9 +70,9 @@ void RuntimeFilter::Or(RuntimeFilter* other) {
   } else {
     DCHECK(is_in_list_filter());
     InListFilter* in_list = in_list_filter_.Load();
-    DCHECK(in_list != nullptr);
+    if (in_list == nullptr) return;
     InListFilter* other_list = other->get_in_list_filter();
-    if (other_list == nullptr || other->AlwaysTrue()) {
+    if (other_list == nullptr || other_list->AlwaysTrue()) {
       in_list->SetAlwaysTrue();
     } else {
       in_list->Or(*other_list);

@@ -98,8 +98,7 @@ class InListFilter {
   /// Unions 'incoming' into 'accumulated'. Sets always_true when the combined list
   /// exceeds 'entry_limit'. 'accumulated' may be empty on the first update.
   static void Union(InListFilterPB* accumulated, const InListFilterPB& incoming,
-      const ColumnType& type, uint32_t entry_limit, ObjectPool* pool,
-      MemTracker* mem_tracker);
+      const ColumnType& type, uint32_t entry_limit, MemTracker* mem_tracker);
 
   /// True when some stored value v satisfies min <= v <= max. 'min_slot' and
   /// 'max_slot' are native slot values of 'col_type' (DateValue for DATE,
@@ -146,6 +145,11 @@ class InListFilterImpl : public InListFilter {
   void Insert(const void* val) override;
   void InsertBatch(const ColumnValueBatchPB& batch) override;
   bool Find(const void* val, const ColumnType& col_type) const noexcept override;
+  void MaterializeValues() override {
+    sorted_values_.assign(values_.begin(), values_.end());
+    std::sort(sorted_values_.begin(), sorted_values_.end());
+  }
+
   bool OverlapsRange(const void* min_slot, const void* max_slot,
       const ColumnType& col_type) const override {
     if (AlwaysTrue()) return true;
@@ -153,10 +157,16 @@ class InListFilterImpl : public InListFilter {
     T min_v = GetValue(min_slot);
     T max_v = GetValue(max_slot);
     if (max_v < min_v) return true;
-    EnsureSorted();
-    auto it = std::lower_bound(sorted_values_.begin(), sorted_values_.end(), min_v);
-    if (it == sorted_values_.end()) return false;
-    return *it <= max_v;
+    // The cache is complete only after MaterializeValues(). Sort a local copy otherwise.
+    std::vector<T> local;
+    const std::vector<T>* sorted = &sorted_values_;
+    if (sorted_values_.size() != values_.size()) {
+      local.assign(values_.begin(), values_.end());
+      std::sort(local.begin(), local.end());
+      sorted = &local;
+    }
+    auto it = std::lower_bound(sorted->begin(), sorted->end(), min_v);
+    return it != sorted->end() && *it <= max_v;
   }
 
   bool AnyValue(const std::function<bool(const void*)>& pred) const override {
@@ -188,12 +198,14 @@ class InListFilterImpl : public InListFilter {
       Insert(&value);
       if (AlwaysTrue()) return;
     }
+    MaterializeValues();
   }
 
   inline void Reset() {
     always_true_ = true;
     contains_null_ = false;
     values_.clear();
+    sorted_values_.clear();
     total_entries_ = 0;
   }
 
@@ -201,16 +213,9 @@ class InListFilterImpl : public InListFilter {
     return *reinterpret_cast<const T*>(val);
   }
  private:
-  void EnsureSorted() const {
-    if (sorted_ready_ && sorted_values_.size() == values_.size()) return;
-    sorted_values_.assign(values_.begin(), values_.end());
-    std::sort(sorted_values_.begin(), sorted_values_.end());
-    sorted_ready_ = true;
-  }
-
   std::unordered_set<T> values_;
-  mutable bool sorted_ready_ = false;
-  mutable std::vector<T> sorted_values_;
+  // Written only by MaterializeValues() and Reset(), before the filter is published.
+  std::vector<T> sorted_values_;
 };
 
 /// String set that wraps a boost::unordered_set<StringValue> and tracks the total length
@@ -286,11 +291,13 @@ class InListFilterImpl<StringValue, SLOT_TYPE> : public InListFilter {
       return;
     }
     for (const StringValue& value : src->values_.values) {
-      Insert(&value);
+      Insert(SLOT_TYPE == TYPE_CHAR ? static_cast<const void*>(value.Ptr())
+                                    : static_cast<const void*>(&value));
       if (AlwaysTrue()) return;
     }
     for (const StringValue& value : src->newly_inserted_values_.values) {
-      Insert(&value);
+      Insert(SLOT_TYPE == TYPE_CHAR ? static_cast<const void*>(value.Ptr())
+                                    : static_cast<const void*>(&value));
       if (AlwaysTrue()) return;
     }
     MaterializeValues();
@@ -301,6 +308,7 @@ class InListFilterImpl<StringValue, SLOT_TYPE> : public InListFilter {
     contains_null_ = false;
     values_.clear();
     newly_inserted_values_.clear();
+    sorted_values_.clear();
     total_entries_ = 0;
   }
 
@@ -315,6 +323,8 @@ class InListFilterImpl<StringValue, SLOT_TYPE> : public InListFilter {
   StringSetWithTotalLen newly_inserted_values_;
   /// Type len for CHAR type.
   int type_len_;
+  // Written only by MaterializeValues() and Reset(), before the filter is published.
+  std::vector<StringValue> sorted_values_;
 };
 }
 

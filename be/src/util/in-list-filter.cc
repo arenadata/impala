@@ -75,6 +75,7 @@ InListFilter* InListFilter::Create(const InListFilterPB& protobuf, ColumnType ty
     uint32_t entry_limit, ObjectPool* pool, MemTracker* mem_tracker) {
   InListFilter* filter = InListFilter::Create(
       std::move(type), entry_limit, pool, mem_tracker, protobuf.contains_null());
+  if (filter == nullptr) return nullptr;
   filter->always_true_ = protobuf.always_true();
   filter->InsertBatch(protobuf.value());
   filter->MaterializeValues();
@@ -82,8 +83,7 @@ InListFilter* InListFilter::Create(const InListFilterPB& protobuf, ColumnType ty
 }
 
 void InListFilter::Union(InListFilterPB* accumulated, const InListFilterPB& incoming,
-    const ColumnType& type, uint32_t entry_limit, ObjectPool* pool,
-    MemTracker* mem_tracker) {
+    const ColumnType& type, uint32_t entry_limit, MemTracker* mem_tracker) {
   DCHECK(accumulated != nullptr);
   if (accumulated->always_true() || incoming.always_true()) {
     accumulated->set_always_true(true);
@@ -96,17 +96,20 @@ void InListFilter::Union(InListFilterPB* accumulated, const InListFilterPB& inco
   }
   if (incoming.value_size() == 0 && !incoming.contains_null()) return;
 
-  bool contains_null = accumulated->contains_null() || incoming.contains_null();
-  InListFilter* filter = Create(*accumulated, type, entry_limit, pool, mem_tracker);
-  if (filter == nullptr) {
+  // Temporary filters live in a local pool and are closed on every path. A string
+  // filter owns a MemPool, so skipping Close() trips the MemPool destructor check.
+  ObjectPool local_pool;
+  InListFilter* merged = Create(*accumulated, type, entry_limit, &local_pool, mem_tracker);
+  InListFilter* other = Create(incoming, type, entry_limit, &local_pool, mem_tracker);
+  if (merged == nullptr || other == nullptr) {
+    accumulated->Clear();
     accumulated->set_always_true(true);
-    accumulated->clear_value();
-    return;
+  } else {
+    merged->Or(*other);
+    ToProtobuf(merged, accumulated);
   }
-  filter->InsertBatch(incoming.value());
-  if (contains_null) filter->Insert(nullptr);
-  filter->MaterializeValues();
-  ToProtobuf(filter, accumulated);
+  if (merged != nullptr) merged->Close();
+  if (other != nullptr) other->Close();
 }
 
 void InListFilter::ToProtobuf(const InListFilter* filter, InListFilterPB* protobuf) {
@@ -156,6 +159,9 @@ void InListFilterImpl<StringValue, SLOT_TYPE>::MaterializeValues() {
       values_.values.insert(
           newly_inserted_values_.values.begin(), newly_inserted_values_.values.end());
     }
+    newly_inserted_values_.clear();
+    sorted_values_.assign(values_.values.begin(), values_.values.end());
+    std::sort(sorted_values_.begin(), sorted_values_.end());
     return;
   }
   uint8_t* buffer = mem_pool_.Allocate(newly_inserted_values_.total_len);
@@ -178,6 +184,8 @@ void InListFilterImpl<StringValue, SLOT_TYPE>::MaterializeValues() {
     }
   }
   newly_inserted_values_.clear();
+  sorted_values_.assign(values_.values.begin(), values_.values.end());
+  std::sort(sorted_values_.begin(), sorted_values_.end());
 }
 
 #define IN_LIST_FILTER_INSERT_BATCH(TYPE, SLOT_TYPE, PB_VAL_METHOD, SET_VAR)             \
@@ -272,13 +280,16 @@ bool InListFilterImpl<StringValue, SLOT_TYPE>::OverlapsRange(const void* min_slo
   const StringValue min_v = GetValue(min_slot, type_len_);
   const StringValue max_v = GetValue(max_slot, type_len_);
   if (max_v < min_v) return true;
-  vector<StringValue> sorted;
-  sorted.reserve(values_.size());
-  for (const StringValue& value : values_.values) sorted.push_back(value);
-  std::sort(sorted.begin(), sorted.end());
-  auto it = std::lower_bound(sorted.begin(), sorted.end(), min_v);
-  if (it == sorted.end()) return false;
-  return *it <= max_v;
+  // The cache is complete only after MaterializeValues(). Sort a local copy otherwise.
+  vector<StringValue> local;
+  const vector<StringValue>* sorted = &sorted_values_;
+  if (sorted_values_.size() != values_.size()) {
+    local.assign(values_.values.begin(), values_.values.end());
+    std::sort(local.begin(), local.end());
+    sorted = &local;
+  }
+  auto it = std::lower_bound(sorted->begin(), sorted->end(), min_v);
+  return it != sorted->end() && *it <= max_v;
 }
 
 template bool InListFilterImpl<StringValue, TYPE_STRING>::OverlapsRange(
