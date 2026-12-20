@@ -40,6 +40,12 @@ under the License.
       to plan the historical inner or full outer join.
     </p>
     <p>
+      Setting the option to <codeph>false</codeph> changes only the join. Duplicate
+      detection still identifies a target row by data file and position, so an
+      insert-only <codeph>MERGE</codeph> whose source matches one target row twice
+      fails with <codeph>Duplicate row found</codeph> with either value.
+    </p>
+    <p>
       <b>Type:</b> BOOLEAN
     </p>
     <p>

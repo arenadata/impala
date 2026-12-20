@@ -112,8 +112,12 @@ WHEN NOT MATCHED THEN
       uses an inner join. <codeph>WHEN NOT MATCHED</codeph> without
       <codeph>WHEN NOT MATCHED BY SOURCE</codeph> uses a right outer join, so
       runtime filters can prune the target scan. The opposite shape uses a left
-      outer join, so the source can be broadcast. Both shapes together stay a
-      full outer join. <codeph>ICEBERG_MERGE_OPTIMIZE_JOIN=false</codeph>
+      outer join, so the source can be broadcast. When both shapes are present and
+      every <codeph>WHEN NOT MATCHED BY SOURCE</codeph> clause has a predicate on the
+      target only, Impala plans a <codeph>UNION ALL</codeph> of a right outer join for
+      the matched and inserted rows and a left anti join for the unmatched target rows.
+      Otherwise both shapes stay a full outer join.
+      <codeph>ICEBERG_MERGE_OPTIMIZE_JOIN=false</codeph>
       restores the historical inner or full outer join. Put partition columns
       in the <codeph>ON</codeph> clause, sort the target by the merge key, run
       <codeph>COMPUTE STATS</codeph> on the source, and on a cluster set
