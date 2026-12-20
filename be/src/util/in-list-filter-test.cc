@@ -20,10 +20,15 @@
 
 #include "exec/iceberg-file-bounds.h"
 
+#include <atomic>
 #include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "runtime/date-value.h"
 #include "runtime/test-env.h"
+#include "util/min-max-filter.h"
 
 using namespace impala;
 
@@ -328,7 +333,7 @@ TEST(InListFilterTest, UnionMergesProducersAndDropsOverTheLimit) {
   second->Insert(&c);
   InListFilterPB incoming;
   InListFilter::ToProtobuf(second, &incoming);
-  InListFilter::Union(&accumulated, incoming, col_type, 4, &obj_pool, &mem_tracker);
+  InListFilter::Union(&accumulated, incoming, col_type, 4, &mem_tracker);
   EXPECT_FALSE(accumulated.always_true());
   EXPECT_EQ(3, accumulated.value_size());
 
@@ -339,7 +344,7 @@ TEST(InListFilterTest, UnionMergesProducersAndDropsOverTheLimit) {
   third->Insert(&e);
   InListFilterPB overflow;
   InListFilter::ToProtobuf(third, &overflow);
-  InListFilter::Union(&accumulated, overflow, col_type, 4, &obj_pool, &mem_tracker);
+  InListFilter::Union(&accumulated, overflow, col_type, 4, &mem_tracker);
   EXPECT_TRUE(accumulated.always_true());
 }
 
@@ -367,4 +372,185 @@ TEST(InListFilterTest, IcebergFileBoundsRejectKeysOutsideTheFile) {
   int64_t far = 1000;
   outside->Insert(&far);
   EXPECT_FALSE(IcebergBoundsOverlapInList(outside, col_type, lower_slot, upper_slot));
+}
+
+TEST(InListFilterTest, OverlapsRangeIsSafeAcrossThreads) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* f = InListFilter::Create(col_type, 1024, &obj_pool, &mem_tracker);
+  for (int64_t k = 0; k < 1000; k += 7) f->Insert(&k);
+  f->MaterializeValues();
+  std::atomic<int> mismatches{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&]() {
+      for (int64_t lo = 0; lo < 1000; ++lo) {
+        int64_t hi = lo + 3;
+        bool expected = false;
+        for (int64_t v = lo; v <= hi; ++v) expected |= (v % 7 == 0 && v < 1000);
+        if (f->OverlapsRange(&lo, &hi, col_type) != expected) ++mismatches;
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  EXPECT_EQ(0, mismatches.load());
+}
+
+TEST(InListFilterTest, StringUnionDoesNotDoubleCount) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_STRING);
+  InListFilter* first = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  StringValue a("a");
+  StringValue b("b");
+  first->Insert(&a);
+  first->Insert(&b);
+  first->MaterializeValues();
+  InListFilterPB accumulated;
+  InListFilter::ToProtobuf(first, &accumulated);
+
+  InListFilter* second = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  StringValue c("c");
+  second->Insert(&b);
+  second->Insert(&c);
+  second->MaterializeValues();
+  InListFilterPB incoming;
+  InListFilter::ToProtobuf(second, &incoming);
+  InListFilter::Union(&accumulated, incoming, col_type, 8, &mem_tracker);
+  EXPECT_FALSE(accumulated.always_true());
+  EXPECT_EQ(3, accumulated.value_size());
+}
+
+TEST(InListFilterTest, StringUnionReleasesMemory) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_STRING);
+  InListFilterPB accumulated;
+  for (int i = 0; i < 4; ++i) {
+    InListFilter* f = InListFilter::Create(col_type, 32, &obj_pool, &mem_tracker);
+    std::string text = "value-" + std::to_string(i);
+    StringValue v(text.c_str());
+    f->Insert(&v);
+    f->MaterializeValues();
+    InListFilterPB incoming;
+    InListFilter::ToProtobuf(f, &incoming);
+    InListFilter::Union(&accumulated, incoming, col_type, 32, &mem_tracker);
+    f->Close();
+  }
+  EXPECT_FALSE(accumulated.always_true());
+  EXPECT_EQ(4, accumulated.value_size());
+  EXPECT_EQ(0, mem_tracker.consumption());
+}
+
+TEST(InListFilterTest, CharOrCopiesTheValueNotTheHeader) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type = ColumnType::CreateCharType(20);
+  char left_buf[20];
+  char right_buf[20];
+  memset(left_buf, 'a', sizeof(left_buf));
+  memset(right_buf, 'b', sizeof(right_buf));
+  InListFilter* left = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  InListFilter* right = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  left->Insert(left_buf);
+  right->Insert(right_buf);
+  left->MaterializeValues();
+  right->MaterializeValues();
+  left->Or(*right);
+  EXPECT_FALSE(left->AlwaysTrue());
+  EXPECT_TRUE(left->Find(left_buf, col_type));
+  EXPECT_TRUE(left->Find(right_buf, col_type));
+  left->Close();
+  right->Close();
+}
+
+TEST(InListFilterTest, StringOrMergesValues) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_STRING);
+  InListFilter* left = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  InListFilter* right = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  StringValue a("alpha");
+  StringValue b("beta");
+  left->Insert(&a);
+  right->Insert(&b);
+  left->MaterializeValues();
+  right->MaterializeValues();
+  left->Or(*right);
+  EXPECT_TRUE(left->Find(&a, col_type));
+  EXPECT_TRUE(left->Find(&b, col_type));
+  left->Close();
+  right->Close();
+}
+
+TEST(InListFilterTest, AnyValueVisitsStoredValues) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* f = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  int64_t three = 3;
+  int64_t five = 5;
+  f->Insert(&three);
+  f->Insert(&five);
+  EXPECT_TRUE(f->AnyValue([](const void* v) {
+    return *reinterpret_cast<const int64_t*>(v) == 5;
+  }));
+  EXPECT_FALSE(f->AnyValue([](const void* v) {
+    return *reinterpret_cast<const int64_t*>(v) == 9;
+  }));
+}
+
+TEST(InListFilterTest, DateOverlapsRange) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_DATE);
+  InListFilter* f = InListFilter::Create(col_type, 8, &obj_pool, &mem_tracker);
+  DateValue day(100);
+  f->Insert(&day);
+  f->MaterializeValues();
+  DateValue lo(90);
+  DateValue hi(110);
+  EXPECT_TRUE(f->OverlapsRange(&lo, &hi, col_type));
+  DateValue far_lo(200);
+  DateValue far_hi(210);
+  EXPECT_FALSE(f->OverlapsRange(&far_lo, &far_hi, col_type));
+}
+
+TEST(InListFilterTest, EntryLimitZeroIsAlwaysTrue) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  ColumnType col_type(TYPE_BIGINT);
+  InListFilter* f = InListFilter::Create(col_type, 0, &obj_pool, &mem_tracker);
+  int64_t key = 1;
+  f->Insert(&key);
+  EXPECT_TRUE(f->AlwaysTrue());
+}
+
+TEST(InListFilterTest, IcebergMinMaxBoundsDoNotOverflow) {
+  MemTracker mem_tracker;
+  ObjectPool obj_pool;
+  {
+    ColumnType t(TYPE_INT);
+    int32_t lo = -2000000000;
+    int32_t hi = 2000000000;
+    int32_t key = 5;
+    MinMaxFilter* f = MinMaxFilter::Create(t, &obj_pool, &mem_tracker);
+    f->Insert(&key);
+    f->MaterializeValues();
+    EXPECT_TRUE(IcebergBoundsOverlapMinMax(f, t, &lo, &hi));
+    int32_t far_lo = 10;
+    int32_t far_hi = 2000000000;
+    EXPECT_FALSE(IcebergBoundsOverlapMinMax(f, t, &far_lo, &far_hi));
+  }
+  {
+    ColumnType t(TYPE_BIGINT);
+    int64_t lo = -5000000000000000000LL;
+    int64_t hi = 5000000000000000000LL;
+    int64_t key = 5;
+    MinMaxFilter* f = MinMaxFilter::Create(t, &obj_pool, &mem_tracker);
+    f->Insert(&key);
+    f->MaterializeValues();
+    EXPECT_TRUE(IcebergBoundsOverlapMinMax(f, t, &lo, &hi));
+  }
 }

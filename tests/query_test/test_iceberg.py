@@ -2050,7 +2050,6 @@ class TestIcebergV2Table(IcebergTestSuite):
     self.run_test_case('QueryTest/iceberg-merge-star', vector, unique_database)
 
   def test_merge_join_optimization(self, vector, unique_database):
-    # To be verified on a minicluster.
     self.run_test_case('QueryTest/iceberg-merge-join-optimization', vector,
         unique_database)
 

@@ -247,7 +247,6 @@ class TestBloomFiltersOnParquet(ImpalaTestSuite):
       unique_database, test_file_vars=DEFAULT_VARS)
 
   def test_iceberg_merge_runtime_filter(self, vector, unique_database):
-    # To be verified on a minicluster.
     self.run_test_case('QueryTest/iceberg-merge-runtime-filter', vector,
       unique_database, test_file_vars=DEFAULT_VARS)
 
@@ -400,6 +399,41 @@ class TestInListFilters(ImpalaTestSuite):
     vector.set_exec_option('enabled_runtime_filter_types', 'in_list')
     vector.set_exec_option('runtime_filter_wait_time_ms', WAIT_TIME_MS)
     self.run_test_case('QueryTest/in_list_filters', vector)
+
+
+class TestInListFiltersPartitioned(ImpalaTestSuite):
+  @classmethod
+  def get_workload(cls):
+    return 'functional-query'
+
+  @classmethod
+  def add_test_dimensions(cls):
+    super(TestInListFiltersPartitioned, cls).add_test_dimensions()
+    cls.ImpalaTestMatrix.add_constraint(
+        lambda v: v.get_value('table_format').file_format in ['orc', 'parquet'])
+    if build_runs_slowly:
+      add_mandatory_exec_option(cls, "async_codegen", 1)
+
+  def test_in_list_filters_partitioned(self, vector):
+    # Compare each partitioned join with the same query run without runtime filters.
+    # chars_tiny.cl is CHAR(140), which exercises the CHAR Or() path.
+    queries = [
+        'select STRAIGHT_JOIN count(*) from chars_tiny a join [SHUFFLE] chars_tiny b '
+        'on a.cl = b.cl',
+        'select STRAIGHT_JOIN count(*) from alltypes a join [SHUFFLE] alltypestiny b '
+        'on a.string_col = b.string_col',
+    ]
+    for query in queries:
+      vector.unset_exec_option('enabled_runtime_filter_types')
+      vector.set_exec_option('runtime_filter_mode', 'off')
+      expected = self.execute_scalar(query, vector.get_value('exec_option'))
+      vector.set_exec_option('runtime_filter_mode', 'global')
+      vector.set_exec_option('enabled_runtime_filter_types', 'in_list')
+      vector.set_exec_option('runtime_filter_wait_time_ms', WAIT_TIME_MS)
+      vector.set_exec_option('mt_dop', 4)
+      actual = self.execute_scalar(query, vector.get_value('exec_option'))
+      assert actual == expected, '%s: in-list result %s != unfiltered %s' % (
+          query, actual, expected)
 
 
 # Apply Bloom filter, Minmax filter and IN-list filters

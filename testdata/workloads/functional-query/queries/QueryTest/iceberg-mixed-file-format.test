@@ -38,3 +38,15 @@ where m.int_col = 1 and s.user = 'Alex';
 ---- TYPES
 STRING
 ====
+---- QUERY
+set MINMAX_FILTER_THRESHOLD=0.5;
+set ORC_READ_STATISTICS=false;
+select m.string_col
+from functional_parquet.iceberg_mixed_file_format_part m
+join functional_parquet.iceberg_non_partitioned s on m.int_col = s.id
+where m.int_col = 2 and s.user = 'Lisa';
+---- RESULTS
+'orc'
+---- TYPES
+STRING
+====

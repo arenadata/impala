@@ -1,4 +1,3 @@
-# To be verified on a minicluster.
 # A right-outer MERGE must reject target files that cannot match the source.
 ====
 ---- QUERY
@@ -13,4 +12,70 @@ merge into tgt_part t using src_few s on t.p = s.p and t.id = s.id
   when not matched then insert values (s.id, s.p, s.v);
 ---- RUNTIME_PROFILE
 row_regex: .*Files rejected: [1-9].*
+====
+---- QUERY
+# File bounds: each insert writes one file with its own id range.
+create table tgt_sorted (id bigint, v string) sort by (id) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_sorted select id, 'a' from functional.alltypes where id < 100;
+insert into tgt_sorted select id, 'b' from functional.alltypes where id between 1000 and 1099;
+insert into tgt_sorted select id, 'c' from functional.alltypes where id between 2000 and 2099;
+create table src_sorted as select cast(1050 as bigint) id, 'z' v;
+SET RUNTIME_FILTER_WAIT_TIME_MS=$RUNTIME_FILTER_WAIT_TIME_MS;
+merge into tgt_sorted t using src_sorted s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+---- RUNTIME_PROFILE
+row_regex: .*Files rejected: [1-9].*
+====
+---- QUERY
+create table tgt_sorted_inl (id bigint, v string) sort by (id) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_sorted_inl select id, 'a' from functional.alltypes where id < 100;
+insert into tgt_sorted_inl select id, 'b' from functional.alltypes where id between 1000 and 1099;
+insert into tgt_sorted_inl select id, 'c' from functional.alltypes where id between 2000 and 2099;
+create table src_sorted_inl as select cast(1050 as bigint) id, 'z' v;
+set enabled_runtime_filter_types=BLOOM,MIN_MAX,IN_LIST;
+SET RUNTIME_FILTER_WAIT_TIME_MS=$RUNTIME_FILTER_WAIT_TIME_MS;
+merge into tgt_sorted_inl t using src_sorted_inl s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+---- RUNTIME_PROFILE
+row_regex: .*Files rejected: [1-9].*
+====
+---- QUERY
+# A wide INT file must keep the matching row. Dropping it inserts the key again.
+create table tgt_wide_int (id int, v string) sort by (id) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_wide_int values (-2000000000, 'lo'), (5, 'old'), (2000000000, 'hi');
+create table src_wide_int as select 5 id, 'new' v;
+SET RUNTIME_FILTER_WAIT_TIME_MS=$RUNTIME_FILTER_WAIT_TIME_MS;
+merge into tgt_wide_int t using src_wide_int s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select id, v from tgt_wide_int order by id, v;
+---- RESULTS
+-2000000000,'lo'
+5,'new'
+2000000000,'hi'
+---- TYPES
+INT, STRING
+====
+---- QUERY
+create table tgt_wide_big (id bigint, v string) sort by (id) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_wide_big values
+  (-5000000000000000000, 'lo'), (5, 'old'), (5000000000000000000, 'hi');
+create table src_wide_big as select cast(5 as bigint) id, 'new' v;
+SET RUNTIME_FILTER_WAIT_TIME_MS=$RUNTIME_FILTER_WAIT_TIME_MS;
+merge into tgt_wide_big t using src_wide_big s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select id, v from tgt_wide_big order by id, v;
+---- RESULTS
+-5000000000000000000,'lo'
+5,'new'
+5000000000000000000,'hi'
+---- TYPES
+BIGINT, STRING
 ====
