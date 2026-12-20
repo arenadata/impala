@@ -866,43 +866,40 @@ SlotDescriptor* HdfsParquetScanner::InListTargetSlot(const RuntimeFilter* filter
   return nullptr;
 }
 
-bool HdfsParquetScanner::InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
-    SchemaNode* node, const ColumnType& col_type, InListFilter* in_list) {
-  if (node == nullptr || node->element == nullptr) return false;
-  if (col_type.type == TYPE_DATE) return false;
-  if (!IsParquetBloomFilterSupported(node->element->type, col_type)) return false;
+Status HdfsParquetScanner::InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
+    SchemaNode* node, const ColumnType& col_type, InListFilter* in_list, bool* reject) {
+  *reject = false;
+  if (node == nullptr || node->element == nullptr) return Status::OK();
+  if (col_type.type == TYPE_DATE) return Status::OK();
+  if (!IsParquetBloomFilterSupported(node->element->type, col_type)) return Status::OK();
   const int col_idx = node->col_idx;
-  if (col_idx < 0 || col_idx >= static_cast<int>(row_group.columns.size())) return false;
+  if (col_idx < 0 || col_idx >= static_cast<int>(row_group.columns.size())) {
+    return Status::OK();
+  }
   const parquet::ColumnChunk& col_chunk = row_group.columns[col_idx];
   if (!col_chunk.__isset.meta_data || !col_chunk.meta_data.__isset.bloom_filter_offset
       || IsDictionaryEncoded(col_chunk.meta_data)) {
-    return false;
+    return Status::OK();
   }
 
   parquet::BloomFilterHeader bloom_filter_header;
   ScopedBuffer header_buffer(scan_node_->mem_tracker());
   uint32_t header_size = 0;
-  if (!ReadBloomFilterHeader(col_chunk.meta_data.bloom_filter_offset, &header_buffer,
-          &header_size, &bloom_filter_header).ok()
-      || !ValidateBloomFilterHeader(bloom_filter_header).ok()) {
-    return false;
-  }
+  RETURN_IF_ERROR(ReadBloomFilterHeader(col_chunk.meta_data.bloom_filter_offset,
+      &header_buffer, &header_size, &bloom_filter_header));
+  RETURN_IF_ERROR(ValidateBloomFilterHeader(bloom_filter_header));
   ScopedBuffer data_buffer(scan_node_->mem_tracker());
   if (bloom_filter_header.numBytes <= 0
       || !data_buffer.TryAllocate(bloom_filter_header.numBytes)) {
-    return false;
+    return Status::OK();
   }
   const uint32_t data_already_read = header_buffer.Size() - header_size;
   memcpy(data_buffer.buffer(), header_buffer.buffer() + header_size, data_already_read);
   const uint32_t data_to_read = bloom_filter_header.numBytes - data_already_read;
-  if (!ReadToBuffer(col_chunk.meta_data.bloom_filter_offset + header_buffer.Size(),
-          data_buffer.buffer() + data_already_read, data_to_read).ok()) {
-    return false;
-  }
+  RETURN_IF_ERROR(ReadToBuffer(col_chunk.meta_data.bloom_filter_offset + header_buffer.Size(),
+      data_buffer.buffer() + data_already_read, data_to_read));
   ParquetBloomFilter bloom_filter;
-  if (!bloom_filter.Init(data_buffer.buffer(), data_buffer.Size(), false).ok()) {
-    return false;
-  }
+  RETURN_IF_ERROR(bloom_filter.Init(data_buffer.buffer(), data_buffer.Size(), false));
   const bool hit = in_list->AnyValue([&](const void* value) {
     vector<uint8_t> storage;
     uint8_t* ptr = nullptr;
@@ -912,7 +909,8 @@ bool HdfsParquetScanner::InListBloomRejectsRowGroup(const parquet::RowGroup& row
     if (!converted.ok() || ptr == nullptr) return true;
     return bloom_filter.Find(ParquetBloomFilter::Hash(ptr, len));
   });
-  return !hit;
+  *reject = !hit;
+  return Status::OK();
 }
 
 Status HdfsParquetScanner::EvaluateInListForRowGroup(
@@ -951,22 +949,27 @@ Status HdfsParquetScanner::EvaluateInListForRowGroup(
       continue;
     }
 
+    // Parquet blooms do not index NULLs. A filter that contains NULL matches NULL
+    // rows, so the bloom fallback must not run when the row group may contain them.
+    int64_t null_count = 0;
+    const bool null_count_known = stats_reader.ReadNullCountStat(&null_count);
+    if (in_list->ContainsNull() && (!null_count_known || null_count > 0)) {
+      ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 0);
+      continue;
+    }
+
     memset(min_buf, 0, sizeof(min_buf));
     memset(max_buf, 0, sizeof(max_buf));
     if (!stats_reader.ReadMinMaxFromThrift(min_buf, max_buf)) {
-      if (InListBloomRejectsRowGroup(row_group, node, slot->type(), in_list)) {
+      bool reject = false;
+      RETURN_IF_ERROR(InListBloomRejectsRowGroup(
+          row_group, node, slot->type(), in_list, &reject));
+      if (reject) {
         *skip_row_group = true;
         ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 1);
         COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
         return Status::OK();
       }
-      continue;
-    }
-
-    int64_t null_count = 0;
-    const bool null_count_known = stats_reader.ReadNullCountStat(&null_count);
-    if (in_list->ContainsNull() && (!null_count_known || null_count > 0)) {
-      ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 0);
       continue;
     }
     if (!in_list->OverlapsRange(min_buf, max_buf, slot->type())) {

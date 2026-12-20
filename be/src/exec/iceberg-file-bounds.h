@@ -31,6 +31,8 @@ namespace impala {
 /// Decodes an Iceberg lower/upper bound into a native slot value. Integers, floats
 /// and dates are little-endian, matching the Iceberg single-value serialization.
 /// Strings point at 'data' for the duration of the caller's comparison.
+/// TINYINT, SMALLINT, TIMESTAMP and DECIMAL bounds are not decoded. A failed
+/// decode keeps the file.
 inline bool DecodeIcebergBound(const uint8_t* data, int len, const ColumnType& type,
     void* slot) {
   if (data == nullptr || slot == nullptr || len <= 0) return false;
@@ -54,25 +56,9 @@ inline bool DecodeIcebergBound(const uint8_t* data, int len, const ColumnType& t
     case TYPE_BIGINT:
     case TYPE_FLOAT:
     case TYPE_DOUBLE:
-      if (len != static_cast<int>(type.GetSlotSize()) &&
-          !((type.type == TYPE_FLOAT && len == 4) ||
-            (type.type == TYPE_DOUBLE && len == 8) ||
-            (type.type == TYPE_BIGINT && len == 8))) {
-        return false;
-      }
-      if (type.type == TYPE_BIGINT && len == 8) {
-        memcpy(slot, data, 8);
-        return true;
-      }
-      if (type.type == TYPE_FLOAT && len == 4) {
-        memcpy(slot, data, 4);
-        return true;
-      }
-      if (type.type == TYPE_DOUBLE && len == 8) {
-        memcpy(slot, data, 8);
-        return true;
-      }
-      return false;
+      if (len != type.GetSlotSize()) return false;
+      memcpy(slot, data, len);
+      return true;
     case TYPE_DATE: {
       if (len != 4) return false;
       int32_t days = 0;
@@ -82,21 +68,24 @@ inline bool DecodeIcebergBound(const uint8_t* data, int len, const ColumnType& t
     }
     case TYPE_STRING:
     case TYPE_VARCHAR:
-    case TYPE_CHAR:
       reinterpret_cast<StringValue*>(slot)->Assign(
           reinterpret_cast<char*>(const_cast<uint8_t*>(data)), len);
       return true;
+    case TYPE_CHAR:
+      // Iceberg has no CHAR type, and the CHAR in-list slot layout differs.
+      return false;
     default:
       return false;
   }
 }
 
 inline bool IcebergBoundsOverlapMinMax(MinMaxFilter* filter, const ColumnType& type,
-    const void* lower, const void* upper) {
+    void* lower, void* upper) {
   if (filter == nullptr || filter->AlwaysTrue()) return true;
   if (filter->AlwaysFalse()) return false;
-  return filter->ComputeOverlapRatio(
-      type, const_cast<void*>(lower), const_cast<void*>(upper)) > 0.0f;
+  // EvalOverlap, not ComputeOverlapRatio() > 0. For a wide INT or BIGINT range the
+  // ratio's denominator overflows and goes negative, which would drop a matching file.
+  return filter->EvalOverlap(type, lower, upper);
 }
 
 inline bool IcebergBoundsOverlapInList(const InListFilter* filter, const ColumnType& type,

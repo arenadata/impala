@@ -70,6 +70,7 @@ import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ByteBuffers;
 import org.apache.impala.analysis.Analyzer;
 import org.apache.impala.analysis.Expr;
 import org.apache.impala.analysis.FunctionCallExpr;
@@ -703,8 +704,20 @@ public class IcebergUtil {
   }
 
   private static TableScan newScan(FeIcebergTable table) {
-    TableScan scan = table.getIcebergApiTable().newScan();
-    return scan.caseSensitive(false);
+    TableScan scan = table.getIcebergApiTable().newScan().caseSensitive(false);
+    List<String> boundColumns = boundColumnNames(table);
+    // Without this Iceberg drops lower/upper bounds and createColumnBounds() sees null.
+    return boundColumns.isEmpty() ? scan : scan.includeColumnStats(boundColumns);
+  }
+
+  private static List<String> boundColumnNames(FeIcebergTable feTbl) {
+    Schema schema = feTbl.getIcebergApiTable().schema();
+    List<String> names = new ArrayList<>();
+    for (int id : boundFieldIds(feTbl)) {
+      String name = schema.findColumnName(id);
+      if (name != null) names.add(name);
+    }
+    return names;
   }
 
   /**
@@ -1124,8 +1137,8 @@ public class IcebergUtil {
       ByteBuffer lo = lower.get(fieldId);
       ByteBuffer hi = upper.get(fieldId);
       if (lo == null || hi == null) continue;
-      byte[] loBytes = copyBytes(lo);
-      byte[] hiBytes = copyBytes(hi);
+      byte[] loBytes = ByteBuffers.toByteArray(lo);
+      byte[] hiBytes = ByteBuffers.toByteArray(hi);
       if (loBytes.length == 0 || hiBytes.length == 0) continue;
       offsets.add(createColumnBound(fbb, fieldId, loBytes, hiBytes));
     }
@@ -1166,14 +1179,6 @@ public class IcebergUtil {
     FbIcebergColumnStats.addLowerBound(fbb, lowerOffset);
     FbIcebergColumnStats.addUpperBound(fbb, upperOffset);
     return FbIcebergColumnStats.endFbIcebergColumnStats(fbb);
-  }
-
-  private static byte[] copyBytes(ByteBuffer buf) {
-    ByteBuffer dup = buf.duplicate();
-    if (!dup.hasRemaining() && dup.limit() > 0) dup.rewind();
-    byte[] out = new byte[dup.remaining()];
-    dup.get(out);
-    return out;
   }
 
   private static int createPartitionKeys(FeIcebergTable feTbl, FlatBufferBuilder fbb,

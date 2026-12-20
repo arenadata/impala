@@ -622,9 +622,10 @@ class HdfsParquetScanner : public HdfsColumnarScanner {
   /// applied to column statistics.
   SlotDescriptor* InListTargetSlot(const RuntimeFilter* filter);
 
-  /// True when a Parquet Bloom filter is present and no IN_LIST key hits it.
-  bool InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
-      SchemaNode* node, const ColumnType& col_type, InListFilter* in_list);
+  /// Sets 'reject' when a Parquet Bloom filter is present and no IN_LIST key hits it.
+  /// Read, header, and init errors are returned. A failed allocation does not prune.
+  Status InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
+      SchemaNode* node, const ColumnType& col_type, InListFilter* in_list, bool* reject);
 
   /// Return true if filter 'minmax_filter' of fitler id 'filter_id' is too close to
   /// column min/max stats available at the target desc entry targets[0] in

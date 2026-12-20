@@ -1288,8 +1288,13 @@ public final class RuntimeFilterGenerator {
           Preconditions.checkState(
               enabledRuntimeFilterTypes.contains(TRuntimeFilterType.IN_LIST),
               "IN_LIST filters should not be generated!");
-          // Parquet applies the key set to row-group and page min/max. ORC still
-          // pushes the list into its search argument.
+          Set<HdfsFileFormat> formats = ((HdfsScanNode) scanNode).getFileFormats();
+          // ORC pushes the list into its search argument. Parquet uses it for row-group
+          // and page min/max. No other scanner reads it.
+          if (!formats.contains(HdfsFileFormat.ORC)
+              && !formats.contains(HdfsFileFormat.PARQUET)) {
+            continue;
+          }
         }
       } else {
         // assign filters to KuduScanNode
