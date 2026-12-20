@@ -24,10 +24,13 @@ import static org.junit.Assert.assertTrue;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 
 import org.junit.Test;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 /**
  * Catalog-free coverage of the MERGE join choice. Planner tests that need the
@@ -56,27 +59,46 @@ public class IcebergMergeJoinSelectionTest {
 
   @Test
   public void testCanSplitNotMatchedBySource() {
+    String[] tgt = {"tgt"};
+    String[] src = {"src"};
+    Set<String> cols = ImmutableSet.of("id", "s");
+    Predicate<List<String>> p = path -> IcebergMergeImpl.isTargetPath(path, tgt, src, cols);
+
+    assertTrue(p.test(ImmutableList.of("tgt", "id")));
+    assertTrue(p.test(ImmutableList.of("tgt", "s", "f")));
+    assertFalse(p.test(ImmutableList.of("src", "s", "f")));
+    assertTrue(p.test(ImmutableList.of("id")));
+    assertFalse(p.test(ImmutableList.of("src_only")));
+    assertFalse(p.test(ImmutableList.of("src_col")));
+    assertTrue(IcebergMergeImpl.isTargetPath(ImmutableList.of("db", "t", "id"),
+        new String[] {"db.t", "t"}, src, cols));
+
     List<Expr> targetOnly = ImmutableList.<Expr>of(
         new SlotRef(ImmutableList.of("tgt", "id")));
     List<Expr> sourceCol = ImmutableList.<Expr>of(
         new SlotRef(ImmutableList.of("src", "id")));
     List<Expr> unqualified = ImmutableList.<Expr>of(new SlotRef(ImmutableList.of("id")));
+    List<Expr> srcCol = ImmutableList.<Expr>of(new SlotRef(ImmutableList.of("src_col")));
 
     assertTrue(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Collections.singletonList(targetOnly), "src"));
+        true, true, Collections.singletonList(targetOnly), p));
     assertTrue(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Collections.singletonList(unqualified), "src"));
+        true, true, Collections.singletonList(unqualified), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Collections.singletonList(sourceCol), "src"));
+        true, true, Collections.singletonList(srcCol), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Collections.singletonList(Collections.emptyList()), "src"));
+        true, true, Collections.singletonList(sourceCol), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, false, Collections.singletonList(targetOnly), "src"));
+        true, true, Collections.singletonList(Collections.emptyList()), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        false, true, Collections.singletonList(targetOnly), "src"));
+        true, false, Collections.singletonList(targetOnly), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Collections.emptyList(), "src"));
+        false, true, Collections.singletonList(targetOnly), p));
     assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
-        true, true, Arrays.asList(targetOnly, Collections.emptyList()), "src"));
+        true, true, Collections.emptyList(), p));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(
+        true, true, Arrays.asList(targetOnly, Collections.emptyList()), p));
+    assertFalse(IcebergMergeImpl.canSplitNotMatchedBySource(true, true,
+        Collections.singletonList(ImmutableList.<Expr>of(new BoolLiteral(true))), p));
   }
 }

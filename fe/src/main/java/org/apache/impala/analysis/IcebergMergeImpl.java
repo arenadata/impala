@@ -19,6 +19,7 @@ package org.apache.impala.analysis;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import java.util.Objects;
 import org.apache.iceberg.TableProperties;
@@ -47,6 +48,8 @@ import org.apache.impala.util.IcebergUtil;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -170,6 +173,21 @@ public class IcebergMergeImpl implements MergeImpl {
       splitSmap_ = null;
     }
     queryStmt_.analyze(analyzer);
+
+    if (splitPlan_) {
+      // A slot-bearing ON conjunct can fold to FALSE on the rewrite pass. The
+      // delete leg is an anti join, so that marks it empty and the union drops it.
+      // A constant-false NOT MATCHED BY SOURCE predicate is different: an empty
+      // delete leg is then correct, because no target row should be deleted.
+      SetOperationStmt.SetOperand deleteOp =
+          ((UnionStmt) queryStmt_).getOperands().get(1);
+      Analyzer deleteAnalyzer = deleteOp.getAnalyzer();
+      if ((deleteAnalyzer.hasEmptySpjResultSet() || deleteAnalyzer.hasEmptyResultSet())
+          && orOfNotMatchedBySource().contains(SlotRef.class)) {
+        throw new AnalysisException("MERGE cannot split NOT MATCHED BY SOURCE when the "
+            + "ON clause is constant. Set ICEBERG_MERGE_OPTIMIZE_JOIN=false.");
+      }
+    }
 
     targetTupleId_ = targetTableRef_.getId();
 
@@ -455,18 +473,63 @@ public class IcebergMergeImpl implements MergeImpl {
    * without a filter, so the single full or left outer join stays.
    */
   static boolean canSplitNotMatchedBySource(boolean optimize, boolean hasOtherCase,
-      List<List<Expr>> notMatchedBySourceFilters, String sourceAlias) {
+      List<List<Expr>> notMatchedBySourceFilters, Predicate<List<String>> isTargetPath) {
     if (!optimize || !hasOtherCase || notMatchedBySourceFilters.isEmpty()) return false;
     for (List<Expr> filters : notMatchedBySourceFilters) {
       if (filters == null || filters.isEmpty()) return false;
+      List<SlotRef> slots = new ArrayList<>();
       for (Expr filter : filters) {
-        if (filter == null || referencesAlias(filter, sourceAlias)) return false;
+        if (filter == null) return false;
+        filter.collect(SlotRef.class, slots);
+      }
+      // A constant-only predicate does not name the target, so the delete leg
+      // would scan the target without a useful filter.
+      if (slots.isEmpty()) return false;
+      for (SlotRef slot : slots) {
+        if (!isTargetPath.test(slot.getRawPath())) return false;
       }
     }
     return true;
   }
 
+  /**
+   * True when 'path' names a target column. Called before analysis, so the
+   * decision uses raw paths and table aliases, not resolved tuples.
+   * A single-component path is the target only when the target table has that
+   * column. A name that exists only on the source, such as src_col, is not.
+   */
+  static boolean isTargetPath(List<String> path, String[] targetAliases,
+      String[] sourceAliases, Set<String> targetColumns) {
+    if (path == null || path.isEmpty()) return false;
+    if (startsWithAlias(path, sourceAliases)) return false;
+    if (startsWithAlias(path, targetAliases)) return true;
+    return targetColumns.contains(path.get(0).toLowerCase());
+  }
+
+  private static boolean startsWithAlias(List<String> path, String[] aliases) {
+    if (aliases == null) return false;
+    for (String alias : aliases) {
+      String[] parts = alias.split("\\.");
+      if (path.size() <= parts.length) continue;
+      boolean match = true;
+      for (int i = 0; i < parts.length && match; ++i) {
+        match = parts[i].equalsIgnoreCase(path.get(i));
+      }
+      if (match) return true;
+    }
+    return false;
+  }
+
   private boolean canSplit(Analyzer analyzer) {
+    if (!analyzer.getQueryOptions().isIceberg_merge_optimize_join()) return false;
+    // The delete leg is an anti join. markConstantConjunct() only exempts
+    // outer-join ON conjuncts, so a constant-false one would mark the delete
+    // leg empty and the union would drop it.
+    for (Expr conjunct : on_.getConjuncts()) {
+      if (!conjunct.contains(SlotRef.class) || conjunct.contains(Subquery.class)) {
+        return false;
+      }
+    }
     boolean hasOther = mergeStmt_.hasNotMatchedByTargetCase()
         || mergeStmt_.getCases().stream().anyMatch(
             c -> c.matchType() == TMergeMatchType.MATCHED);
@@ -475,23 +538,20 @@ public class IcebergMergeImpl implements MergeImpl {
       if (mergeCase.matchType() != TMergeMatchType.NOT_MATCHED_BY_SOURCE) continue;
       filters.add(mergeCase.getFilterExprs());
     }
-    if (!canSplitNotMatchedBySource(
+    Set<String> targetColumns = table_.getColumns().stream()
+        .map(c -> c.getName().toLowerCase()).collect(Collectors.toSet());
+    Set<String> sourceColumns = sourceTableRef_ instanceof BaseTableRef
+        ? sourceTableRef_.getTable().getColumns().stream()
+            .map(c -> c.getName().toLowerCase()).collect(Collectors.toSet())
+        : Collections.emptySet();
+    Predicate<List<String>> isTarget = path ->
+        isTargetPath(path, targetTableRef_.getAliases(), sourceTableRef_.getAliases(),
+            targetColumns)
+        && !(path != null && path.size() == 1
+            && sourceColumns.contains(path.get(0).toLowerCase()));
+    return canSplitNotMatchedBySource(
         analyzer.getQueryOptions().isIceberg_merge_optimize_join(), hasOther, filters,
-        sourceTableRef_.getUniqueAlias())) {
-      return false;
-    }
-    List<String> path = sourceTableRef_.getPath();
-    if (path != null && !path.isEmpty()) {
-      String tableName = path.get(path.size() - 1);
-      if (!tableName.equalsIgnoreCase(sourceTableRef_.getUniqueAlias())) {
-        for (List<Expr> group : filters) {
-          for (Expr filter : group) {
-            if (referencesAlias(filter, tableName)) return false;
-          }
-        }
-      }
-    }
-    return true;
+        isTarget);
   }
 
   /**
@@ -529,14 +589,20 @@ public class IcebergMergeImpl implements MergeImpl {
     Preconditions.checkState(upsertExprs.size() > sourceStart);
     List<SelectListItem> sourceNulls = new ArrayList<>();
     for (int i = sourceStart; i < upsertExprs.size(); ++i) {
-      sourceNulls.add(new SelectListItem(
-          new CastExpr(new TypeDef(upsertExprs.get(i).getType()), new NullLiteral()),
-          null));
+      Type t = upsertExprs.get(i).getType();
+      // CAST(NULL AS NULL) is rejected. An untyped NULL stays NULL, which is
+      // also the type the non-split plan carries for that column.
+      Expr item = t.isNull() ? new NullLiteral()
+          : new CastExpr(new TypeDef(t), new NullLiteral());
+      sourceNulls.add(new SelectListItem(item, null));
     }
     Expr rowPresent = new CastExpr(new TypeDef(Type.TINYINT), NumericLiteral.create(2));
     SelectStmt deleteLeg = buildLeg(deleteTarget, deleteSource, rowPresent, sourceNulls,
         orOfNotMatchedBySource(), false);
 
+    // IcebergMergeNode detects a duplicate target row by comparing file path and
+    // position with the previous row only. That holds because straight_join keeps
+    // the target on the probe side and UnionNode drains its operands one after another.
     List<SetOperationStmt.SetOperand> operands = new ArrayList<>();
     operands.add(new SetOperationStmt.SetOperand(upsert, null, null));
     operands.add(new SetOperationStmt.SetOperand(deleteLeg,
@@ -579,6 +645,20 @@ public class IcebergMergeImpl implements MergeImpl {
     IcebergUtil.populatePartitionExprs(analyzer, null, table_.getColumns(),
         getResultExprs(), icebergTable_, targetPartitionExpressions_, null);
     targetSorting_ = getSorting();
+
+    // source.* does not project complex types or virtual columns. A case that
+    // reads one of those would otherwise reach the backend unbound.
+    List<TupleId> unionTids = Collections.singletonList(union.getTupleId());
+    for (MergeCase mergeCase : mergeStmt_.getCases()) {
+      MergeCase copy = mergeCase.clone();
+      copy.substituteResultExprs(splitSmap_, analyzer);
+      for (Expr e : Iterables.concat(copy.getResultExprs(), copy.getFilterExprs())) {
+        if (!e.isBoundByTupleIds(unionTids)) {
+          throw new AnalysisException("Column " + e.toSql() + " is not available when "
+              + "MERGE splits NOT MATCHED BY SOURCE. Set ICEBERG_MERGE_OPTIMIZE_JOIN=false.");
+        }
+      }
+    }
   }
 
   private Expr orOfNotMatchedBySource() {
@@ -595,22 +675,6 @@ public class IcebergMergeImpl implements MergeImpl {
           : new CompoundPredicate(CompoundPredicate.Operator.OR, result, pred);
     }
     return result;
-  }
-
-  private static boolean referencesAlias(Expr expr, String alias) {
-    if (expr instanceof SlotRef) {
-      List<String> path = ((SlotRef) expr).getRawPath();
-      // Already-bound slots, or a qualified source reference, block the split.
-      if (path == null || path.isEmpty()) return true;
-      if (path.size() >= 2 && path.get(path.size() - 2).equalsIgnoreCase(alias)) {
-        return true;
-      }
-      return false;
-    }
-    for (Expr child : expr.getChildren()) {
-      if (referencesAlias(child, alias)) return true;
-    }
-    return false;
   }
 
   /**
