@@ -163,7 +163,7 @@ Status IcebergMergeNode::Prepare(RuntimeState* state) {
   for (auto* merge_case : all_cases_) {
     RETURN_IF_ERROR(merge_case->Prepare(state, *this));
   }
-  DCHECK_EQ(position_meta_evaluators_.size(), 2);
+  DCHECK(position_meta_evaluators_.empty() || position_meta_evaluators_.size() == 2);
 
   return Status::OK();
 }
@@ -205,10 +205,6 @@ Status IcebergMergeNode::GetNext(RuntimeState* state, RowBatch* row_batch, bool*
         ReachedLimit() || (child_row_idx_ == child_row_batch_->num_rows() && child_eos_);
     if (*eos || child_row_idx_ == child_row_batch_->num_rows()) {
       child_row_idx_ = 0;
-      // The file path view points into the child batch. Copy it before Reset()
-      // reuses that memory.
-      previous_row_file_path_materialized_ = std::string(previous_row_file_path_);
-      previous_row_file_path_ = previous_row_file_path_materialized_;
       child_row_batch_->Reset();
     }
   } while (!*eos && !row_batch->AtCapacity());
@@ -301,9 +297,14 @@ void IcebergMergeNode::AddRow(
 }
 
 bool IcebergMergeNode::IsDuplicateRow(TupleRow* actual_row) {
-  // Identity is the Iceberg file path and position. A union materializes a new
-  // tuple, so the target tuple pointer is not stable across legs (IMPALA-13932).
-  if (!has_previous_target_row_) return false;
+  // Identity is (file path, position). The check compares only with the previous
+  // row, which holds because the frontend keeps the target on the probe side
+  // (straight_join) and UnionNode drains its operands in order. See
+  // IcebergMergeImpl.prepareSplitQuery().
+  // A union materializes a new tuple, so the target tuple pointer is not stable
+  // across legs (IMPALA-13932).
+  // An older coordinator sends no position columns for an insert-only MERGE.
+  if (!has_previous_target_row_ || position_meta_evaluators_.size() < 2) return false;
   impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
   if (path.is_null) return false;
   impala_udf::BigIntVal pos = position_meta_evaluators_[1]->GetBigIntVal(actual_row);
@@ -313,6 +314,10 @@ bool IcebergMergeNode::IsDuplicateRow(TupleRow* actual_row) {
 }
 
 void IcebergMergeNode::SavePreviousRow(TupleRow* actual_row) {
+  if (position_meta_evaluators_.size() < 2) {
+    has_previous_target_row_ = false;
+    return;
+  }
   impala_udf::StringVal path = position_meta_evaluators_[0]->GetStringVal(actual_row);
   impala_udf::BigIntVal pos = position_meta_evaluators_[1]->GetBigIntVal(actual_row);
   if (path.is_null || pos.is_null) {
