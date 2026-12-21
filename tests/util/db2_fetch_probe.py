@@ -18,12 +18,13 @@
 
 """Observe rowset requests and responses on a Db2 JDBC test connection."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import select
 import socket
-import socketserver
 import struct
 from threading import Thread
+
+from six.moves import socketserver
 
 
 _OPEN_QUERY = 0x200C
@@ -46,7 +47,7 @@ def _ddm_objects(data):
 
 class _DrdaForwarder(socketserver.BaseRequestHandler):
   def handle(self):
-    with socket.create_connection(self.server.upstream, timeout=30) as upstream:
+    with closing(socket.create_connection(self.server.upstream, timeout=30)) as upstream:
       self._forward(upstream)
 
   def _forward(self, upstream):
@@ -65,10 +66,10 @@ class _DrdaForwarder(socketserver.BaseRequestHandler):
         buffer = buffers[source]
         buffer.extend(data)
         while len(buffer) >= 6:
-          size = int.from_bytes(buffer[:2], 'big')
+          size = struct.unpack_from('>H', buffer)[0]
           if size < 6 or size & 0x8000 or buffer[2] != 0xD0:
             # This probe only decodes short, unencrypted DRDA messages.
-            buffer.clear()
+            del buffer[:]
             break
           if len(buffer) < size:
             break
@@ -84,7 +85,7 @@ class _DrdaForwarder(socketserver.BaseRequestHandler):
     if from_client and codepoint in (_OPEN_QUERY, _CONTINUE_QUERY):
       for parameter, value in _ddm_objects(payload):
         if parameter == _QUERY_ROWSET_SIZE:
-          self.server.requested.append(int.from_bytes(value, 'big'))
+          self.server.requested.append(struct.unpack('>I', value)[0])
     elif not from_client and codepoint == _QUERY_DATA:
       # Each row of the probe has one non-null INTEGER preceded by a two-byte header.
       assert len(payload) % 6 == 0 and all(payload[offset:offset + 2] == b'\xff\x00'
@@ -99,15 +100,21 @@ class _DrdaProxy(socketserver.ThreadingTCPServer):
     self.upstream = (host, port)
     self.requested = []
     self.received = []
-    super(_DrdaProxy, self).__init__(('127.0.0.1', 0), _DrdaForwarder)
+    socketserver.ThreadingTCPServer.__init__(self, ('127.0.0.1', 0), _DrdaForwarder)
 
 
 @contextmanager
 def db2_fetch_probe(host, port):
   """Forward the probe and record only the requested and returned row counts."""
-  with _DrdaProxy(host, port) as proxy:
-    Thread(target=proxy.serve_forever, daemon=True).start()
+  proxy = _DrdaProxy(host, port)
+  try:
+    thread = Thread(target=proxy.serve_forever)
+    thread.daemon = True
+    thread.start()
     try:
       yield proxy
     finally:
       proxy.shutdown()
+      thread.join()
+  finally:
+    proxy.server_close()

@@ -22,10 +22,10 @@ import re
 import subprocess
 import tempfile
 from time import sleep
-from urllib.parse import urlsplit
 
 import pytest
 import requests
+from six.moves.urllib.parse import urlsplit
 
 from tests.common.custom_cluster_test_suite import CustomClusterTestSuite
 from tests.common.environ import build_flavor_timeout
