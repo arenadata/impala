@@ -574,6 +574,9 @@ public class IcebergMergeImpl implements MergeImpl {
 
     // Keep the resolved path. reset() would null it, and a BaseTableRef is still
     // treated as resolved, so the delete leg would call getRootTable() on null.
+    // An inline-view source also has to reset its query statement; otherwise the
+    // delete leg reuses the upsert leg's analyzed tuples and the NOT MATCHED BY
+    // SOURCE predicate is pushed into the upsert scans.
     TableRef deleteTarget = targetTableRef_.clone();
     deleteTarget.resetAnalysisKeepPath();
     TableRef deleteSource = sourceTableRef_.clone();
