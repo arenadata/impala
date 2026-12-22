@@ -27,10 +27,14 @@ import org.apache.hadoop.conf.Configuration;
  * generic LIMIT and OFFSET escape functions
  */
 public class MySqlDatabaseAccessor extends GenericJdbcDatabaseAccessor {
-  private static final Pattern URL_CURSOR_FETCH_PROPERTY = Pattern.compile(
-      "(?:^|&)\\s*useCursorFetch\\s*=", Pattern.CASE_INSENSITIVE);
-  private static final Pattern DBCP_CURSOR_FETCH_PROPERTY = Pattern.compile(
-      "(?:^|;)\\s*useCursorFetch\\s*=", Pattern.CASE_INSENSITIVE);
+  private static final Pattern URL_CURSOR_FETCH_OVERRIDE = Pattern.compile(
+      "(?:^|&)\\s*(?:useCursorFetch\\s*=|"
+          + "useServerPrepStmts\\s*=\\s*(?:false|no)\\s*(?:&|$))",
+      Pattern.CASE_INSENSITIVE);
+  private static final Pattern DBCP_CURSOR_FETCH_OVERRIDE = Pattern.compile(
+      "(?:^|;)\\s*(?:useCursorFetch\\s*=|"
+          + "useServerPrepStmts\\s*=\\s*(?:false|no)\\s*(?:;|$))",
+      Pattern.CASE_INSENSITIVE);
 
   @Override
   protected Properties getConnectionPoolProperties(Configuration conf) {
@@ -44,10 +48,10 @@ public class MySqlDatabaseAccessor extends GenericJdbcDatabaseAccessor {
     String jdbcUrl = props.getProperty("url");
     int optionsStart = jdbcUrl.indexOf('?');
     String jdbcOptions = optionsStart < 0 ? "" : jdbcUrl.substring(optionsStart + 1);
-    if (!URL_CURSOR_FETCH_PROPERTY.matcher(jdbcOptions).find()
-        && !DBCP_CURSOR_FETCH_PROPERTY.matcher(
+    if (!URL_CURSOR_FETCH_OVERRIDE.matcher(jdbcOptions).find()
+        && !DBCP_CURSOR_FETCH_OVERRIDE.matcher(
             props.getProperty("connectionProperties", "")).find()) {
-      // Connector/J needs this connection property in addition to setFetchSize().
+      // Connector/J enables server-side prepared statements when cursor fetch is enabled.
       // Include it in the URL so the pool cache distinguishes the two modes.
       props.setProperty("url",
           jdbcUrl + getPropertiesDelimiter(optionsStart < 0) + "useCursorFetch=true");

@@ -76,6 +76,22 @@ public class MySqlDatabaseAccessorTest {
   }
 
   @Test
+  public void testDisabledServerPrepStmtsSkipsAutomaticCursorFetching() {
+    conf_.setInt(JdbcStorageConfig.JDBC_FETCH_SIZE.getPropertyName(), 50);
+    String url = URL + "?useServerPrepStmts=false&sslMode=DISABLED";
+    conf_.set(JdbcStorageConfig.JDBC_URL.getPropertyName(), url);
+    assertEquals(url, connectionUrl());
+
+    conf_.set(JdbcStorageConfig.JDBC_URL.getPropertyName(), URL);
+    conf_.set(JdbcStorageConfig.JDBC_OPTIONS.getPropertyName(), "useServerPrepStmts=no");
+    assertEquals(URL + "?useServerPrepStmts=no", connectionUrl());
+
+    conf_.unset(JdbcStorageConfig.JDBC_OPTIONS.getPropertyName());
+    conf_.set("dbcp.connectionProperties", "useServerPrepStmts=false");
+    assertEquals(URL, connectionUrl());
+  }
+
+  @Test
   public void testZeroFetchSizeLeavesUrlUnchanged() {
     conf_.setInt(JdbcStorageConfig.JDBC_FETCH_SIZE.getPropertyName(), 0);
     assertEquals(URL, connectionUrl());

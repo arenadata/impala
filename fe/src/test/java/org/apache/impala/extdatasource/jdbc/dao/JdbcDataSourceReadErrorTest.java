@@ -19,12 +19,15 @@ package org.apache.impala.extdatasource.jdbc.dao;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
@@ -103,21 +106,35 @@ public class JdbcDataSourceReadErrorTest {
     assertReadFailure("Error while reading JDBC column value: invalid integer");
   }
 
-  private void assertReadFailure(String message) throws SQLException {
-    GenericJdbcDatabaseAccessor accessor =
-        (GenericJdbcDatabaseAccessor) DatabaseAccessorFactory.getAccessor(databaseType_);
-    accessor.dbcpDataSource = pool_;
+  @Test
+  public void testClosesResourcesAtEndOfScan() throws SQLException {
+    when(rows_.next()).thenReturn(true, true, true, false);
+    when(rows_.getInt(1)).thenReturn(11, 12, 13);
     JdbcDataSource source = new JdbcDataSource();
-    TOpenResult open;
-    try (MockedStatic<DatabaseAccessorFactory> factory =
-        mockStatic(DatabaseAccessorFactory.class)) {
-      factory.when(() -> DatabaseAccessorFactory.getAccessor(any(Configuration.class)))
-          .thenReturn(accessor);
-      open = source.open(openParams());
-    }
-    assertEquals(TErrorCode.OK, open.getStatus().getStatus_code());
+    String handle = openSource(source);
+    TGetNextParams next = new TGetNextParams().setScan_handle(handle);
+    try {
+      assertFalse(source.getNext(next).isEos());
+      verify(rows_, never()).close();
 
-    String handle = open.getScan_handle();
+      TGetNextResult last = source.getNext(next);
+      assertEquals(TErrorCode.OK, last.getStatus().getStatus_code());
+      assertTrue(last.isEos());
+      assertEquals(1, last.getRows().getNum_rows());
+      assertEquals(Collections.singletonList(13),
+          last.getRows().getCols().get(0).getInt_vals());
+      assertResourcesClosed();
+      assertTrue(source.getNext(next).isEos());
+    } finally {
+      TCloseParams close = new TCloseParams().setScan_handle(handle);
+      assertEquals(TErrorCode.OK, source.close(close).getStatus().getStatus_code());
+    }
+    verify(pool_).invalidateConnection(conn_);
+  }
+
+  private void assertReadFailure(String message) throws SQLException {
+    JdbcDataSource source = new JdbcDataSource();
+    String handle = openSource(source);
     TGetNextParams next = new TGetNextParams().setScan_handle(handle);
     try {
       TGetNextResult first = source.getNext(next);
@@ -134,14 +151,32 @@ public class JdbcDataSourceReadErrorTest {
       assertFalse(failed.isSetRows());
       assertFalse(failed.isEos());
 
-      InOrder cleanup = inOrder(rows_, stmt_, pool_);
-      cleanup.verify(rows_).close();
-      cleanup.verify(stmt_).close();
-      cleanup.verify(pool_).invalidateConnection(conn_);
+      assertResourcesClosed();
     } finally {
       TCloseParams close = new TCloseParams().setScan_handle(handle);
       assertEquals(TErrorCode.OK, source.close(close).getStatus().getStatus_code());
     }
+  }
+
+  private String openSource(JdbcDataSource source) {
+    GenericJdbcDatabaseAccessor accessor =
+        (GenericJdbcDatabaseAccessor) DatabaseAccessorFactory.getAccessor(databaseType_);
+    accessor.dbcpDataSource = pool_;
+    try (MockedStatic<DatabaseAccessorFactory> factory =
+        mockStatic(DatabaseAccessorFactory.class)) {
+      factory.when(() -> DatabaseAccessorFactory.getAccessor(any(Configuration.class)))
+          .thenReturn(accessor);
+      TOpenResult open = source.open(openParams());
+      assertEquals(TErrorCode.OK, open.getStatus().getStatus_code());
+      return open.getScan_handle();
+    }
+  }
+
+  private void assertResourcesClosed() throws SQLException {
+    InOrder cleanup = inOrder(rows_, stmt_, pool_);
+    cleanup.verify(rows_).close();
+    cleanup.verify(stmt_).close();
+    cleanup.verify(pool_).invalidateConnection(conn_);
   }
 
   private TOpenParams openParams() {

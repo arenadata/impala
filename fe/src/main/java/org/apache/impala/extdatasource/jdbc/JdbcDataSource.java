@@ -191,7 +191,14 @@ public class JdbcDataSource implements ExternalDataSource {
       } catch (JdbcDatabaseAccessException | RuntimeException e) {
         return new TGetNextResult(scanFailure(TErrorCode.RUNTIME_ERROR, e));
       }
-      if (!hasNext) eos_ = true;
+      if (!hasNext) {
+        eos_ = true;
+        try {
+          closeResources();
+        } catch (JdbcDatabaseAccessException | RuntimeException e) {
+          LOG.warn("Failed to close JDBC resources at end of scan", e);
+        }
+      }
     } else { // for count(*)
       // Don't need to check batchSize_. But number of rows returned in a RowBatch can
       // not exceed Integer.MAX_VALUE due to the restriction of RowBatch capacity in
