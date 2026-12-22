@@ -24,6 +24,7 @@
 #include <string>
 
 #include "testutil/gtest-util.h"
+#include "util/scope-exit-trigger.h"
 
 #include "common/names.h"
 
@@ -47,6 +48,9 @@ TEST(TsqlChildQuery, DoubleTextUnderCommaDecimalLocale) {
   const char* old_locale = setlocale(LC_NUMERIC, nullptr);
   ASSERT_TRUE(old_locale != nullptr);
   const string saved_locale = old_locale;
+  const auto restore_locale = MakeScopeExitTrigger([&saved_locale]() {
+    setlocale(LC_NUMERIC, saved_locale.c_str());
+  });
   const char* comma_locale = nullptr;
   // en_DK uses a decimal comma too and is present in images with only English locales.
   for (const char* name : {"ru_RU.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "en_DK.UTF-8"}) {
@@ -65,7 +69,6 @@ TEST(TsqlChildQuery, DoubleTextUnderCommaDecimalLocale) {
 
   const string half = TsqlDoubleText(0.5);
   const string big = TsqlDoubleText(1234.5);
-  setlocale(LC_NUMERIC, saved_locale.c_str());
 
   EXPECT_EQ("0,5", c_formatted) << comma_locale;
   EXPECT_EQ("0.5", half);

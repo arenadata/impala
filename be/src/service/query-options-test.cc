@@ -30,6 +30,7 @@
 #include "runtime/runtime-filter.h"
 #include "testutil/gtest-util.h"
 #include "util/mem-info.h"
+#include "util/scope-exit-trigger.h"
 
 using namespace boost;
 using namespace impala;
@@ -555,6 +556,9 @@ TEST(QueryOptions, MapRoundTripUnderCommaDecimalLocale) {
   const char* old_locale = setlocale(LC_NUMERIC, nullptr);
   ASSERT_TRUE(old_locale != nullptr);
   const string saved_locale = old_locale;
+  const auto restore_locale = MakeScopeExitTrigger([&saved_locale]() {
+    setlocale(LC_NUMERIC, saved_locale.c_str());
+  });
   const char* comma_locale = nullptr;
   // en_DK uses a decimal comma too and is present in images with only English locales.
   for (const char* name : {"ru_RU.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "en_DK.UTF-8"}) {
@@ -586,7 +590,6 @@ TEST(QueryOptions, MapRoundTripUnderCommaDecimalLocale) {
     Status status = SetQueryOption(kv.first, kv.second, &parsed, nullptr);
     if (!status.ok()) errors.push_back(status.GetDetail());
   }
-  setlocale(LC_NUMERIC, saved_locale.c_str());
 
   EXPECT_TRUE(errors.empty()) << join(errors, "; ");
   EXPECT_EQ("0.250000", map["AGG_MEM_CORRELATION_FACTOR"]);

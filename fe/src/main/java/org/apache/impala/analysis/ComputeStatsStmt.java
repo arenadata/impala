@@ -272,11 +272,7 @@ public class ComputeStatsStmt extends StatementBase {
         if (isIncremental_) {
           columnStatsSelectList.add("NDV_NO_FINALIZE(" + colRefSql + ") AS " + colRefSql);
         } else if (isSampling()) {
-          // Locale.ROOT: the default locale may use a decimal comma (e.g. ru_RU), which
-          // would turn the sample rate into two arguments of SAMPLED_NDV().
-          columnStatsSelectList.add(String.format(Locale.ROOT,
-              "SAMPLED_NDV(%s, %.10f) AS %s", colRefSql, effectiveSamplePerc_,
-              colRefSql));
+          columnStatsSelectList.add(sampledNdvSql(colRefSql, effectiveSamplePerc_));
         } else {
           // Regular (non-incremental) compute stats without sampling.
           columnStatsSelectList.add("NDV(" + colRefSql + ") AS " + colRefSql);
@@ -620,11 +616,7 @@ public class ComputeStatsStmt extends StatementBase {
     StringBuilder tableStatsQueryBuilder = new StringBuilder("SELECT ");
     String countSql = "COUNT(*)";
     if (isSampling()) {
-      // Extrapolate the count based on the effective sampling rate. Add an explicit CAST
-      // to BIGINT, which is the expected data type for row count. Locale.ROOT keeps the
-      // decimal point under locales with a decimal comma.
-      countSql = String.format(Locale.ROOT, "CAST(ROUND(COUNT(*) / %.10f) AS BIGINT)",
-        effectiveSamplePerc_);
+      countSql = sampledCountSql(effectiveSamplePerc_);
     }
     List<String> tableStatsSelectList = Lists.newArrayList(countSql);
     // Add group by columns for incremental stats or with extrapolation disabled.
@@ -944,6 +936,18 @@ public class ComputeStatsStmt extends StatementBase {
     if (!(table_ instanceof FeFsTable)) return true;
     return !isIncremental_ && FeFsTable.Utils.isStatsExtrapolationEnabled(
         (FeFsTable) table_);
+  }
+
+  // SQL requires a decimal point even when the default locale uses a decimal comma.
+  static String sampledNdvSql(String colRefSql, double sampleRate) {
+    return String.format(Locale.ROOT, "SAMPLED_NDV(%s, %.10f) AS %s", colRefSql,
+        sampleRate, colRefSql);
+  }
+
+  static String sampledCountSql(double sampleRate) {
+    // Extrapolate the sample count and preserve the BIGINT type of COUNT(*).
+    return String.format(Locale.ROOT, "CAST(ROUND(COUNT(*) / %.10f) AS BIGINT)",
+        sampleRate);
   }
 
   /**
