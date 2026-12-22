@@ -167,6 +167,23 @@ loadCmd="LOAD DATA LOCAL INFILE '/tmp/mysql_jdbc_decimal_tbl.csv' INTO TABLE \
 
 docker exec -i mysql mysql -uroot -psecret functional --local-infile=1 <<<  "$loadCmd"
 
+docker exec -i mysql mysql -uroot -psecret functional <<'SQL'
+CREATE TABLE jdbc_digits (n INT PRIMARY KEY);
+INSERT INTO jdbc_digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+CREATE VIEW jdbc_streaming_rows AS
+SELECT id, REPEAT('x', 8192) AS payload
+FROM (
+  SELECT 1 + a.n + 10*b.n + 100*c.n + 1000*d.n + 10000*e.n AS id
+  FROM jdbc_digits a CROSS JOIN jdbc_digits b CROSS JOIN jdbc_digits c
+  CROSS JOIN jdbc_digits d CROSS JOIN jdbc_digits e
+) ids
+WHERE id <= 32768;
+
+CREATE VIEW jdbc_streaming_error AS
+SELECT id, CASE WHEN id = 124 THEN 'invalid' ELSE '1' END AS bad_value
+FROM jdbc_streaming_rows WHERE id <= 200 ORDER BY id;
+SQL
+
 
 EXT_DATA_SOURCE_SRC_PATH=${IMPALA_HOME}/java/ext-data-source
 EXT_DATA_SOURCES_HDFS_PATH=${FILESYSTEM_PREFIX}/test-warehouse/data-sources
