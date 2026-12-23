@@ -73,5 +73,14 @@ public interface AuthorizableFactory {
    */
   Authorizable newFunction(String dbName, String fnName);
 
+  /**
+   * ADH-TSQL. Same as {@link #newFunction(String, String)} with the resource owner.
+   * Procedures are authorized as functions, and Ranger {@code {OWNER}} matches this
+   * owner. A null owner leaves function checks unchanged.
+   */
+  default Authorizable newFunction(String dbName, String fnName, String ownerUser) {
+    return newFunction(dbName, fnName);
+  }
+
   Authorizable newStorageHandlerUri(String storageType, String storageUri);
 }

@@ -151,6 +151,7 @@ public class RangerAuthorizationChecker extends BaseAuthorizationChecker {
         resources.add(new RangerImpalaResourceBuilder()
             .database(authorizable.getDbName())
             .function(authorizable.getFnName())
+            .owner(authorizable.getOwnerUser()) // ADH-TSQL
             .build());
         break;
       case URI:

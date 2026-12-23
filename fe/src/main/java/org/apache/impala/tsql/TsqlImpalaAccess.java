@@ -20,6 +20,7 @@ package org.apache.impala.tsql;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Objects;
 
 import org.apache.impala.analysis.AnalysisContext;
 import org.apache.impala.analysis.StmtMetadataLoader.StmtTableCache;
@@ -29,6 +30,7 @@ import org.apache.impala.authorization.Privilege;
 import org.apache.impala.authorization.PrivilegeRequest;
 import org.apache.impala.authorization.PrivilegeRequestBuilder;
 import org.apache.impala.authorization.User;
+import org.apache.impala.catalog.FeDb;
 import org.apache.impala.catalog.FeTable;
 import org.apache.impala.common.AnalysisException;
 import org.apache.impala.common.ImpalaException;
@@ -36,6 +38,10 @@ import org.apache.impala.common.InternalException;
 import org.apache.impala.service.Frontend;
 import org.apache.impala.thrift.TQueryCtx;
 import org.apache.impala.util.EventSequence;
+import org.apache.impala.util.TSessionStateUtil;
+
+import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 
 /**
  * Procedure privileges on the Hive {@code udf} resource Ranger already has.
@@ -44,7 +50,8 @@ import org.apache.impala.util.EventSequence;
  * repeats it without an audit event so a create writes one Ranger event.
  * Execute, drop, and replace go through {@code analyzeAndAuthorize} when a
  * query context is available, which flushes an {@code AuthzAuditEvent} on
- * allow and on deny.
+ * allow and on deny. The stored owner is sent to Ranger so {@code {OWNER}}
+ * policies match. A new procedure uses the database owner.
  */
 public final class TsqlImpalaAccess implements TsqlAccess {
   private final Frontend frontend;
@@ -59,15 +66,22 @@ public final class TsqlImpalaAccess implements TsqlAccess {
     this.queryCtx = queryCtx;
   }
 
+  /** True when Impala authorization is turned on. */
+  public boolean isEnabled() {
+    return frontend.getAuthzFactory().getAuthorizationConfig().isEnabled();
+  }
+
   /**
    * Audited CREATE. Throws {@link AuthorizationException} when the user may
    * not create the procedure. Does nothing when authorization is off.
+   * {@code owner} is the stored owner, or null when the procedure is new.
    */
-  public void auditCreate(String database, String procedure, String user)
+  public void auditCreate(String database, String procedure, String owner, String user)
       throws ImpalaException {
-    if (!enabled()) return;
+    if (!isEnabled()) return;
     try {
-      if (!checked(database, procedure, user, Privilege.CREATE, true)) {
+      if (!checked(database, procedure, createOwner(database, owner), user,
+          Privilege.CREATE, true)) {
         throw new AuthorizationException(String.format(
             "User '%s' does not have privileges to CREATE procedure '%s.%s'",
             user, database, procedure));
@@ -78,49 +92,65 @@ public final class TsqlImpalaAccess implements TsqlAccess {
   }
 
   @Override
-  public boolean canCreate(String database, String procedure, String user) {
-    if (!enabled()) return true;
-    return checked(database, procedure, user, Privilege.CREATE, false);
+  public boolean canCreate(String database, String procedure, String owner, String user) {
+    if (!isEnabled()) return true;
+    return checked(database, procedure, createOwner(database, owner), user,
+        Privilege.CREATE, false);
   }
 
   @Override
-  public boolean canReplaceAny(String database, String procedure, String user) {
+  public boolean canReplaceAny(String database, String procedure, String owner,
+      String user) {
     // With authorization off hasAccess() is always true, which would let anyone
     // replace a procedure they do not own. The owner check then stands alone.
-    if (!enabled()) return false;
-    return checked(database, procedure, user, Privilege.ALL, true);
+    if (!isEnabled()) return false;
+    return checked(database, procedure, owner, user, Privilege.ALL, true);
   }
 
   @Override
-  public boolean canExecute(String database, String procedure, String user) {
-    if (!enabled()) return true;
-    return checked(database, procedure, user, Privilege.SELECT, true);
+  public boolean canExecute(String database, String procedure, String owner, String user) {
+    if (!isEnabled()) return true;
+    return checked(database, procedure, owner, user, Privilege.SELECT, true);
   }
 
   @Override
-  public boolean canDrop(String database, String procedure, String user) {
-    if (!enabled()) return true;
-    return checked(database, procedure, user, Privilege.DROP, true);
+  public boolean canDrop(String database, String procedure, String owner, String user) {
+    if (!isEnabled()) return true;
+    return checked(database, procedure, owner, user, Privilege.DROP, true);
+  }
+
+  /**
+   * A new procedure has no stored owner. Ranger then sees the database owner,
+   * the same owner CREATE TABLE uses.
+   */
+  private String createOwner(String database, String owner) {
+    if (!Strings.isNullOrEmpty(owner)) return owner;
+    FeDb db = frontend.getCatalog().getDb(database);
+    return db == null || db.getMetaStoreDb() == null ? null : db.getMetaStoreDb().getOwnerName();
   }
 
   /**
    * @param audit when true and a query context is present, run the statement
    *     through {@code analyzeAndAuthorize} so Ranger flushes an event
    */
-  private boolean checked(String database, String procedure, String user,
+  private boolean checked(String database, String procedure, String owner, String user,
       Privilege privilege, boolean audit) {
-    if (audit && queryCtx != null) return audited(database, procedure, privilege);
-    return hasUdf(database, procedure, user, privilege);
+    if (audit && queryCtx != null) return audited(database, procedure, owner, user, privilege);
+    return hasUdf(database, procedure, owner, user, privilege);
   }
 
-  private boolean audited(String database, String procedure, Privilege privilege) {
+  private boolean audited(String database, String procedure, String owner, String user,
+      Privilege privilege) {
+    String sessionUser = TSessionStateUtil.getEffectiveUser(queryCtx.session);
+    Preconditions.checkState(Objects.equals(user, sessionUser),
+        "Procedure check for '%s' does not match the session user", user);
     try {
       AnalysisContext context = new AnalysisContext(
           queryCtx, frontend.getAuthzFactory(), new EventSequence("procedure-auth"));
       StmtTableCache cache = new StmtTableCache(frontend.getCatalog(),
           new HashSet<String>(), new HashMap<TableName, FeTable>());
       context.analyzeAndAuthorize(
-          new ProcedureAccessStmt(database, procedure, privilege),
+          new ProcedureAccessStmt(database, procedure, Strings.emptyToNull(owner), privilege),
           cache, frontend.getAuthzChecker(), false);
       return true;
     } catch (AuthorizationException e) {
@@ -131,20 +161,17 @@ public final class TsqlImpalaAccess implements TsqlAccess {
     }
   }
 
-  private boolean hasUdf(String database, String procedure, String user,
+  private boolean hasUdf(String database, String procedure, String owner, String user,
       Privilege privilege) {
     PrivilegeRequest request = new PrivilegeRequestBuilder(
         frontend.getAuthzFactory().getAuthorizableFactory())
-        .onFunction(database.toLowerCase(Locale.ROOT), procedure.toLowerCase(Locale.ROOT))
+        .onFunction(database.toLowerCase(Locale.ROOT), procedure.toLowerCase(Locale.ROOT),
+            Strings.emptyToNull(owner))
         .allOf(privilege).build();
     try {
       return frontend.getAuthzChecker().hasAccess(new User(user), request);
     } catch (InternalException e) {
       throw new TsqlParser.ParseException(e.getMessage());
     }
-  }
-
-  private boolean enabled() {
-    return frontend.getAuthzFactory().getAuthorizationConfig().isEnabled();
   }
 }

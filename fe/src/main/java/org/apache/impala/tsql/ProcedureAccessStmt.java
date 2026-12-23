@@ -34,11 +34,14 @@ import org.apache.impala.common.AnalysisException;
 public final class ProcedureAccessStmt extends StatementBase {
   private final String database_;
   private final String procedure_;
+  private final String owner_;
   private final Privilege privilege_;
 
-  public ProcedureAccessStmt(String database, String procedure, Privilege privilege) {
+  public ProcedureAccessStmt(String database, String procedure, String owner,
+      Privilege privilege) {
     database_ = database;
     procedure_ = procedure;
+    owner_ = owner;
     privilege_ = privilege;
   }
 
@@ -47,8 +50,9 @@ public final class ProcedureAccessStmt extends StatementBase {
     super.analyze(analyzer);
     final String database = database_.toLowerCase(Locale.ROOT);
     final String procedure = procedure_.toLowerCase(Locale.ROOT);
+    final String owner = owner_;
     analyzer.registerPrivReq(builder ->
-        builder.onFunction(database, procedure).allOf(privilege_).build());
+        builder.onFunction(database, procedure, owner).allOf(privilege_).build());
     analyzer.getDb(database, true);
   }
 }

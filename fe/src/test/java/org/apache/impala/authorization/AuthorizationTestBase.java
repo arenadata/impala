@@ -229,11 +229,10 @@ public abstract class AuthorizationTestBase extends FrontendTestBase {
 
   private static Map<String, String> updateUri(Map<String, String> resources) {
     String uri = resources.get(RangerImpalaResourceBuilder.URL);
-    if (uri != null && uri.startsWith("/")) {
-      uri = "hdfs://localhost:20500" + uri;
-    }
+    // ADH-TSQL. Ranger 2.6 revoke rejects a resource map that holds a null value.
+    if (uri == null) return resources;
+    if (uri.startsWith("/")) uri = "hdfs://localhost:20500" + uri;
     resources.put(RangerImpalaResourceBuilder.URL, uri);
-
     return resources;
   }
 

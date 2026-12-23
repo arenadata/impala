@@ -53,8 +53,13 @@ public class PrivilegeRequestBuilder {
    * Sets the authorizable object to be a function.
    */
   public PrivilegeRequestBuilder onFunction(String dbName, String fnName) {
+    return onFunction(dbName, fnName, null);
+  }
+
+  // ADH-TSQL. Procedures pass their stored owner so Ranger {OWNER} policies match.
+  public PrivilegeRequestBuilder onFunction(String dbName, String fnName, String ownerUser) {
     Preconditions.checkState(authorizable_ == null);
-    authorizable_ = authzFactory_.newFunction(dbName, fnName);
+    authorizable_ = authzFactory_.newFunction(dbName, fnName, ownerUser);
     return this;
   }
 
