@@ -34,8 +34,11 @@ inline bool RuntimeFilter::AlwaysTrue() const {
       return HasFilter() && bloom_filter_.Load() == BloomFilter::ALWAYS_TRUE_FILTER;
     case TRuntimeFilterType::MIN_MAX:
       return HasFilter() && min_max_filter_.Load()->AlwaysTrue();
-    case TRuntimeFilterType::IN_LIST:
-      return HasFilter() && in_list_filter_.Load()->AlwaysTrue();
+    case TRuntimeFilterType::IN_LIST: {
+      InListFilter* filter = in_list_filter_.Load();
+      // A null in-list filter is complete, the same as InListFilter::ToProtobuf(nullptr).
+      return HasFilter() && (filter == nullptr || filter->AlwaysTrue());
+    }
   }
   return false;
 }

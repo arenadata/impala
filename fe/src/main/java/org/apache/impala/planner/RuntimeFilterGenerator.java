@@ -948,13 +948,10 @@ public final class RuntimeFilterGenerator {
       }
       DistributionMode distMode = filter.src_.getDistributionMode();
       filter.setIsBroadcast(distMode == DistributionMode.BROADCAST);
-      if (filter.getType() == TRuntimeFilterType.IN_LIST
-          && distMode == DistributionMode.PARTITIONED) {
-        if (LOG.isTraceEnabled()) {
-          LOG.trace("Skip IN-list filter on partitioned join: {}", filter.debugString());
-        }
-        continue;
-      }
+      // IN_LIST is assigned to partitioned joins as well. The coordinator unions the
+      // producer updates and drops the filter (always-true) above the entry limit.
+      // The filter is still only generated when ENABLED_RUNTIME_FILTER_TYPES includes
+      // IN_LIST, so the default plan is unchanged.
       filter.computeHasLocalTargets();
       if (LOG.isTraceEnabled()) LOG.trace("Runtime filter: " + filter.debugString());
       filter.assignToPlanNodes();
@@ -1229,9 +1226,9 @@ public final class RuntimeFilterGenerator {
    *    to 'scanNode' if the filter is produced within the same fragment that contains the
    *    scan node.
    * 3. Only Hdfs and Kudu scan nodes are supported:
-   *     a. If the target is an HdfsScanNode, the filter must be type BLOOM/IN_LIST for
-   *        ORC tables, or type BLOOM/MIN_MAX for Parquet tables, or type BLOOM for other
-   *        kind of tables.
+   *     a. If the target is an HdfsScanNode, BLOOM applies to every format, MIN_MAX to
+   *        Parquet, and IN_LIST to ORC and Parquet. IN_LIST is only generated when
+   *        ENABLED_RUNTIME_FILTER_TYPES includes it.
    *     b. If the target is a KuduScanNode, the filter could be type MIN_MAX, and/or
    *        BLOOM, the target must be a slot ref on a column, and the comp op cannot
    *        be 'not distinct'.
@@ -1288,8 +1285,14 @@ public final class RuntimeFilterGenerator {
             continue;
           }
         } else if (filter.getType() == TRuntimeFilterType.IN_LIST) {
-          // Only assign IN-list filters on ORC tables.
-          if (!((HdfsScanNode) scanNode).getFileFormats().contains(HdfsFileFormat.ORC)) {
+          Preconditions.checkState(
+              enabledRuntimeFilterTypes.contains(TRuntimeFilterType.IN_LIST),
+              "IN_LIST filters should not be generated!");
+          Set<HdfsFileFormat> formats = ((HdfsScanNode) scanNode).getFileFormats();
+          // ORC pushes the list into its search argument. Parquet uses it for row-group
+          // and page min/max. No other scanner reads it.
+          if (!formats.contains(HdfsFileFormat.ORC)
+              && !formats.contains(HdfsFileFormat.PARQUET)) {
             continue;
           }
         }

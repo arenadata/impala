@@ -977,6 +977,12 @@ enum TImpalaQueryOptions {
   // If True, account for probability of having duplicate grouping key exist in multiple
   // nodes during preaggreation.
   ESTIMATE_DUPLICATE_IN_PREAGG = 185
+
+  // If true, MERGE on Iceberg tables joins target and source with the narrowest
+  // join its WHEN clauses allow: RIGHT OUTER JOIN without WHEN NOT MATCHED BY SOURCE
+  // (runtime filters can prune the target scan), LEFT OUTER JOIN without
+  // WHEN NOT MATCHED [BY TARGET]. If false, uses FULL OUTER JOIN as before.
+  ICEBERG_MERGE_OPTIMIZE_JOIN = 186
 }
 
 // The summary of a DML statement.

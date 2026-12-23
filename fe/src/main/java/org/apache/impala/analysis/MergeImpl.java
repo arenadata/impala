@@ -38,6 +38,12 @@ public interface MergeImpl {
   void analyze(Analyzer analyzer) throws AnalysisException;
 
   /**
+   * After merge cases are analyzed, rewrites them onto the union output when the
+   * statement was planned as two legs. No-op otherwise.
+   */
+  default void rebindSplitExprs(Analyzer analyzer) throws AnalysisException {}
+
+  /**
    * Creates a data sink for the merge statement; for example, the Iceberg implementation
    * requires a specialized multi data sink to write data and delete files simultaneously.
    * @return DataSink
