@@ -86,13 +86,34 @@ public final class TsqlParser {
   }
 
   public static void validateSingleCreate(TsqlAst.Script script) {
-    boolean create = false;
-    for (TsqlAst.Stmt s : script.statements) {
-      if (s instanceof TsqlAst.CreateProc) create = true;
-    }
-    if (create && script.statements.size() != 1) {
+    int creates = countCreates(script.statements);
+    if (creates == 0) return;
+    if (creates != 1 || script.statements.size() != 1
+        || !(script.statements.get(0) instanceof TsqlAst.CreateProc)) {
       throw new ParseException("CREATE PROCEDURE must be the only statement in its batch");
     }
+  }
+
+  /** CREATE at any depth counts, so a nested procedure is rejected. */
+  private static int countCreates(List<TsqlAst.Stmt> stmts) {
+    int n = 0;
+    if (stmts == null) return n;
+    for (TsqlAst.Stmt s : stmts) {
+      if (s instanceof TsqlAst.CreateProc) {
+        n += 1 + countCreates(((TsqlAst.CreateProc) s).body);
+      } else if (s instanceof TsqlAst.IfStmt) {
+        TsqlAst.IfStmt iff = (TsqlAst.IfStmt) s;
+        n += countCreates(iff.thenBody) + countCreates(iff.elseBody);
+      } else if (s instanceof TsqlAst.WhileStmt) {
+        n += countCreates(((TsqlAst.WhileStmt) s).body);
+      } else if (s instanceof TsqlAst.TryStmt) {
+        TsqlAst.TryStmt t = (TsqlAst.TryStmt) s;
+        n += countCreates(t.body) + countCreates(t.handler);
+      } else if (s instanceof TsqlAst.Block) {
+        n += countCreates(((TsqlAst.Block) s).body);
+      }
+    }
+    return n;
   }
 
   public static void validateBareSelect(List<TsqlAst.Stmt> stmts, boolean outermost) {

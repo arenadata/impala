@@ -422,13 +422,13 @@ public final class TsqlRuntime {
     if (stmt instanceof TsqlAst.CreateProc) {
       TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
       String dbName = proc.database == null ? database : proc.database;
+      String current = store.getOwner(dbName, proc.name);
       // Unaudited. TsqlFrontend.auditCreate already wrote the Ranger event.
-      if (!access.canCreate(dbName, proc.name, user)) {
+      if (!access.canCreate(dbName, proc.name, current, user)) {
         throw denied("CREATE", dbName, proc.name);
       }
-      String current = store.getOwner(dbName, proc.name);
       if (current != null && !current.equals(user)
-          && !access.canReplaceAny(dbName, proc.name, user)) {
+          && !access.canReplaceAny(dbName, proc.name, current, user)) {
         throw new TsqlParser.ParseException(String.format(
             "AuthorizationException: Procedure %s.%s is owned by '%s'. Only the owner "
                 + "or a user with ALL on the procedure may replace it",
@@ -452,7 +452,8 @@ public final class TsqlRuntime {
     }
     String db = call.database == null ? database : call.database;
     // Before the source lookup, so a denial does not reveal whether it exists.
-    if (!access.canExecute(db, call.name, user)) {
+    String owner = store.getOwner(db, call.name);
+    if (!access.canExecute(db, call.name, owner, user)) {
       throw denied("execute", db, call.name);
     }
     String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
@@ -623,16 +624,16 @@ public final class TsqlRuntime {
 
   private void dropProc(TsqlAst.DropProc drop) {
     String db = drop.database == null ? database : drop.database;
-    // Before the owner lookup, so a denial does not reveal whether it exists.
-    if (!access.canDrop(db, drop.name, user)) {
+    // The denial text is the same whether or not the procedure exists.
+    String owner = store.getOwner(db, drop.name);
+    if (!access.canDrop(db, drop.name, owner, user)) {
       throw denied("DROP", db, drop.name);
     }
-    String owner = store.getOwner(db, drop.name);
     if (owner == null) {
       if (drop.ifExists) return;
       throw new TsqlError("Unknown procedure " + drop.name);
     }
-    if (!owner.equals(user) && !access.canReplaceAny(db, drop.name, user)) {
+    if (!owner.equals(user) && !access.canReplaceAny(db, drop.name, owner, user)) {
       throw new TsqlParser.ParseException(String.format(
           "AuthorizationException: Procedure %s.%s is owned by '%s'. Only the owner "
               + "or a user with ALL on the procedure may replace it",

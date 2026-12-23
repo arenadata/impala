@@ -8,7 +8,8 @@ batches are not split on semicolons.
 ## What is accepted
 
 - `CREATE [OR ALTER] PROCEDURE` (T-SQL) and `CREATE [OR REPLACE] PROCEDURE` (LPSQL).
-  The statement must be the only one in its batch. Names may be `database.procedure`
+  The statement must be the only one in its batch, including inside `IF`, `WHILE`,
+  `TRY`, and another procedure body. Names may be `database.procedure`
   in both dialects, including `CALL` and `DROP PROCEDURE`.   A qualified name uses
   that database. An unqualified name uses the session database, including an
   unqualified `CALL` inside a procedure that was itself called with a qualifier.
@@ -19,6 +20,11 @@ batches are not split on semicolons.
   including an unqualified call and every nested call. `DROP PROCEDURE` needs
   `drop`. Replacing or dropping a procedure owned by someone else also needs
   `all`. A `udf=*` policy covers functions and procedures of that name.
+  Ranger sees the stored owner, so a `{OWNER}` item matches the user who created
+  the procedure. That user can run, replace, and drop it without another grant.
+  A procedure that does not exist yet is checked as the database owner, the same
+  owner `CREATE TABLE` uses, so the database owner can create procedures.
+  Anyone else still needs an explicit `udf` grant.
   Parameters may have defaults (`@p INT = 5`, or LPSQL `p INT DEFAULT 5`).
   A parameter that is left out keeps its default. A positional argument cannot
   follow a named one, and a parameter name cannot be given twice.
@@ -43,7 +49,8 @@ and on deny. `CREATE` is audited once, at analysis. `CALL`, `EXEC`, `DROP`,
 and a replace of another user's procedure are audited when the batch runs.
 `SHOW PROCEDURES` is unchanged: `ANY` on the database, the same as `SHOW TABLES`.
 A denial fails the batch with a message that starts with `AuthorizationException`,
-and `TRY`/`CATCH` does not swallow it.
+and `TRY`/`CATCH` does not swallow it. The message is the same when the procedure
+does not exist, so a denial does not reveal that.
 
 ## Variables
 
@@ -136,4 +143,10 @@ accessResult: 1
 
 `accessResult` is `0` when Ranger denies the call. `CREATE` uses `create`,
 `DROP` uses `drop`, and replacing another user's procedure uses `all`.
-`SHOW PROCEDURES` stays `resourceType: @database` and `accessType: any`.
+`SHOW PROCEDURES` stays `resourceType: @database` and `accessType: _ANY`.
+
+Each `CALL` or `EXEC` writes one Ranger event, including calls inside a loop
+and recursive calls, up to `--tsql_max_steps` events in one batch. `requestData`
+is the client batch that started the call, including when the check is for a
+nested procedure. Procedures are stored through Hive's stored-procedure API, so
+a client that can call the metastore directly bypasses these checks.

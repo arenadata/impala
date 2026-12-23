@@ -74,9 +74,15 @@ public class DefaultAuthorizableFactory implements AuthorizableFactory {
 
   @Override
   public Authorizable newFunction(String dbName, String fnName) {
+    return newFunction(dbName, fnName, null);
+  }
+
+  // ADH-TSQL
+  @Override
+  public Authorizable newFunction(String dbName, String fnName, String ownerUser) {
     Preconditions.checkNotNull(dbName);
     Preconditions.checkNotNull(fnName);
-    return new AuthorizableFn(dbName, fnName);
+    return new AuthorizableFn(dbName, fnName, ownerUser);
   }
 
   @Override

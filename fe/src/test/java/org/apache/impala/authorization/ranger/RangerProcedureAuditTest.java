@@ -53,7 +53,7 @@ import com.google.common.base.Preconditions;
  * {@link RangerAuditLogTest}.
  */
 public class RangerProcedureAuditTest extends AuthorizationTestBase {
-  private static final String DB = "functional";
+  private static final String DB = "default";
   private static final String PROC = "ranger_p";
   private static RangerAuthorizationCheckerSpy authzChecker_ = null;
 
@@ -199,12 +199,13 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
 
   @Test
   public void showProceduresWritesDatabaseEvent() throws Exception {
-    String sql = "SHOW PROCEDURES IN functional";
+    String sql = "SHOW PROCEDURES IN default";
     withGrants(() -> {
       Preconditions.checkNotNull(TsqlFrontend.tryExecRequest(
           authzFrontend_, queryCtx(sql), new EventSequence("procedure-auth"), false));
       assertEquals(1, authzChecker_.flushes);
-      assertEvent(0, "@database", "any", DB, 1, sql);
+      // Ranger records Privilege.ANY as the access type _ANY.
+      assertEvent(0, "@database", "_ANY", DB, 1, sql);
     }, onDatabase(DB, TPrivilegeLevel.SELECT));
   }
 
@@ -213,13 +214,59 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
     String sql = "TSQL\nEXEC ranger_p;\n";
     withGrants(() -> {
       TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
-      store.upsert(DB, PROC, user_.getName(),
+      store.upsert(DB, PROC, "alice",
           "TSQL\nCREATE PROCEDURE ranger_p AS BEGIN SELECT 1 AS result; END\n");
       TsqlRuntime.Step step = runtime(sql, queryCtx(sql), store).next(null);
       assertEquals(TsqlRuntime.Kind.FAILED, step.kind);
       assertTrue(step.errorMessage, step.errorMessage.startsWith("AuthorizationException"));
       assertEquals(1, authzChecker_.flushes);
       assertEvent(0, "@udf", "select", DB + "/" + PROC, 0, sql);
+    });
+  }
+
+  @Test
+  public void ownerCallsWithoutGrant() throws Exception {
+    String sql = "TSQL\nEXEC ranger_p;\n";
+    String source = "TSQL\nCREATE PROCEDURE ranger_p AS BEGIN SELECT 1 AS result; END\n";
+    withGrants(() -> {
+      TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+      store.upsert(DB, PROC, user_.getName(), source);
+      TsqlRuntime.Step step = runtime(sql, queryCtx(sql), store).next(null);
+      assertEquals(step.errorMessage, TsqlRuntime.Kind.CLIENT_RESULT, step.kind);
+      assertEquals(1, authzChecker_.flushes);
+      assertEvent(0, "@udf", "select", DB + "/" + PROC, 1, sql);
+    });
+  }
+
+  @Test
+  public void ownerReplacesWithoutGrant() throws Exception {
+    String sql = "TSQL\nCREATE OR ALTER PROCEDURE ranger_p AS BEGIN SELECT 2 AS result; END\n";
+    withGrants(() -> {
+      TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+      store.upsert(DB, PROC, user_.getName(),
+          "TSQL\nCREATE PROCEDURE ranger_p AS BEGIN SELECT 1 AS result; END\n");
+      TQueryCtx queryCtx = queryCtx(sql);
+      Preconditions.checkNotNull(TsqlFrontend.tryExecRequest(
+          authzFrontend_, queryCtx, new EventSequence("procedure-auth"), false, store));
+      TsqlRuntime.Step step = runtime(sql, queryCtx, store).next(null);
+      assertEquals(step.errorMessage, TsqlRuntime.Kind.FINISHED, step.kind);
+      assertEquals(1, authzChecker_.flushes);
+      assertEquals(1, authzChecker_.events.size());
+      assertEvent(0, "@udf", "create", DB + "/" + PROC, 1, sql);
+    });
+  }
+
+  @Test
+  public void ownerDropsWithoutGrant() throws Exception {
+    String sql = "TSQL\nDROP PROCEDURE ranger_p;\n";
+    withGrants(() -> {
+      TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+      store.upsert(DB, PROC, user_.getName(),
+          "TSQL\nCREATE PROCEDURE ranger_p AS BEGIN SELECT 1 AS result; END\n");
+      TsqlRuntime.Step step = runtime(sql, queryCtx(sql), store).next(null);
+      assertEquals(step.errorMessage, TsqlRuntime.Kind.FINISHED, step.kind);
+      assertEquals(1, authzChecker_.flushes);
+      assertEvent(0, "@udf", "drop", DB + "/" + PROC, 1, sql);
     });
   }
 
@@ -249,13 +296,28 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
 
   private void withGrants(Attempt attempt, TPrivilege[]... privileges) throws Exception {
     WithRangerUser principal = new WithRangerUser();
+    Throwable failure = null;
     try {
       principal.init(privileges);
       authzChecker_.reset();
       attempt.run();
+    } catch (Throwable t) {
+      failure = t;
+      rethrow(t);
     } finally {
-      principal.cleanUp();
+      try {
+        principal.cleanUp();
+      } catch (ImpalaException e) {
+        if (failure == null) throw e;
+        failure.addSuppressed(e);
+      }
     }
+  }
+
+  private static void rethrow(Throwable t) throws Exception {
+    if (t instanceof Error) throw (Error) t;
+    if (t instanceof Exception) throw (Exception) t;
+    throw new RuntimeException(t);
   }
 
   private interface Attempt {
