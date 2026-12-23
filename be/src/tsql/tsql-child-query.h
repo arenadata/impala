@@ -35,6 +35,10 @@ namespace impala {
 class ClientRequestState;
 class ImpalaServer;
 
+// Text of a DOUBLE cell, as passed to the FE: 17 significant digits, always with a
+// decimal point, whatever the process locale is.
+std::string TsqlDoubleText(double v);
+
 // Runs one Impala statement for a T-SQL step and keeps every fetched batch.
 // Does not use ChildQuery: that class keeps only the last 1024-row fetch and
 // copies the parent query-option snapshot into the child.
