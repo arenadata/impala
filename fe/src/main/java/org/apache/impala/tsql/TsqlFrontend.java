@@ -42,6 +42,7 @@ import org.apache.impala.service.BackendConfig;
 import org.apache.impala.service.Frontend;
 import org.apache.impala.catalog.ScalarType;
 import org.apache.impala.thrift.TAccessEvent;
+import org.apache.impala.thrift.TCatalogObjectType;
 import org.apache.impala.thrift.TColumn;
 import org.apache.impala.thrift.TExecRequest;
 import org.apache.impala.thrift.TQueryCtx;
@@ -109,6 +110,8 @@ public final class TsqlFrontend {
     tsql.setDatabase(queryCtx.session.database);
     tsql.setOwner(user);
     tsql.setArg_literals(Collections.<String>emptyList());
+    // ADH-TSQL. Audit log names the dialect; execution stays TStmtType.TSQL.
+    tsql.setAudit_statement_type(LpsqlParser.looksLikeLpsql(sql) ? "LPSQL" : "TSQL");
 
     TColumn placeholder = new TColumn();
     placeholder.setColumnName("result");
@@ -124,6 +127,7 @@ public final class TsqlFrontend {
     request.setResult_set_metadata(metadata);
     request.setUser_has_profile_access(true);
     request.setTsql_request(tsql);
+    request.setAccess_events(procedureAccessEvents(script, database));
     return request;
   }
 
@@ -184,6 +188,7 @@ public final class TsqlFrontend {
     tsql.setOwner(user == null ? "" : user);
     tsql.setArg_literals(Collections.<String>emptyList());
     tsql.setResult_rows(listed);
+    tsql.setAudit_statement_type("SHOW_PROCEDURES");
 
     TResultSetMetadata metadata = new TResultSetMetadata();
     metadata.setColumns(new ArrayList<TColumn>());
@@ -197,6 +202,11 @@ public final class TsqlFrontend {
     request.setResult_set_metadata(metadata);
     request.setUser_has_profile_access(true);
     request.setTsql_request(tsql);
+    if (request.getAccess_events() == null || request.getAccess_events().isEmpty()) {
+      request.setAccess_events(Collections.singletonList(
+          new TAccessEvent(database.toLowerCase(Locale.ROOT),
+              TCatalogObjectType.DATABASE, "ANY")));
+    }
     return request;
   }
 
@@ -225,6 +235,65 @@ public final class TsqlFrontend {
     column.setColumnName(name);
     column.setColumnType(ScalarType.createType(PrimitiveType.STRING).toThrift());
     return column;
+  }
+
+  /**
+   * Static CREATE / EXEC / CALL / DROP names in the client batch. Nested calls
+   * inside a stored body are not expanded here. CREATE records the new
+   * procedure and does not walk the body that is only being stored.
+   */
+  static List<TAccessEvent> procedureAccessEvents(TsqlAst.Script script,
+      String sessionDatabase) {
+    List<TAccessEvent> events = new ArrayList<TAccessEvent>();
+    if (script != null) collectProcedureAccess(script.statements, sessionDatabase, events);
+    return events;
+  }
+
+  private static void collectProcedureAccess(List<TsqlAst.Stmt> stmts,
+      String sessionDatabase, List<TAccessEvent> events) {
+    if (stmts == null) return;
+    for (TsqlAst.Stmt stmt : stmts) {
+      if (stmt instanceof TsqlAst.CreateProc) {
+        TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
+        addFunctionEvent(events, procedureDatabase(proc, sessionDatabase), proc.name,
+            "CREATE");
+      } else if (stmt instanceof TsqlAst.ExecProc) {
+        TsqlAst.ExecProc call = (TsqlAst.ExecProc) stmt;
+        addFunctionEvent(events, procedureDatabase(call.database, sessionDatabase),
+            call.name, "SELECT");
+      } else if (stmt instanceof TsqlAst.DropProc) {
+        TsqlAst.DropProc drop = (TsqlAst.DropProc) stmt;
+        addFunctionEvent(events, procedureDatabase(drop.database, sessionDatabase),
+            drop.name, "DROP");
+      } else if (stmt instanceof TsqlAst.IfStmt) {
+        TsqlAst.IfStmt branch = (TsqlAst.IfStmt) stmt;
+        collectProcedureAccess(branch.thenBody, sessionDatabase, events);
+        collectProcedureAccess(branch.elseBody, sessionDatabase, events);
+      } else if (stmt instanceof TsqlAst.WhileStmt) {
+        collectProcedureAccess(((TsqlAst.WhileStmt) stmt).body, sessionDatabase, events);
+      } else if (stmt instanceof TsqlAst.TryStmt) {
+        TsqlAst.TryStmt attempt = (TsqlAst.TryStmt) stmt;
+        collectProcedureAccess(attempt.body, sessionDatabase, events);
+        collectProcedureAccess(attempt.handler, sessionDatabase, events);
+      } else if (stmt instanceof TsqlAst.Block) {
+        collectProcedureAccess(((TsqlAst.Block) stmt).body, sessionDatabase, events);
+      }
+    }
+  }
+
+  private static String procedureDatabase(String database, String sessionDatabase) {
+    if (database != null && !database.isEmpty()) return database;
+    return sessionDatabase;
+  }
+
+  private static void addFunctionEvent(List<TAccessEvent> events, String database,
+      String procedure, String privilege) {
+    if (procedure == null || procedure.isEmpty()) return;
+    String db = database == null ? "" : database.toLowerCase(Locale.ROOT);
+    String name = procedure.toLowerCase(Locale.ROOT);
+    String fq = db.isEmpty() ? name : db + "." + name;
+    TAccessEvent event = new TAccessEvent(fq, TCatalogObjectType.FUNCTION, privilege);
+    if (!events.contains(event)) events.add(event);
   }
 
   private static TsqlAst.Script rejectUnlessParsed(String sql, boolean lpsql)

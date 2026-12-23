@@ -224,7 +224,7 @@ under the License.
               Target Catalog Objects:
               <ul>
                 <li>
-                  Object Type - Table, View, or Database
+                  Object Type - Table, View, Database, or Function
                 </li>
 
                 <li>
@@ -281,6 +281,47 @@ Here is an excerpt from a sample audit log file:
           <codeph>PROFILE</codeph>, <codeph>SET</codeph>, and
           <codeph>QUIT</codeph>, do not correspond to actual SQL queries, and
         these statements are not recorded in the audit log. </p>
+
+      <p>
+        Procedure operations use the same <codeph>--audit_event_log_dir</codeph>
+        flag and the same JSON record as standard SQL. The
+        <codeph>statement_type</codeph> values are:
+      </p>
+      <ul>
+        <li><codeph>SHOW_PROCEDURES</codeph> for <codeph>SHOW PROCEDURES</codeph></li>
+        <li><codeph>LPSQL</codeph> for a batch whose first keyword is <codeph>LPSQL</codeph></li>
+        <li><codeph>TSQL</codeph> for a batch whose first keyword is <codeph>TSQL</codeph></li>
+      </ul>
+      <p>
+        A planned procedure operation is recorded on success and on failure,
+        including an authorization failure. A syntax error is not recorded.
+        SQL statements that a procedure runs are recorded separately with their
+        normal statement types, such as <codeph>QUERY</codeph> or
+        <codeph>DML</codeph>. <codeph>SHOW CREATE PROCEDURE</codeph> and
+        <codeph>DESCRIBE PROCEDURE</codeph> are not statements in this release.
+      </p>
+      <p>Example record for <codeph>SHOW PROCEDURES</codeph>:</p>
+      <codeblock>{
+  "1710000000000": {
+    "query_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
+    "session_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
+    "start_time": "2026-12-23 05:00:00.000000000",
+    "authorization_failure": false,
+    "status": "",
+    "user": "analyst",
+    "impersonator": null,
+    "statement_type": "SHOW_PROCEDURES",
+    "network_address": "127.0.0.1:12345",
+    "sql_statement": "SHOW PROCEDURES",
+    "catalog_objects": [
+      {
+        "name": "default",
+        "object_type": "DATABASE",
+        "privilege": "ANY"
+      }
+    ]
+  }
+}</codeblock>
 
     </conbody>
 
