@@ -50,6 +50,10 @@ struct TSqlRequest {
   // SHOW PROCEDURES. The coordinator returns these rows and does not start
   // the procedure runtime. Each inner list is one row of strings.
   9: optional list<list<string>> result_rows
+  // ADH-TSQL. Audit log statement_type: SHOW_PROCEDURES, LPSQL, or TSQL.
+  // Execution stays TStmtType.TSQL. The coordinator writes this string to
+  // --audit_event_log_dir.
+  10: optional string audit_statement_type
 }
 
 struct TSqlCell {

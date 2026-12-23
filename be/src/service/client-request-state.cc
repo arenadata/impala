@@ -23,6 +23,8 @@
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
+#include <algorithm>
+#include <cctype>
 #include <limits>
 #include <gutil/strings/substitute.h>
 #include <rapidjson/rapidjson.h>
@@ -102,6 +104,86 @@ static const string QUERY_STATUS_KEY = "Query Status";
 static const string RETRY_STATUS_KEY = "Retry Status";
 
 const TExecRequest ClientRequestState::unknown_exec_request_;
+
+namespace {
+
+// ADH-TSQL. Skip whitespace and comments the same way the procedure parsers do.
+int SkipSqlIgnored(const string& sql, int i) {
+  const int n = static_cast<int>(sql.size());
+  while (i < n) {
+    unsigned char c = static_cast<unsigned char>(sql[i]);
+    if (c == 0xEF && i + 2 < n
+        && static_cast<unsigned char>(sql[i + 1]) == 0xBB
+        && static_cast<unsigned char>(sql[i + 2]) == 0xBF) {
+      i += 3;
+      continue;
+    }
+    if (std::isspace(c)) {
+      ++i;
+      continue;
+    }
+    if (sql[i] == '-' && i + 1 < n && sql[i + 1] == '-') {
+      while (i < n && sql[i] != '\n') ++i;
+      continue;
+    }
+    if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) ++i;
+      i = std::min(n, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+bool SqlNameChar(char c) {
+  unsigned char u = static_cast<unsigned char>(c);
+  return std::isalnum(u) || c == '_';
+}
+
+bool SqlStartsWithKeyword(const string& sql, int i, const char* keyword) {
+  const int n = static_cast<int>(sql.size());
+  int k = 0;
+  while (keyword[k] != '\0') {
+    if (i + k >= n) return false;
+    if (std::tolower(static_cast<unsigned char>(sql[i + k]))
+        != std::tolower(static_cast<unsigned char>(keyword[k]))) {
+      return false;
+    }
+    ++k;
+  }
+  int end = i + k;
+  return end >= n || !SqlNameChar(sql[end]);
+}
+
+// ADH-TSQL. Classify a client statement when the exec request is missing, which
+// is what happens on an authorization failure.
+string ClassifyProcedureSql(const string& sql) {
+  int i = SkipSqlIgnored(sql, 0);
+  if (SqlStartsWithKeyword(sql, i, "SHOW")) {
+    i = SkipSqlIgnored(sql, i + 4);
+    if (SqlStartsWithKeyword(sql, i, "PROCEDURES")) return "SHOW_PROCEDURES";
+    return "";
+  }
+  if (SqlStartsWithKeyword(sql, i, "LPSQL")) return "LPSQL";
+  if (SqlStartsWithKeyword(sql, i, "TSQL")) return "TSQL";
+  return "";
+}
+
+string ProcedureAuditStatementType(const TExecRequest& request, const string& sql) {
+  if (request.stmt_type == TStmtType::TSQL && request.__isset.tsql_request
+      && request.tsql_request.__isset.audit_statement_type
+      && !request.tsql_request.audit_statement_type.empty()) {
+    return request.tsql_request.audit_statement_type;
+  }
+  if (request.stmt_type == TStmtType::UNKNOWN || request.stmt_type == TStmtType::TSQL) {
+    return ClassifyProcedureSql(sql);
+  }
+  return "";
+}
+
+} // namespace
 
 ClientRequestState::ClientRequestState(const TQueryCtx& query_ctx, Frontend* frontend,
     ImpalaServer* server, shared_ptr<ImpalaServer::SessionState> session,
@@ -2168,6 +2250,9 @@ void ClientRequestState::LogQueryEvents() {
     case TStmtType::LOAD:
     case TStmtType::SET:
     case TStmtType::ADMIN_FN:
+    case TStmtType::TSQL:
+      // ADH-TSQL. Log a planned procedure operation on success and on failure.
+      break;
     default:
       break;
   }
@@ -2218,7 +2303,12 @@ Status ClientRequestState::LogAuditRecord(const Status& query_status) {
     writer.String(connected_user().c_str());
   }
   writer.String("statement_type");
-  if (request.stmt_type == TStmtType::DDL) {
+  // ADH-TSQL. Prefer the procedure command name. Auth failures leave stmt_type
+  // UNKNOWN because SetExecRequest never ran; classify those from the SQL text.
+  string procedure_stmt_type = ProcedureAuditStatementType(request, sql_stmt());
+  if (!procedure_stmt_type.empty()) {
+    writer.String(procedure_stmt_type.c_str());
+  } else if (request.stmt_type == TStmtType::DDL) {
     if (request.catalog_op_request.op_type == TCatalogOpType::DDL) {
       writer.String(PrintValue(request.catalog_op_request.ddl_params.ddl_type).c_str());
     } else {

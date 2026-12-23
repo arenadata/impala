@@ -107,6 +107,44 @@ The Arenadata `hive-jdbc` driver in the `hive/` checkout (version
 HiveServer2 the driver still returns no procedures. `supportsStoredProcedures()`
 is true only for Impala. `getProcedureColumns()` stays empty.
 
+## Audit log
+
+When `--audit_event_log_dir` is set, procedure operations are written to the
+same JSON audit file as standard SQL. No separate flag is required. The
+`statement_type` is `SHOW_PROCEDURES`, `LPSQL`, or `TSQL`. A planned operation
+is recorded on success and on failure, including an authorization failure. A
+syntax error is not recorded.
+
+`SHOW PROCEDURES` records the database with privilege `ANY`. A batch records
+each static `CREATE PROCEDURE`, `EXEC` / `CALL`, and `DROP PROCEDURE` as a
+`FUNCTION` object named `database.procedure`. SQL that the batch runs is also
+recorded as its own `QUERY`, `DML`, or `DDL` event.
+
+`SHOW CREATE PROCEDURE` and `DESCRIBE PROCEDURE` are not statements in this
+release, so they do not appear in the audit log.
+
+Example `SHOW_PROCEDURES` record:
+
+```json
+{
+  "1710000000000": {
+    "query_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
+    "session_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
+    "start_time": "2026-12-23 05:00:00.000000000",
+    "authorization_failure": false,
+    "status": "",
+    "user": "analyst",
+    "impersonator": null,
+    "statement_type": "SHOW_PROCEDURES",
+    "network_address": "127.0.0.1:12345",
+    "sql_statement": "SHOW PROCEDURES",
+    "catalog_objects": [
+      {"name": "default", "object_type": "DATABASE", "privilege": "ANY"}
+    ]
+  }
+}
+```
+
 ## Known limits
 
 A procedure's client result uses the column types of its final `SELECT`.
