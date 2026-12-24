@@ -69,6 +69,8 @@ struct TSqlFeed {
   4: optional list<list<TSqlCell>> rows
   // Parallel to column_names. Absent means the runtime infers from the text.
   5: optional list<TSqlValueKind> column_kinds
+  // The child statement failed authorization. TRY/CATCH must not swallow it.
+  6: optional bool authorization_failure
 }
 
 struct TSqlStep {

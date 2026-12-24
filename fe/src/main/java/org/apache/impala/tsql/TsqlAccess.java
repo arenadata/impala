@@ -45,6 +45,15 @@ public interface TsqlAccess {
   }
 
   /**
+   * DROP, including {@code IF EXISTS}. The default ignores {@code ifExists} and
+   * calls {@link #canDrop(String, String, String, String)}.
+   */
+  default boolean canDrop(String database, String procedure, String owner, String user,
+      boolean ifExists) {
+    return canDrop(database, procedure, owner, user);
+  }
+
+  /**
    * Short name of 'user' after the auth_to_local rules, as Impala names table and
    * database owners: 'alice@REALM' (Kerberos) and 'alice' (LDAP) are the same user.
    * A name the rules do not map is returned unchanged.
@@ -65,6 +74,15 @@ public interface TsqlAccess {
   static boolean isOwner(String owner, String user) {
     if (owner == null || user == null) return false;
     return owner.equals(user) || shortName(owner).equals(shortName(user));
+  }
+
+  /**
+   * Short name used for owner comparisons and for the owner stored at create.
+   * The default returns {@code name} unchanged so tests with no catalog keep
+   * the names they pass in.
+   */
+  default String shortUser(String name) {
+    return name;
   }
 
   /** Anyone may create, execute, and drop. Only the stored owner may replace. */

@@ -336,6 +336,14 @@ Status TsqlExecutor::RunInternal() {
         feed.__set_sqlcode(-1);
         string detail = child_status.GetDetail();
         if (detail.empty()) detail = "SQL failed";
+        // Pass the unwrapped text so the outer batch status starts with
+        // AuthorizationException and the coordinator audit log records it.
+        if (child->authorization_failure()) {
+          feed.__set_authorization_failure(true);
+          if (!child->authorization_detail().empty()) {
+            detail = child->authorization_detail();
+          }
+        }
         feed.__set_error_message(detail);
         continue;
       }

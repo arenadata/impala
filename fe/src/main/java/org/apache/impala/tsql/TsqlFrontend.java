@@ -96,8 +96,7 @@ public final class TsqlFrontend {
     }
     ensureEnabled();
 
-    String user =
-        TsqlAccess.shortName(TSessionStateUtil.getEffectiveUser(queryCtx.session));
+    String user = TSessionStateUtil.getEffectiveUser(queryCtx.session);
     String database = queryCtx.session.database;
     for (String statement : TsqlAst.staticSql(script)) {
       if (TsqlRuntime.isSetOption(statement)) continue;
@@ -203,8 +202,7 @@ public final class TsqlFrontend {
       throw new AnalysisException(message == null ? "Could not list procedures" : message);
     }
 
-    String user =
-        TsqlAccess.shortName(TSessionStateUtil.getEffectiveUser(queryCtx.session));
+    String user = TSessionStateUtil.getEffectiveUser(queryCtx.session);
     TSqlRequest tsql = new TSqlRequest();
     tsql.setSource(queryCtx.client_request.stmt);
     tsql.setDatabase(database);
