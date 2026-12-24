@@ -55,6 +55,8 @@ public interface TsqlSqlRunner {
     public final String error;
     /** Parallel to {@link #columns}. Null means each cell's kind is inferred. */
     public final List<ValueKind> columnKinds;
+    /** True when the child statement failed authorization. TRY/CATCH cannot swallow it. */
+    public final boolean authorizationFailure;
 
     public Result(List<String> columns, List<List<Cell>> rows, int sqlcode, String error) {
       this(columns, rows, sqlcode, error, null);
@@ -62,11 +64,17 @@ public interface TsqlSqlRunner {
 
     public Result(List<String> columns, List<List<Cell>> rows, int sqlcode, String error,
         List<ValueKind> columnKinds) {
+      this(columns, rows, sqlcode, error, columnKinds, false);
+    }
+
+    public Result(List<String> columns, List<List<Cell>> rows, int sqlcode, String error,
+        List<ValueKind> columnKinds, boolean authorizationFailure) {
       this.columns = columns;
       this.rows = rows;
       this.sqlcode = sqlcode;
       this.error = error;
       this.columnKinds = columnKinds;
+      this.authorizationFailure = authorizationFailure;
     }
 
     public boolean ok() {

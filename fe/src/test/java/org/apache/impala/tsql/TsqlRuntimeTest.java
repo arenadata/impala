@@ -17,6 +17,7 @@
 
 package org.apache.impala.tsql;
 
+import org.apache.impala.lpsql.LpsqlParser;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -25,6 +26,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Runs on a JDK with no Impala or Thrift jars. */
 public final class TsqlRuntimeTest {
@@ -63,9 +68,14 @@ public final class TsqlRuntimeTest {
     positionalAfterNamedIsRejected();
     duplicateArgumentNameIsRejected();
     leadingPositionalThenNamedBinds();
-    qualifiedCallChecksDatabaseBeforeLookup();
-    unqualifiedCallDoesNotAskForDatabaseAccess();
-    qualifiedDropChecksDatabaseBeforeOwner();
+    qualifiedCallChecksExecuteBeforeLookup();
+    unqualifiedCallChecksExecute();
+    nestedCallChecksExecuteBeforeLookup();
+    authorizationDenialIsNotCaught();
+    dropDenialHidesExistence();
+    callPassesStoredOwner();
+    createPassesCurrentOwner();
+    rejectsNestedCreate();
     digitStringKeepsLeadingZeros();
     bigintDoesNotLosePrecision();
     infinityStaysQuoted();
@@ -73,6 +83,11 @@ public final class TsqlRuntimeTest {
     stringCompareDoesNotCoerce();
     stringPlusConcatenatesDigits();
     ownerCanReplaceAndStrangerCannot();
+    realmOwnerMatchesShortName();
+    authorizationFeedIsNotCaught();
+    dropIfExistsPassesFlag();
+    nonOwnerDropUsesDeniedText();
+    createOfOneNameWaitsForTheLock();
     memoryStoreListsNames();
     if (failed > 0) {
       System.err.println(failed + " test(s) failed");
@@ -512,17 +527,30 @@ public final class TsqlRuntimeTest {
     check(step.kind == TsqlRuntime.Kind.FINISHED, "alice create: " + step.errorMessage);
 
     TsqlAccess noReplace = new TsqlAccess() {
-      public boolean canCreate(String database, String user) { return true; }
-      public boolean canReplaceAny(String database, String user) { return false; }
+      public boolean canCreate(String database, String procedure, String owner, String user) {
+        return true;
+      }
+      public boolean canReplaceAny(String database, String procedure, String owner,
+          String user) {
+        return false;
+      }
     };
     step = new TsqlRuntime(batch(create), "default", "bob", store, noReplace).next(null);
     check(step.kind == TsqlRuntime.Kind.FAILED, "bob should fail");
-    check(step.errorMessage.contains("owned by 'alice'"), "bob message was " + step.errorMessage);
+    check(step.errorMessage.equals(
+        "AuthorizationException: User 'bob' does not have privileges to CREATE procedure 'default.p'"),
+        "bob message was " + step.errorMessage);
+    check(!step.errorMessage.contains("alice"), "denial named the owner: " + step.errorMessage);
     check("alice".equals(store.getOwner("default", "p")), "owner changed to " + store.getOwner("default", "p"));
 
     TsqlAccess admin = new TsqlAccess() {
-      public boolean canCreate(String database, String user) { return true; }
-      public boolean canReplaceAny(String database, String user) { return true; }
+      public boolean canCreate(String database, String procedure, String owner, String user) {
+        return true;
+      }
+      public boolean canReplaceAny(String database, String procedure, String owner,
+          String user) {
+        return true;
+      }
     };
     String replace = "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 2 AS result; END\n";
     step = new TsqlRuntime(batch(replace), "default", "carol", store, admin).next(null);
@@ -531,13 +559,185 @@ public final class TsqlRuntimeTest {
         "owner stayed " + store.getOwner("default", "p"));
 
     TsqlAccess noCreate = new TsqlAccess() {
-      public boolean canCreate(String database, String user) { return false; }
-      public boolean canReplaceAny(String database, String user) { return false; }
+      public boolean canCreate(String database, String procedure, String owner, String user) {
+        return false;
+      }
+      public boolean canReplaceAny(String database, String procedure, String owner,
+          String user) {
+        return false;
+      }
     };
     step = new TsqlRuntime(batch("CREATE PROCEDURE q AS BEGIN SELECT 1 AS result; END\n"),
         "default", "dave", store, noCreate).next(null);
     check(step.kind == TsqlRuntime.Kind.FAILED, "create should fail");
     check(step.errorMessage.contains("CREATE"), "dave message was " + step.errorMessage);
+  }
+
+  private static TsqlAccess realmAccess() {
+    return new TsqlAccess() {
+      public boolean canCreate(String database, String procedure, String owner, String user) {
+        return true;
+      }
+      public boolean canReplaceAny(String database, String procedure, String owner,
+          String user) {
+        return false;
+      }
+      public String shortUser(String name) {
+        if (name == null) return null;
+        int at = name.indexOf('@');
+        return at < 0 ? name : name.substring(0, at);
+      }
+    };
+  }
+
+  private static void realmOwnerMatchesShortName() {
+    TsqlAccess access = realmAccess();
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    String create = "CREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n";
+    TsqlRuntime.Step step = new TsqlRuntime(
+        batch(create), "default", "alice@REALM", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "realm create: " + step.errorMessage);
+    check("alice".equals(store.getOwner("default", "p")),
+        "stored owner was " + store.getOwner("default", "p"));
+
+    String replace = "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 2 AS result; END\n";
+    step = new TsqlRuntime(batch(replace), "default", "alice@REALM", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "realm replace: " + step.errorMessage);
+    check("alice".equals(store.getOwner("default", "p")),
+        "replace changed owner to " + store.getOwner("default", "p"));
+
+    store.upsert("default", "legacy", "alice@REALM",
+        "TSQL\nCREATE PROCEDURE legacy AS BEGIN SELECT 1 AS result; END\n");
+    step = new TsqlRuntime(
+        batch("CREATE OR ALTER PROCEDURE legacy AS BEGIN SELECT 2 AS result; END\n"),
+        "default", "alice@REALM", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "legacy replace: " + step.errorMessage);
+    check("alice@REALM".equals(store.getOwner("default", "legacy")),
+        "legacy owner changed to " + store.getOwner("default", "legacy"));
+
+    step = new TsqlRuntime(batch("DROP PROCEDURE p;\n"), "default", "alice@REALM",
+        store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "realm drop: " + step.errorMessage);
+    step = new TsqlRuntime(batch("DROP PROCEDURE legacy;\n"), "default", "alice@REALM",
+        store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "legacy drop: " + step.errorMessage);
+  }
+
+  private static void authorizationFeedIsNotCaught() {
+    String src = "BEGIN TRY\nEXEC('TSQL EXEC p;');\nEND TRY\nBEGIN CATCH\n"
+        + "END CATCH\nSELECT 1 AS result;\n";
+    TsqlRuntime rt = new TsqlRuntime(batch(src), "default", "bob",
+        new TsqlRuntime.MemoryStore());
+    TsqlRuntime.Step step = rt.next(null);
+    check(step.kind == TsqlRuntime.Kind.SQL, "dynamic exec was " + step.kind);
+    TsqlSqlRunner.Result denied = new TsqlSqlRunner.Result(
+        Collections.<String>emptyList(),
+        Collections.<List<TsqlSqlRunner.Cell>>emptyList(), -1,
+        "AuthorizationException: denied", null, true);
+    step = rt.next(denied);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "caught denial was " + step.kind
+        + " " + step.errorMessage);
+    check(step.errorMessage != null && step.errorMessage.startsWith("AuthorizationException"),
+        "message was " + step.errorMessage);
+
+    String lpsql = "LPSQL\nDECLARE n INT = 0;\nBEGIN\n"
+        + "EXECUTE IMMEDIATE 'SELECT 1';\n"
+        + "EXCEPTION WHEN OTHERS THEN\nSET n = 1;\nEND;\n";
+    TsqlRuntime lrt = new TsqlRuntime(lpsql, "default", "bob",
+        new TsqlRuntime.MemoryStore());
+    step = lrt.next(null);
+    check(step.kind == TsqlRuntime.Kind.SQL, "lpsql dynamic was " + step.kind
+        + " " + step.errorMessage);
+    step = lrt.next(denied);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "lpsql caught denial was " + step.kind
+        + " " + step.errorMessage);
+  }
+
+  private static void dropIfExistsPassesFlag() {
+    RecordingAccess access = new RecordingAccess();
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nDROP PROCEDURE IF EXISTS other.p;\n", "default", "bob",
+        new TsqlRuntime.MemoryStore(), access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FINISHED, "if exists drop was " + step.kind
+        + " " + step.errorMessage);
+    check(access.calls.size() == 1
+        && "drop other.p owner=null ifExists=true".equals(access.calls.get(0)),
+        "checks were " + access.calls);
+  }
+
+  private static void nonOwnerDropUsesDeniedText() {
+    TsqlAccess access = new TsqlAccess() {
+      public boolean canCreate(String database, String procedure, String owner, String user) {
+        return true;
+      }
+      public boolean canReplaceAny(String database, String procedure, String owner,
+          String user) {
+        return false;
+      }
+    };
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("default", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nDROP PROCEDURE p;\n", "default", "bob", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "non-owner drop should fail");
+    check(step.errorMessage.equals(
+        "AuthorizationException: User 'bob' does not have privileges to DROP procedure 'default.p'"),
+        "drop message was " + step.errorMessage);
+    check(!step.errorMessage.contains("alice"), "drop named the owner: " + step.errorMessage);
+  }
+
+  private static void createOfOneNameWaitsForTheLock() {
+    final CountDownLatch entered = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final AtomicInteger upserts = new AtomicInteger();
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore() {
+      @Override
+      public void upsert(String database, String name, String owner, String source) {
+        upserts.incrementAndGet();
+        entered.countDown();
+        try {
+          if (!release.await(5, TimeUnit.SECONDS)) {
+            throw new AssertionError("upsert was not released");
+          }
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(e);
+        }
+        super.upsert(database, name, owner, source);
+      }
+    };
+    final String create = batch("CREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    final AtomicReference<TsqlRuntime.Step> first = new AtomicReference<TsqlRuntime.Step>();
+    Thread one = new Thread(new Runnable() {
+      public void run() {
+        first.set(new TsqlRuntime(create, "default", "alice", store).next(null));
+      }
+    });
+    one.start();
+    try {
+      check(entered.await(5, TimeUnit.SECONDS), "first create did not reach upsert");
+      final AtomicReference<TsqlRuntime.Step> second = new AtomicReference<TsqlRuntime.Step>();
+      Thread two = new Thread(new Runnable() {
+        public void run() {
+          second.set(new TsqlRuntime(create, "default", "alice", store).next(null));
+        }
+      });
+      two.start();
+      Thread.sleep(200);
+      check(upserts.get() == 1, "second create entered upsert while the first held the lock");
+      release.countDown();
+      one.join(5000);
+      two.join(5000);
+      check(first.get() != null && first.get().kind == TsqlRuntime.Kind.FINISHED,
+          "first create: " + (first.get() == null ? "missing" : first.get().errorMessage));
+      check(second.get() != null && second.get().kind == TsqlRuntime.Kind.FINISHED,
+          "second create: " + (second.get() == null ? "missing" : second.get().errorMessage));
+      check(upserts.get() == 2, "upserts were " + upserts.get());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      fail("lock test interrupted");
+    }
   }
 
   private static void memoryStoreListsNames() {
@@ -601,51 +801,185 @@ public final class TsqlRuntimeTest {
         "leading positional then named: " + step.sql);
   }
 
-  private static TsqlAccess denyDatabase() {
-    return new TsqlAccess() {
-      public boolean canCreate(String database, String user) { return true; }
-      public boolean canReplaceAny(String database, String user) { return false; }
-      public boolean canAccessDatabase(String database, String user) { return false; }
-    };
+  private static class RecordingAccess implements TsqlAccess {
+    final List<String> calls = new ArrayList<String>();
+    boolean allowExecute = true;
+    boolean allowDrop = true;
+
+    @Override
+    public boolean canCreate(String database, String procedure, String owner, String user) {
+      calls.add("create " + database + "." + procedure + " owner=" + owner);
+      return true;
+    }
+
+    @Override
+    public boolean canReplaceAny(String database, String procedure, String owner, String user) {
+      calls.add("replace " + database + "." + procedure + " owner=" + owner);
+      return false;
+    }
+
+    @Override
+    public boolean canExecute(String database, String procedure, String owner, String user) {
+      calls.add("execute " + database + "." + procedure + " owner=" + owner);
+      return allowExecute;
+    }
+
+    @Override
+    public boolean canDrop(String database, String procedure, String owner, String user) {
+      return canDrop(database, procedure, owner, user, false);
+    }
+
+    @Override
+    public boolean canDrop(String database, String procedure, String owner, String user,
+        boolean ifExists) {
+      calls.add("drop " + database + "." + procedure + " owner=" + owner
+          + " ifExists=" + ifExists);
+      return allowDrop;
+    }
   }
 
-  private static void qualifiedCallChecksDatabaseBeforeLookup() {
+  private static void qualifiedCallChecksExecuteBeforeLookup() {
+    RecordingAccess access = new RecordingAccess();
+    access.allowExecute = false;
     TsqlProcedureStore store = new TsqlRuntime.MemoryStore() {
       @Override public String getSource(String database, String name) {
         throw new AssertionError("lookup before privilege check");
       }
     };
     TsqlRuntime.Step step = new TsqlRuntime(
-        "TSQL\nEXEC other.p;\n", "default", "bob", store, denyDatabase()).next(null);
+        "TSQL\nEXEC other.p;\n", "default", "bob", store, access).next(null);
     check(step.kind == TsqlRuntime.Kind.FAILED, "qualified call should fail");
-    check(step.errorMessage.contains("database 'other'"), "message was " + step.errorMessage);
+    check(step.errorMessage.startsWith("AuthorizationException"),
+        "message was " + step.errorMessage);
+    check(access.calls.size() == 1 && "execute other.p owner=null".equals(access.calls.get(0)),
+        "checks were " + access.calls);
   }
 
-  private static void unqualifiedCallDoesNotAskForDatabaseAccess() {
+  private static void unqualifiedCallChecksExecute() {
+    RecordingAccess access = new RecordingAccess();
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
     store.upsert("default", "p", "alice",
         "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
     TsqlRuntime.Step step = new TsqlRuntime(
-        "TSQL\nEXEC p;\n", "default", "bob", store, denyDatabase()).next(null);
+        "TSQL\nEXEC p;\n", "default", "bob", store, access).next(null);
     check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "unqualified call was " + step.kind
         + " " + step.errorMessage);
     check(step.sql != null && step.sql.contains("1"), "sql was " + step.sql);
-    check(step.errorMessage == null || !step.errorMessage.contains("privileges"),
-        "privilege checked: " + step.errorMessage);
+    check(access.calls.size() == 1
+        && "execute default.p owner=alice".equals(access.calls.get(0)),
+        "checks were " + access.calls);
   }
 
-  private static void qualifiedDropChecksDatabaseBeforeOwner() {
-    TsqlProcedureStore store = new TsqlRuntime.MemoryStore() {
-      @Override public String getOwner(String database, String name) {
-        throw new AssertionError("owner lookup before privilege check");
+  private static void nestedCallChecksExecuteBeforeLookup() {
+    final List<String> events = new ArrayList<String>();
+    RecordingAccess access = new RecordingAccess() {
+      @Override
+      public boolean canExecute(String database, String procedure, String owner, String user) {
+        events.add("execute " + database + "." + procedure + " owner=" + owner);
+        return true;
       }
     };
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore() {
+      @Override public String getSource(String database, String name) {
+        events.add("source " + database + "." + name);
+        return super.getSource(database, name);
+      }
+    };
+    store.upsert("default", "outer_p", "alice",
+        "TSQL\nCREATE PROCEDURE outer_p AS BEGIN EXEC inner_p; END\n");
+    store.upsert("default", "inner_p", "alice",
+        "TSQL\nCREATE PROCEDURE inner_p AS BEGIN SELECT 1 AS result; END\n");
     TsqlRuntime.Step step = new TsqlRuntime(
-        "TSQL\nDROP PROCEDURE other.p;\n", "default", "bob", store, denyDatabase()).next(null);
-    check(step.kind == TsqlRuntime.Kind.FAILED, "qualified drop should fail");
-    check(step.errorMessage.contains("database 'other'"), "message was " + step.errorMessage);
-    check(step.errorMessage == null || !step.errorMessage.contains("owned by"),
-        "owner leaked: " + step.errorMessage);
+        "TSQL\nEXEC outer_p;\n", "default", "bob", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "nested call was " + step.kind
+        + " " + step.errorMessage);
+    int executeInner = events.indexOf("execute default.inner_p owner=alice");
+    int sourceInner = events.indexOf("source default.inner_p");
+    check(executeInner >= 0 && sourceInner >= 0 && executeInner < sourceInner,
+        "order was " + events);
+    check(events.indexOf("execute default.outer_p owner=alice")
+        < events.indexOf("source default.outer_p"),
+        "outer order was " + events);
+  }
+
+  private static void authorizationDenialIsNotCaught() {
+    RecordingAccess access = new RecordingAccess();
+    access.allowExecute = false;
+    String src = "BEGIN TRY\nEXEC other.p;\nEND TRY\nBEGIN CATCH\nEND CATCH\nSELECT 1 AS result;\n";
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\n" + src, "default", "bob", new TsqlRuntime.MemoryStore(), access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "denial was " + step.kind
+        + " " + step.errorMessage);
+    check(step.errorMessage.startsWith("AuthorizationException"),
+        "message was " + step.errorMessage);
+  }
+
+  private static void dropDenialHidesExistence() {
+    RecordingAccess access = new RecordingAccess();
+    access.allowDrop = false;
+    TsqlRuntime.MemoryStore present = new TsqlRuntime.MemoryStore();
+    present.upsert("other", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step known = new TsqlRuntime(
+        "TSQL\nDROP PROCEDURE other.p;\n", "default", "bob", present, access).next(null);
+    TsqlRuntime.Step missing = new TsqlRuntime(
+        "TSQL\nDROP PROCEDURE other.p;\n", "default", "bob",
+        new TsqlRuntime.MemoryStore(), access).next(null);
+    check(known.kind == TsqlRuntime.Kind.FAILED, "known drop should fail");
+    check(missing.kind == TsqlRuntime.Kind.FAILED, "missing drop should fail");
+    check(known.errorMessage.equals(missing.errorMessage),
+        "messages differ: " + known.errorMessage + " vs " + missing.errorMessage);
+    check(known.errorMessage.startsWith("AuthorizationException"),
+        "message was " + known.errorMessage);
+    check(access.calls.size() == 2
+        && "drop other.p owner=alice ifExists=false".equals(access.calls.get(0))
+        && "drop other.p owner=null ifExists=false".equals(access.calls.get(1)),
+        "checks were " + access.calls);
+  }
+
+  private static void callPassesStoredOwner() {
+    RecordingAccess access = new RecordingAccess();
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("default", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nEXEC p;\n", "default", "bob", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "call was " + step.kind
+        + " " + step.errorMessage);
+    check(access.calls.size() == 1
+        && "execute default.p owner=alice".equals(access.calls.get(0)),
+        "checks were " + access.calls);
+  }
+
+  private static void createPassesCurrentOwner() {
+    RecordingAccess access = new RecordingAccess();
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    store.upsert("default", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nCREATE OR ALTER PROCEDURE p AS BEGIN SELECT 2 AS result; END\n",
+        "default", "bob", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.FAILED, "replace should fail: " + step.errorMessage);
+    check(!access.calls.isEmpty()
+        && "create default.p owner=alice".equals(access.calls.get(0)),
+        "checks were " + access.calls);
+  }
+
+  private static void rejectsNestedCreate() {
+    try {
+      TsqlParser.parse(
+          "TSQL\nIF 1 = 1 CREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+      check(false, "nested T-SQL CREATE should fail");
+    } catch (TsqlParser.ParseException e) {
+      check(e.getMessage().contains("only statement"), "tsql message was " + e.getMessage());
+    }
+    try {
+      LpsqlParser.parse("LPSQL\nCREATE PROCEDURE outer_p\nBEGIN\n"
+          + "  CREATE PROCEDURE inner_p\n  BEGIN\n    SELECT 1 AS result;\n  END\nEND\n");
+      check(false, "nested LPSQL CREATE should fail");
+    } catch (TsqlParser.ParseException e) {
+      check(e.getMessage().contains("only statement"), "lpsql message was " + e.getMessage());
+    }
   }
 
   private static void negativeArgumentSubstitutes() {

@@ -18,25 +18,58 @@
 package org.apache.impala.tsql;
 
 /**
- * Privilege checks for creating, replacing, and naming a procedure.
- * Child statements are authorized on their own. A qualified {@code CALL} or
- * {@code DROP} still requires {@code ANY} on the named database.
+ * Privilege checks for one procedure. Child SQL is authorized on its own.
+ * Names are the database and the procedure, not a catalog signature.
+ * {@code owner} is the stored owner, or null when the procedure is absent.
+ * A new {@code CREATE} passes null and the checker uses the database owner.
+ * {@link #canCreate} is the runtime re-check and does not write a Ranger
+ * event. The audited create check is {@code TsqlImpalaAccess.auditCreate}.
  */
 public interface TsqlAccess {
-  boolean canCreate(String database, String user);
+  boolean canCreate(String database, String procedure, String owner, String user);
 
   /** True when the user may replace a procedure another user owns. */
-  boolean canReplaceAny(String database, String user);
+  boolean canReplaceAny(String database, String procedure, String owner, String user);
 
-  /** ANY on a database named by a qualifier. Default allows, matching tests with no catalog. */
-  default boolean canAccessDatabase(String database, String user) { return true; }
+  /** SELECT on the procedure. Default allows, matching tests with no catalog. */
+  default boolean canExecute(String database, String procedure, String owner, String user) {
+    return true;
+  }
 
-  /** Anyone may create. Only the stored owner may replace. */
+  /** DROP on the procedure. Default allows, matching tests with no catalog. */
+  default boolean canDrop(String database, String procedure, String owner, String user) {
+    return true;
+  }
+
+  /**
+   * DROP, including {@code IF EXISTS}. The default ignores {@code ifExists} and
+   * calls {@link #canDrop(String, String, String, String)}.
+   */
+  default boolean canDrop(String database, String procedure, String owner, String user,
+      boolean ifExists) {
+    return canDrop(database, procedure, owner, user);
+  }
+
+  /**
+   * Short name used for owner comparisons and for the owner stored at create.
+   * The default returns {@code name} unchanged so tests with no catalog keep
+   * the names they pass in.
+   */
+  default String shortUser(String name) {
+    return name;
+  }
+
+  /** Anyone may create, execute, and drop. Only the stored owner may replace. */
   TsqlAccess OWNER_ONLY = new TsqlAccess() {
     @Override
-    public boolean canCreate(String database, String user) { return true; }
+    public boolean canCreate(String database, String procedure, String owner, String user) {
+      return true;
+    }
 
     @Override
-    public boolean canReplaceAny(String database, String user) { return false; }
+    public boolean canReplaceAny(String database, String procedure, String owner,
+        String user) {
+      return false;
+    }
   };
 }

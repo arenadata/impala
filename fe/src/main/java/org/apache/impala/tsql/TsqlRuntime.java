@@ -171,6 +171,24 @@ public final class TsqlRuntime {
   private boolean stop;
   private String failMessage;
 
+  // One coordinator serializes CREATE and DROP of the same procedure name.
+  // A fixed set of locks keeps the table bounded. Two coordinators can still race.
+  private static final Object[] PROC_LOCKS = new Object[64];
+  static {
+    for (int i = 0; i < PROC_LOCKS.length; i++) PROC_LOCKS[i] = new Object();
+  }
+
+  private static Object procLock(String db, String name) {
+    String key = (db + "." + name).toLowerCase(Locale.ROOT);
+    return PROC_LOCKS[(key.hashCode() & 0x7fffffff) % PROC_LOCKS.length];
+  }
+
+  private boolean sameOwner(String stored, String sessionUser) {
+    String left = access.shortUser(stored);
+    String right = access.shortUser(sessionUser);
+    return left == null ? right == null : left.equals(right);
+  }
+
   public TsqlRuntime(String source, String database, String user, TsqlProcedureStore store) {
     this(source, database, user, store, TsqlAccess.OWNER_ONLY, 1000000L, 32);
   }
@@ -421,24 +439,24 @@ public final class TsqlRuntime {
     }
     if (stmt instanceof TsqlAst.CreateProc) {
       TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
-      if (!access.canCreate(proc.database == null ? database : proc.database, user)) {
-        throw new TsqlParser.ParseException(String.format(
-            "User '%s' does not have privileges to CREATE procedures in database '%s'",
-            user, proc.database == null ? database : proc.database));
-      }
       String dbName = proc.database == null ? database : proc.database;
-      String current = store.getOwner(dbName, proc.name);
-      if (current != null && !current.equals(user) && !access.canReplaceAny(dbName, user)) {
-        throw new TsqlParser.ParseException(String.format(
-            "Procedure %s.%s is owned by '%s'. Only the owner or a user with ALL on "
-                + "database %s may replace it",
-            dbName, proc.name, current, dbName));
+      synchronized (procLock(dbName, proc.name)) {
+        String current = store.getOwner(dbName, proc.name);
+        // Unaudited. TsqlFrontend.auditCreate already wrote the Ranger event.
+        if (!access.canCreate(dbName, proc.name, current, user)) {
+          throw denied("CREATE", dbName, proc.name);
+        }
+        if (current != null && !sameOwner(current, user)
+            && !access.canReplaceAny(dbName, proc.name, current, user)) {
+          throw denied("CREATE", dbName, proc.name);
+        }
+        String stored = originalSource == null ? "" : originalSource;
+        proc.source = stored;
+        String db = proc.database == null ? database : proc.database;
+        defined.put((db + "." + proc.name).toLowerCase(Locale.ROOT), proc);
+        store.upsert(db, proc.name, current != null ? current : access.shortUser(user),
+            stored);
       }
-      String stored = originalSource == null ? "" : originalSource;
-      proc.source = stored;
-      String db = proc.database == null ? database : proc.database;
-      defined.put((db + "." + proc.name).toLowerCase(Locale.ROOT), proc);
-      store.upsert(db, proc.name, current != null ? current : user, stored);
       return null;
     }
     throw new TsqlParser.ParseException("Unsupported statement");
@@ -451,9 +469,10 @@ public final class TsqlRuntime {
       throw new TsqlError("Procedure nesting exceeded " + maxNesting + " (--tsql_max_nesting)");
     }
     String db = call.database == null ? database : call.database;
-    if (call.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
-          "User '%s' does not have privileges to access database '%s'", user, db));
+    // Before the source lookup, so a denial does not reveal whether it exists.
+    String owner = store.getOwner(db, call.name);
+    if (!access.canExecute(db, call.name, owner, user)) {
+      throw denied("execute", db, call.name);
     }
     String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
     TsqlAst.CreateProc found = defined.get(key);
@@ -551,6 +570,8 @@ public final class TsqlRuntime {
       waitAssign = null;
       waitClient = false;
       String message = previous.error == null ? "SQL failed" : previous.error;
+      // Child SQL authorization failures stay fatal, including a table denial.
+      if (previous.authorizationFailure) throw new TsqlParser.ParseException(message);
       if (handleError(message, here.lastError)) return;
       throw new TsqlParser.ParseException(message);
     }
@@ -614,22 +635,31 @@ public final class TsqlRuntime {
     if (child.returnTarget != null) setVar(parent, child.returnTarget, child.returnValue);
   }
 
+  /** Not a {@link TsqlError}, so TRY/CATCH cannot swallow a privilege denial. */
+  private TsqlParser.ParseException denied(String action, String database, String procedure) {
+    return new TsqlParser.ParseException(String.format(
+        "AuthorizationException: User '%s' does not have privileges to %s procedure '%s.%s'",
+        user, action, database, procedure));
+  }
+
   private void dropProc(TsqlAst.DropProc drop) {
     String db = drop.database == null ? database : drop.database;
-    if (drop.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
-          "User '%s' does not have privileges to access database '%s'", user, db));
+    synchronized (procLock(db, drop.name)) {
+      // The denial text is the same whether or not the procedure exists.
+      String owner = store.getOwner(db, drop.name);
+      if (!access.canDrop(db, drop.name, owner, user, drop.ifExists)) {
+        throw denied("DROP", db, drop.name);
+      }
+      if (owner == null) {
+        if (drop.ifExists) return;
+        throw new TsqlError("Unknown procedure " + drop.name);
+      }
+      if (!sameOwner(owner, user) && !access.canReplaceAny(db, drop.name, owner, user)) {
+        throw denied("DROP", db, drop.name);
+      }
+      store.drop(db, drop.name);
+      defined.remove((db + "." + drop.name).toLowerCase(Locale.ROOT));
     }
-    String owner = store.getOwner(db, drop.name);
-    if (owner == null) {
-      if (drop.ifExists) return;
-      throw new TsqlError("Unknown procedure " + drop.name);
-    }
-    if (!owner.equals(user) && !access.canReplaceAny(db, user)) {
-      throw new TsqlError("Procedure " + db + "." + drop.name + " is owned by '" + owner + "'");
-    }
-    store.drop(db, drop.name);
-    defined.remove((db + "." + drop.name).toLowerCase(Locale.ROOT));
   }
 
   private Cursor cursor(String name) {

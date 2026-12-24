@@ -8,13 +8,29 @@ batches are not split on semicolons.
 ## What is accepted
 
 - `CREATE [OR ALTER] PROCEDURE` (T-SQL) and `CREATE [OR REPLACE] PROCEDURE` (LPSQL).
-  The statement must be the only one in its batch. Names may be `database.procedure`
+  The statement must be the only one in its batch, including inside `IF`, `WHILE`,
+  `TRY`, and another procedure body. `EXEC('TSQL CREATE PROCEDURE ...')` submits a
+  separate batch, which is authorized and audited on its own. Names may be `database.procedure`
   in both dialects, including `CALL` and `DROP PROCEDURE`.   A qualified name uses
   that database. An unqualified name uses the session database, including an
   unqualified `CALL` inside a procedure that was itself called with a qualifier.
   Table names inside the body follow the same rule, because `USE` is rejected.
-  A qualified `CALL` or `DROP PROCEDURE` requires `ANY` on the named database,
-  the same privilege as `USE`.
+  When Ranger is on, a procedure is the Hive `udf` resource
+  `database=<db>, udf=<procedure>` (lowercase name, no signature).
+  `CREATE PROCEDURE` needs `create`. `CALL` and `EXEC proc` need `select`,
+  including an unqualified call and every nested call. `DROP PROCEDURE` needs
+  `drop`. Replacing or dropping a procedure owned by someone else also needs
+  `all`. A `udf=*` policy covers functions and procedures of that name.
+  Ranger sees the stored owner, so a `{OWNER}` item matches the user who created
+  the procedure. That user can run, replace, and drop it without another grant.
+  The owner is stored and compared as the short user name, the same name Impala
+  stores for a database or a table. A row that already holds `user@REALM` still
+  matches that user. A procedure that does not exist yet is checked as the
+  database owner, the same owner `CREATE TABLE` uses, so the database owner can
+  create procedures. Anyone else still needs an explicit `udf` grant.
+  `DROP PROCEDURE IF EXISTS` on a missing database is a no-op once the drop is
+  allowed. `CREATE` and `DROP` of one procedure name are serialized within one
+  coordinator. Two coordinators can still race.
   Parameters may have defaults (`@p INT = 5`, or LPSQL `p INT DEFAULT 5`).
   A parameter that is left out keeps its default. A positional argument cannot
   follow a named one, and a parameter name cannot be given twice.
@@ -33,8 +49,16 @@ batches are not split on semicolons.
 
 `WITH EXECUTE AS OWNER` and `SECURITY DEFINER` are rejected. A procedure runs with
 the caller's privileges. Each statement inside it is authorized on its own.
-Replacing or dropping a procedure requires the owner, or `ALL` on the database when
-authorization is enabled. Creating one requires `CREATE` on the database.
+When authorization is off, only the stored owner may replace a procedure.
+When Ranger is on, the checks above also write a Ranger access audit on allow
+and on deny. `CREATE` is audited once, at analysis. `CALL`, `EXEC`, `DROP`,
+and a replace of another user's procedure are audited when the batch runs.
+`SHOW PROCEDURES` is unchanged: `ANY` on the database, the same as `SHOW TABLES`.
+A denial fails the batch with a message that starts with `AuthorizationException`.
+`TRY`/`CATCH` and LPSQL `EXCEPTION WHEN OTHERS` do not catch it. That includes a
+procedure denial reached through dynamic SQL, and a table denial from child SQL.
+The message is the same when the procedure does not exist, so a denial does not
+reveal that.
 
 ## Variables
 
@@ -88,7 +112,7 @@ only sources whose first keyword is `TSQL` or `LPSQL`.
 |---|---|
 | `name` | Procedure name, lowercase |
 | `dialect` | `TSQL` or `LPSQL`, from the stored batch |
-| `owner` | Owner recorded at create time |
+| `owner` | Short user name recorded at create time |
 
 The statement is not a `TSQL` or `LPSQL` batch. It is recognized before Impala's
 parser. It is not accepted as a static statement inside a procedure body.
@@ -111,5 +135,28 @@ is true only for Impala. `getProcedureColumns()` stays empty.
 
 A procedure's client result uses the column types of its final `SELECT`.
 A `BINARY` column is returned to the client as `STRING`.
-`NULL` concatenated with `+` or `||` is treated as an empty string. There is no
-separate EXECUTE privilege in Ranger.
+`NULL` concatenated with `+` or `||` is treated as an empty string.
+`CALL` and `EXEC proc` need Ranger `select` on the `udf` resource. There is no
+separate execute privilege and no procedure resource in the Hive service definition.
+
+A `CALL` that Ranger allows looks like this access event:
+
+```text
+resourceType: @udf
+accessType: select
+resourcePath: default/ranger_p
+requestData: TSQL EXEC ranger_p;
+accessResult: 1
+```
+
+`accessResult` is `0` when Ranger denies the call. `CREATE` uses `create`,
+`DROP` uses `drop`, and replacing another user's procedure uses `all`.
+`SHOW PROCEDURES` stays `resourceType: @database` and `accessType: _ANY`.
+
+Each `CALL` or `EXEC` writes one Ranger event, including calls inside a loop
+and recursive calls, up to `--tsql_max_steps` events in one batch. `requestData`
+is the client batch that started the call, including when the check is for a
+nested procedure. Procedures are stored through Hive's stored-procedure API, so
+a client that can call the metastore directly bypasses these checks.
+`RangerProcedureAuditTest` needs Ranger admin on `localhost:6080` and is not
+part of the default CI job.

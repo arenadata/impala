@@ -31,7 +31,6 @@ import org.apache.impala.analysis.AnalysisContext.AnalysisResult;
 import org.apache.impala.analysis.Parser;
 import org.apache.impala.analysis.StmtMetadataLoader.StmtTableCache;
 import org.apache.impala.analysis.TableName;
-import org.apache.impala.authorization.AuthorizationException;
 import org.apache.impala.catalog.FeTable;
 import org.apache.impala.catalog.PrimitiveType;
 import org.apache.impala.common.AnalysisException;
@@ -61,6 +60,16 @@ public final class TsqlFrontend {
 
   public static TExecRequest tryExecRequest(Frontend frontend, TQueryCtx queryCtx,
       EventSequence timeline, boolean disableAuthorization) throws ImpalaException {
+    return tryExecRequest(frontend, queryCtx, timeline, disableAuthorization, null);
+  }
+
+  /**
+   * {@code store} supplies the owner of a procedure being replaced. Tests pass
+   * the same memory store the runtime uses. Null uses the coordinator HMS pool.
+   */
+  public static TExecRequest tryExecRequest(Frontend frontend, TQueryCtx queryCtx,
+      EventSequence timeline, boolean disableAuthorization, TsqlProcedureStore store)
+      throws ImpalaException {
     if (queryCtx == null || queryCtx.client_request == null
         || queryCtx.client_request.stmt == null) {
       return null;
@@ -93,15 +102,19 @@ public final class TsqlFrontend {
       if (TsqlRuntime.isSetOption(statement)) continue;
       Parser.parse(SqlText.withPlaceholders(statement), queryCtx.client_request.query_options);
     }
-    TsqlAccess access = frontend == null ? TsqlAccess.OWNER_ONLY : new TsqlImpalaAccess(frontend);
-    for (TsqlAst.Stmt stmt : script.statements) {
-      if (!(stmt instanceof TsqlAst.CreateProc)) continue;
-      TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
-      String target = procedureDatabase(proc, database);
-      if (access.canCreate(target, user)) continue;
-      throw new AuthorizationException(String.format(
-          "User '%s' does not have privileges to CREATE procedures in database '%s'",
-          user, target));
+    // ADH-TSQL. One audited CREATE. The runtime repeats the check without an event.
+    // A nested CREATE is rejected by the parser, so this loop sees at most one.
+    if (!disableAuthorization && frontend != null) {
+      TsqlImpalaAccess access = new TsqlImpalaAccess(frontend, queryCtx);
+      if (access.isEnabled()) {
+        TsqlProcedureStore procedures = store != null ? store : procedureStore(frontend);
+        for (TsqlAst.Stmt stmt : script.statements) {
+          if (!(stmt instanceof TsqlAst.CreateProc)) continue;
+          TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
+          String db = procedureDatabase(proc, database);
+          access.auditCreate(db, proc.name, storedOwner(procedures, db, proc.name), user);
+        }
+      }
     }
     TSqlRequest tsql = new TSqlRequest();
     tsql.setSource(sql);
@@ -124,6 +137,22 @@ public final class TsqlFrontend {
     request.setUser_has_profile_access(true);
     request.setTsql_request(tsql);
     return request;
+  }
+
+  static TsqlProcedureStore procedureStore(Frontend frontend) {
+    if (frontend == null || frontend.getMetaStoreClientPool() == null) {
+      return new TsqlRuntime.MemoryStore();
+    }
+    return new TsqlHms(frontend.getMetaStoreClientPool());
+  }
+
+  private static String storedOwner(TsqlProcedureStore store, String database, String name)
+      throws InternalException {
+    try {
+      return store.getOwner(database, name);
+    } catch (TsqlStoreException e) {
+      throw new InternalException(e.getMessage(), e);
+    }
   }
 
   /** Database a CREATE addresses: the qualifier, or the session database. */
@@ -153,9 +182,7 @@ public final class TsqlFrontend {
       database = database.toLowerCase(Locale.ROOT);
     }
 
-    TsqlProcedureStore store = frontend == null || frontend.getMetaStoreClientPool() == null
-        ? new TsqlRuntime.MemoryStore()
-        : new TsqlHms(frontend.getMetaStoreClientPool());
+    TsqlProcedureStore store = procedureStore(frontend);
     String pattern = show.pattern == null ? null : show.pattern.toLowerCase(Locale.ROOT);
     List<List<String>> listed;
     try {
