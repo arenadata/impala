@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import org.apache.impala.analysis.AnalysisContext.AnalysisResult;
 import org.apache.impala.authorization.AuthorizationChecker;
 import org.apache.impala.authorization.AuthorizationConfig;
 import org.apache.impala.authorization.AuthorizationContext;
@@ -33,7 +34,10 @@ import org.apache.impala.authorization.AuthorizationFactory;
 import org.apache.impala.authorization.AuthorizationPolicy;
 import org.apache.impala.authorization.AuthorizationProvider;
 import org.apache.impala.authorization.AuthorizationTestBase;
+import org.apache.impala.authorization.PrivilegeRequest;
+import org.apache.impala.catalog.FeCatalog;
 import org.apache.impala.common.ImpalaException;
+import org.apache.impala.common.InternalException;
 import org.apache.impala.testutil.TestUtils;
 import org.apache.impala.thrift.TPrivilege;
 import org.apache.impala.thrift.TPrivilegeLevel;
@@ -59,10 +63,22 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
 
   private static class RangerAuthorizationCheckerSpy extends RangerAuthorizationChecker {
     private final List<AuthzAuditEvent> events = new ArrayList<>();
+    private final List<String> owners = new ArrayList<>();
     private int flushes;
 
     public RangerAuthorizationCheckerSpy(AuthorizationConfig authzConfig) {
       super(authzConfig);
+    }
+
+    @Override
+    public void authorize(AuthorizationContext authzCtx, AnalysisResult analysisResult,
+        FeCatalog catalog) throws AuthorizationException, InternalException {
+      if (analysisResult.getAnalyzer() != null) {
+        for (PrivilegeRequest request : analysisResult.getAnalyzer().getPrivilegeReqs()) {
+          owners.add(request.getAuthorizable().getOwnerUser());
+        }
+      }
+      super.authorize(authzCtx, analysisResult, catalog);
     }
 
     @Override
@@ -79,6 +95,7 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
 
     void reset() {
       events.clear();
+      owners.clear();
       flushes = 0;
     }
   }
@@ -183,18 +200,33 @@ public class RangerProcedureAuditTest extends AuthorizationTestBase {
   public void replaceWritesCreateAndAll() throws Exception {
     String sql = "TSQL\nCREATE OR ALTER PROCEDURE ranger_p AS BEGIN SELECT 2 AS result; END\n";
     withGrants(() -> {
-      TQueryCtx queryCtx = queryCtx(sql);
-      Preconditions.checkNotNull(TsqlFrontend.tryExecRequest(
-          authzFrontend_, queryCtx, new EventSequence("procedure-auth"), false));
       TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
       store.upsert(DB, PROC, "alice",
           "TSQL\nCREATE PROCEDURE ranger_p AS BEGIN SELECT 1 AS result; END\n");
+      TQueryCtx queryCtx = queryCtx(sql);
+      Preconditions.checkNotNull(TsqlFrontend.tryExecRequest(
+          authzFrontend_, queryCtx, new EventSequence("procedure-auth"), false, store));
       TsqlRuntime.Step step = runtime(sql, queryCtx, store).next(null);
       assertEquals(step.errorMessage, TsqlRuntime.Kind.FINISHED, step.kind);
       assertEquals(2, authzChecker_.flushes);
       assertEvent(0, "@udf", "create", DB + "/" + PROC, 1, sql);
       assertEvent(1, "@udf", "all", DB + "/" + PROC, 1, sql);
+      assertEquals("owners: " + authzChecker_.owners, 2, authzChecker_.owners.size());
+      assertEquals("alice", authzChecker_.owners.get(0));
+      assertEquals("alice", authzChecker_.owners.get(1));
     }, onUdf(DB, PROC, TPrivilegeLevel.CREATE, TPrivilegeLevel.ALL));
+  }
+
+  @Test
+  public void dropIfExistsMissingDatabase() throws Exception {
+    String sql = "TSQL\nDROP PROCEDURE IF EXISTS nosuchdb10156.p;\n";
+    withGrants(() -> {
+      TsqlRuntime.Step step = runtime(sql, queryCtx(sql), new TsqlRuntime.MemoryStore())
+          .next(null);
+      assertEquals(step.errorMessage, TsqlRuntime.Kind.FINISHED, step.kind);
+      assertEquals(1, authzChecker_.flushes);
+      assertEvent(0, "@udf", "drop", "nosuchdb10156/p", 1, sql);
+    }, onUdf("nosuchdb10156", "p", TPrivilegeLevel.DROP));
   }
 
   @Test

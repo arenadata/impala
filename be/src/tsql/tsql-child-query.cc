@@ -25,6 +25,7 @@
 
 #include "gen-cpp/TCLIService_types.h"
 #include "service/client-request-state.h"
+#include "service/frontend.h"
 #include "service/impala-server.h"
 #include "util/debug-util.h"
 
@@ -45,6 +46,22 @@ void SessionHandle(const TUniqueId& id, const TUniqueId& secret, THandleIdentifi
   memcpy(bytes, &secret.hi, 8);
   memcpy(bytes + 8, &secret.lo, 8);
   handle->secret.assign(bytes, 16);
+}
+
+// HS2 wraps a failed statement as ImpalaServer::QUERY_ERROR_FORMAT:
+// "Query <id> failed:\n<detail>\n". The child handle is already unregistered
+// when ExecuteStatement returns a planning failure, so the wrapped text is
+// the only status left to inspect.
+string UnwrapHs2Error(const string& detail) {
+  const string marker = " failed:\n";
+  if (detail.compare(0, 6, "Query ") != 0) return detail;
+  size_t pos = detail.find(marker);
+  if (pos == string::npos) return detail;
+  string inner = detail.substr(pos + marker.size());
+  if (!inner.empty() && inner[inner.size() - 1] == '\n') {
+    inner.resize(inner.size() - 1);
+  }
+  return inner;
 }
 
 TSqlValueKind::type ValueKindOf(const TTypeDesc& desc) {
@@ -367,8 +384,15 @@ TsqlChildQuery::TsqlChildQuery(ClientRequestState* parent, ImpalaServer* server,
 Status TsqlChildQuery::Fetch(int max_rows, bool* hit_cap) {
   DCHECK(hit_cap != nullptr);
   *hit_cap = false;
+  authorization_failure_ = false;
+  authorization_detail_.clear();
   Status status = FetchInternal(max_rows, hit_cap);
   if (running_) Close();
+  if (!status.ok() && !status.IsCancelled()) {
+    authorization_detail_ = UnwrapHs2Error(status.GetDetail());
+    authorization_failure_ =
+        Frontend::IsAuthorizationError(Status(authorization_detail_));
+  }
   return status;
 }
 

@@ -41,6 +41,24 @@ public interface TsqlAccess {
     return true;
   }
 
+  /**
+   * DROP, including {@code IF EXISTS}. The default ignores {@code ifExists} and
+   * calls {@link #canDrop(String, String, String, String)}.
+   */
+  default boolean canDrop(String database, String procedure, String owner, String user,
+      boolean ifExists) {
+    return canDrop(database, procedure, owner, user);
+  }
+
+  /**
+   * Short name used for owner comparisons and for the owner stored at create.
+   * The default returns {@code name} unchanged so tests with no catalog keep
+   * the names they pass in.
+   */
+  default String shortUser(String name) {
+    return name;
+  }
+
   /** Anyone may create, execute, and drop. Only the stored owner may replace. */
   TsqlAccess OWNER_ONLY = new TsqlAccess() {
     @Override

@@ -29,20 +29,28 @@ import org.apache.impala.common.AnalysisException;
  * {@code database=<db>, udf=<procedure>}. The procedure is not a catalog
  * function, so the name is the procedure name in lowercase with no signature.
  * The privilege is registered before a missing database is reported, so a
- * denial wins over "database not found".
+ * denial wins over "database not found". {@code IF EXISTS} still registers
+ * the privilege, and a missing database does not fail analysis.
  */
 public final class ProcedureAccessStmt extends StatementBase {
   private final String database_;
   private final String procedure_;
   private final String owner_;
   private final Privilege privilege_;
+  private final boolean ifExists_;
 
   public ProcedureAccessStmt(String database, String procedure, String owner,
       Privilege privilege) {
+    this(database, procedure, owner, privilege, false);
+  }
+
+  public ProcedureAccessStmt(String database, String procedure, String owner,
+      Privilege privilege, boolean ifExists) {
     database_ = database;
     procedure_ = procedure;
     owner_ = owner;
     privilege_ = privilege;
+    ifExists_ = ifExists;
   }
 
   @Override
@@ -53,6 +61,7 @@ public final class ProcedureAccessStmt extends StatementBase {
     final String owner = owner_;
     analyzer.registerPrivReq(builder ->
         builder.onFunction(database, procedure, owner).allOf(privilege_).build());
-    analyzer.getDb(database, true);
+    // IF EXISTS on a missing database is a no-op once the drop is allowed.
+    analyzer.getDb(database, !ifExists_);
   }
 }

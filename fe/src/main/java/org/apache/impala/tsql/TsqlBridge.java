@@ -130,7 +130,10 @@ public final class TsqlBridge {
         kinds.add(TsqlSqlRunner.ValueKind.valueOf(kind.name()));
       }
     }
-    return new TsqlSqlRunner.Result(columns, rows, code, feed.error_message, kinds);
+    boolean authorizationFailure = feed.isSetAuthorization_failure()
+        && feed.authorization_failure;
+    return new TsqlSqlRunner.Result(columns, rows, code, feed.error_message, kinds,
+        authorizationFailure);
   }
 
   private static byte[] serialize(TsqlRuntime.Step step) {

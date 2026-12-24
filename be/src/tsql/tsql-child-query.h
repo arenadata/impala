@@ -54,6 +54,11 @@ class TsqlChildQuery {
   // set_keep_types(true) was called before Fetch().
   const std::vector<TColumnType>& column_types() const { return column_types_; }
   const std::vector<std::vector<TColumnValue>>& typed_rows() const { return typed_rows_; }
+  // Set by Fetch() when the child statement failed authorization.
+  bool authorization_failure() const { return authorization_failure_; }
+  // HS2 error text with the "Query <id> failed:" wrapper removed. Empty when
+  // the last Fetch() succeeded or the wrapper was absent.
+  const std::string& authorization_detail() const { return authorization_detail_; }
 
   void set_procedure_options(const std::map<std::string, std::string>& options) {
     options_ = options;
@@ -86,6 +91,8 @@ class TsqlChildQuery {
   std::vector<std::vector<bool>> nulls_;
   std::vector<std::vector<TColumnValue>> typed_rows_;
   bool keep_types_ = false;
+  bool authorization_failure_ = false;
+  std::string authorization_detail_;
 
   DISALLOW_COPY_AND_ASSIGN(TsqlChildQuery);
 };
