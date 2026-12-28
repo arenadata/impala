@@ -1,0 +1,286 @@
+# Same MERGE with ICEBERG_MERGE_OPTIMIZE_JOIN on and off must leave identical tables.
+====
+---- QUERY
+create table tgt_on partitioned by spec (bucket(4, id)) stored by iceberg
+  tblproperties('format-version'='2') as
+  select id, string_col v from functional_parquet.alltypes where id < 1000;
+create table tgt_off partitioned by spec (bucket(4, id)) stored by iceberg
+  tblproperties('format-version'='2') as
+  select id, string_col v from functional_parquet.alltypes where id < 1000;
+create table src as
+  select id + 500 id, concat('new_', string_col) v
+  from functional.alltypes where id < 1000;
+set iceberg_merge_optimize_join=true;
+merge into tgt_on t using src s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+set iceberg_merge_optimize_join=false;
+merge into tgt_off t using src s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select count(*) from tgt_on a full outer join tgt_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# Duplicate source keys must still be rejected under the right outer join.
+create table tgt_dup (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_dup values (1, 'a'), (2, 'b');
+create table src_dup as select 1 id, 'x' v union all select 1, 'y';
+set iceberg_merge_optimize_join=true;
+merge into tgt_dup t using src_dup s on t.id = s.id
+  when matched then update set v = s.v;
+---- CATCH
+Duplicate row found
+====
+---- QUERY
+# The split plan and the single full outer join must leave the same rows.
+create table tgt_split (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_plain (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_split values (1, 'a'), (2, 'b'), (7, 'keep'), (8, 'drop');
+insert into tgt_plain select * from tgt_split;
+create table src_split as select 1 id, 'x' v union all select 20, 'new';
+set iceberg_merge_optimize_join=true;
+merge into tgt_split t using src_split s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id % 2 = 0 then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_plain t using src_split s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id % 2 = 0 then delete;
+select count(*) from tgt_split a full outer join tgt_plain b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# Duplicate source keys must still be rejected when NOT MATCHED BY SOURCE is split out.
+create table tgt_split_dup (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_split_dup values (1, 'a'), (2, 'b');
+create table src_split_dup as select 1 id, 'x' v union all select 1, 'y';
+set iceberg_merge_optimize_join=true;
+merge into tgt_split_dup t using src_split_dup s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched by source and t.id = 2 then delete;
+---- CATCH
+Duplicate row found
+====
+---- QUERY
+# A constant-false ON conjunct must not drop the NOT MATCHED BY SOURCE delete.
+create table tgt_const (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_const values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+create table src_const as select 1 id, 'x' v union all select 5, 'y';
+set iceberg_merge_optimize_join=true;
+merge into tgt_const t using src_const s on t.id = s.id and 1 = 0
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id % 2 = 0 then delete;
+select id, v from tgt_const order by id, v;
+---- RESULTS
+1,'a'
+1,'x'
+3,'c'
+5,'y'
+---- TYPES
+INT, STRING
+====
+---- QUERY
+# An untyped NULL source column must analyze with the split plan.
+create table tgt_null_on (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_null_off (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_null_on values (1, 'a'), (2, 'b'), (7, 'keep');
+insert into tgt_null_off select * from tgt_null_on;
+set iceberg_merge_optimize_join=true;
+merge into tgt_null_on t
+  using (select 1 id, 'x' v, NULL n union all select 20, 'new', NULL) s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id = 2 then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_null_off t
+  using (select 1 id, 'x' v, NULL n union all select 20, 'new', NULL) s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id = 2 then delete;
+select id, v from tgt_null_on order by id, v;
+---- RESULTS
+1,'x'
+7,'keep'
+20,'new'
+---- TYPES
+INT, STRING
+====
+---- QUERY
+select count(*) from tgt_null_on a full outer join tgt_null_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# A UNION ALL inline view must not push the NOT MATCHED BY SOURCE predicate
+# into the upsert leg.
+create table tgt_inline_on (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_inline_off (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_inline_on values (1, 'a'), (2, 'b'), (7, 'keep');
+insert into tgt_inline_off select * from tgt_inline_on;
+set iceberg_merge_optimize_join=true;
+merge into tgt_inline_on t
+  using (select 1 id, 'x' v union all select 20, 'new') s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id = 2 then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_inline_off t
+  using (select 1 id, 'x' v union all select 20, 'new') s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and t.id = 2 then delete;
+select id, v from tgt_inline_on order by id, v;
+---- RESULTS
+1,'x'
+7,'keep'
+20,'new'
+---- TYPES
+INT, STRING
+====
+---- QUERY
+select count(*) from tgt_inline_on a full outer join tgt_inline_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# An unqualified source-only column must not be treated as a target column.
+create table tgt_unq_on (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_unq_off (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_unq_on values (1, 'a'), (2, 'b'), (7, 'keep');
+insert into tgt_unq_off select * from tgt_unq_on;
+create table src_unq as select 1 id, 'x' v union all select 20, 'new';
+set iceberg_merge_optimize_join=true;
+merge into tgt_unq_on t
+  using (select id, v, cast(null as string) src_only from src_unq) s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched by source and src_only is null then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_unq_off t
+  using (select id, v, cast(null as string) src_only from src_unq) s
+  on t.id = s.id
+  when matched then update set v = s.v
+  when not matched by source and src_only is null then delete;
+select count(*) from tgt_unq_on a full outer join tgt_unq_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# src_col exists only on the source. Option on must not fail analysis.
+create table tgt_srccol_on (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_srccol_off (id int, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_srccol_on values (1, 'a'), (2, 'b');
+insert into tgt_srccol_off select * from tgt_srccol_on;
+create table src_col_tbl (id int, v string, src_col int) stored by iceberg
+  tblproperties('format-version'='2');
+insert into src_col_tbl values (1, 'x', 1), (20, 'new', 0);
+set iceberg_merge_optimize_join=true;
+merge into tgt_srccol_on t using src_col_tbl s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and src_col > 0 then delete;
+set iceberg_merge_optimize_join=false;
+merge into tgt_srccol_off t using src_col_tbl s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v)
+  when not matched by source and src_col > 0 then delete;
+select count(*) from tgt_srccol_on a full outer join tgt_srccol_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# IN_LIST with MT_DOP on a BIGINT key must match the option-off result.
+create table tgt_inl_on (id bigint, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_inl_off (id bigint, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_inl_on select id, 'old' from functional.alltypes where id < 20;
+insert into tgt_inl_off select * from tgt_inl_on;
+create table src_inl as select cast(id as bigint) id, 'new' v
+  from functional.alltypes where id < 10;
+set enabled_runtime_filter_types=BLOOM,MIN_MAX,IN_LIST;
+set mt_dop=4;
+set iceberg_merge_optimize_join=true;
+merge into tgt_inl_on t using src_inl s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+set iceberg_merge_optimize_join=false;
+merge into tgt_inl_off t using src_inl s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select count(*) from tgt_inl_on a full outer join tgt_inl_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====
+---- QUERY
+# Same IN_LIST MERGE on a STRING key.
+create table tgt_inl_str_on (id string, v string) stored by iceberg
+  tblproperties('format-version'='2');
+create table tgt_inl_str_off (id string, v string) stored by iceberg
+  tblproperties('format-version'='2');
+insert into tgt_inl_str_on select cast(id as string), 'old'
+  from functional.alltypes where id < 20;
+insert into tgt_inl_str_off select * from tgt_inl_str_on;
+create table src_inl_str as select cast(id as string) id, 'new' v
+  from functional.alltypes where id < 10;
+set enabled_runtime_filter_types=BLOOM,MIN_MAX,IN_LIST;
+set mt_dop=4;
+set iceberg_merge_optimize_join=true;
+merge into tgt_inl_str_on t using src_inl_str s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+set iceberg_merge_optimize_join=false;
+merge into tgt_inl_str_off t using src_inl_str s on t.id = s.id
+  when matched then update set v = s.v
+  when not matched then insert values (s.id, s.v);
+select count(*) from tgt_inl_str_on a full outer join tgt_inl_str_off b on a.id = b.id
+  where a.id is null or b.id is null or a.v != b.v;
+---- RESULTS
+0
+---- TYPES
+BIGINT
+====

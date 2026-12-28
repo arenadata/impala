@@ -599,6 +599,23 @@ public class InlineViewRef extends TableRef {
   @Override
   protected TableRef clone() { return new InlineViewRef(this); }
 
+  /**
+   * A split MERGE re-analyzes a clone of the source. The clone still holds the
+   * analyzed query statement, and that statement's analyze() returns immediately
+   * while its tuples still belong to the upsert leg. Reset the query so the
+   * delete leg binds its own tuples. Keep the resolved path: a catalog view is
+   * registered by path.
+   */
+  @Override
+  public void resetAnalysisKeepPath() {
+    super.resetAnalysisKeepPath();
+    queryStmt_.reset();
+    inlineViewAnalyzer_ = null;
+    materializedTupleIds_.clear();
+    smap_.clear();
+    baseTblSmap_.clear();
+  }
+
   @Override
   public void reset() {
     super.reset();

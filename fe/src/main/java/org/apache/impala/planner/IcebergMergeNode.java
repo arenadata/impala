@@ -45,20 +45,27 @@ public class IcebergMergeNode extends PlanNode {
   private final Expr rowPresent_;
   private List<Expr> positionMetaExprs_;
   private List<Expr> partitionMetaExprs_;
+  private List<Expr> materializePrefixExprs_;
+  private List<Expr> materializeSuffixExprs_;
   private final TupleDescriptor mergeActionTuple_;
   private final TupleId targetTupleId_;
 
   public IcebergMergeNode(PlanNodeId id, PlanNode child, List<MergeCase> cases,
       Expr rowPresent, List<Expr> positionMetaExprs, List<Expr> partitionMetaExprs,
+      List<Expr> materializePrefixExprs, List<Expr> materializeSuffixExprs,
       TupleDescriptor mergeActionTuple, TupleId targetTupleId) {
     super(id, "MERGE");
     this.cases_ = cases;
     this.rowPresent_ = rowPresent;
     this.positionMetaExprs_ = positionMetaExprs;
     this.partitionMetaExprs_ = partitionMetaExprs;
+    this.materializePrefixExprs_ = materializePrefixExprs;
+    this.materializeSuffixExprs_ = materializeSuffixExprs;
     this.mergeActionTuple_ = mergeActionTuple;
     this.targetTupleId_ = targetTupleId;
-    Preconditions.checkState(child instanceof JoinNode);
+    // A single join, or the UNION ALL of the upsert and delete legs.
+    Preconditions.checkState(child instanceof JoinNode || child instanceof UnionNode,
+        "Iceberg MERGE requires a join or union child");
     addChild(child);
     computeTupleIds();
   }
@@ -79,6 +86,14 @@ public class IcebergMergeNode extends PlanNode {
         rowPresent_.treeToThrift(), Expr.treesToThrift(positionMetaExprs_),
         Expr.treesToThrift(partitionMetaExprs_), mergeActionTuple_.getId().asInt(),
         targetTupleId_.asInt());
+    if (!materializePrefixExprs_.isEmpty()) {
+      mergeNode.setMaterialize_prefix_exprs(
+          Expr.treesToThrift(materializePrefixExprs_));
+    }
+    if (!materializeSuffixExprs_.isEmpty()) {
+      mergeNode.setMaterialize_suffix_exprs(
+          Expr.treesToThrift(materializeSuffixExprs_));
+    }
     msg.setMerge_node(mergeNode);
     msg.setNode_type(TPlanNodeType.ICEBERG_MERGE_NODE);
   }
@@ -94,6 +109,10 @@ public class IcebergMergeNode extends PlanNode {
         Expr.substituteList(partitionMetaExprs_, getOutputSmap(), analyzer, true);
     positionMetaExprs_ =
         Expr.substituteList(positionMetaExprs_, getOutputSmap(), analyzer, true);
+    materializePrefixExprs_ =
+        Expr.substituteList(materializePrefixExprs_, getOutputSmap(), analyzer, true);
+    materializeSuffixExprs_ =
+        Expr.substituteList(materializeSuffixExprs_, getOutputSmap(), analyzer, true);
     rowPresent_.substitute(getOutputSmap(), analyzer, true);
   }
 

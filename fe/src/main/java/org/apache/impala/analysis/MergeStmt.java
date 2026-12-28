@@ -93,6 +93,7 @@ public class MergeStmt extends DmlStatementBase {
       mergeCase.setParent(this);
       mergeCase.analyze(analyzer);
     }
+    impl_.rebindSplitExprs(analyzer);
   }
 
   @Override
@@ -177,6 +178,16 @@ public class MergeStmt extends DmlStatementBase {
   public boolean hasOnlyMatchedCases() {
     return cases_.stream().allMatch(mergeCase -> mergeCase.matchType().equals(
         TMergeMatchType.MATCHED));
+  }
+
+  public boolean hasNotMatchedByTargetCase() {
+    return cases_.stream().anyMatch(
+        mergeCase -> mergeCase.matchType() == TMergeMatchType.NOT_MATCHED_BY_TARGET);
+  }
+
+  public boolean hasNotMatchedBySourceCase() {
+    return cases_.stream().anyMatch(
+        mergeCase -> mergeCase.matchType() == TMergeMatchType.NOT_MATCHED_BY_SOURCE);
   }
 
   public boolean hasOnlyInsertCases() {

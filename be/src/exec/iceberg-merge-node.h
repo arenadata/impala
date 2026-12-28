@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "exec/exec-node.h"
@@ -67,6 +69,10 @@ class IcebergMergePlanNode : public PlanNode {
   /// Exprs used to identify the partitioning properties of a record
   std::vector<ScalarExpr*> partition_meta_exprs_;
 
+  /// Identity copies that pad a UNION output tuple. Empty for a single join.
+  std::vector<ScalarExpr*> materialize_prefix_exprs_;
+  std::vector<ScalarExpr*> materialize_suffix_exprs_;
+
   /// The identifier of the merge action tuple that contains the information whether
   /// the output row should be updated, deleted or inserted.
   TTupleId merge_action_tuple_id_ = -1;
@@ -93,6 +99,8 @@ class IcebergMergeNode : public ExecNode {
   void Close(RuntimeState* state) override;
   const std::vector<ScalarExprEvaluator*>& PositionMetaEvals();
   const std::vector<ScalarExprEvaluator*>& PartitionMetaEvals();
+  const std::vector<ScalarExprEvaluator*>& MaterializePrefixEvals();
+  const std::vector<ScalarExprEvaluator*>& MaterializeSuffixEvals();
 
  private:
   /// Processes the incoming row batch row-by-row, first check whether the incoming row
@@ -110,6 +118,7 @@ class IcebergMergeNode : public ExecNode {
   void AddRow(RowBatch* output_batch, IcebergMergeCase* merge_case, TupleRow* row);
   bool CheckCase(const IcebergMergeCase * merge_case, TupleRow* row);
   bool IsDuplicateRow(TupleRow* actual_row);
+  void SavePreviousRow(TupleRow* actual_row);
 
   std::vector<IcebergMergeCase*> matched_cases_;
   std::vector<IcebergMergeCase*> not_matched_by_target_cases_;
@@ -121,12 +130,21 @@ class IcebergMergeNode : public ExecNode {
   ScalarExpr* row_present_;
   std::vector<ScalarExpr*> position_meta_exprs_;
   std::vector<ScalarExpr*> partition_meta_exprs_;
+  std::vector<ScalarExpr*> materialize_prefix_exprs_;
+  std::vector<ScalarExpr*> materialize_suffix_exprs_;
   std::vector<ScalarExprEvaluator*> position_meta_evaluators_;
   std::vector<ScalarExprEvaluator*> partition_meta_evaluators_;
+  std::vector<ScalarExprEvaluator*> materialize_prefix_evaluators_;
+  std::vector<ScalarExprEvaluator*> materialize_suffix_evaluators_;
   ScalarExprEvaluator* row_present_evaluator_;
 
-  /// Pointer to the last processed tuple from target table, used for duplicate filtering
-  Tuple* previous_row_target_tuple_ = nullptr;
+  /// True once a target row (non-null file path) has been saved. Source-only rows
+  /// never participate: a union copies tuples, so the pointer is not an identity.
+  bool has_previous_target_row_ = false;
+  int64_t previous_row_file_pos_ = -1;
+  /// Points into the child batch until it is reset, then into the materialized copy.
+  std::string_view previous_row_file_path_;
+  std::string previous_row_file_path_materialized_;
 
   /// Index of the merge action tuple in the row descriptor
   int merge_action_tuple_idx_ = -1;

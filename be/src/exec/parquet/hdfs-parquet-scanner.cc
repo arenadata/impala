@@ -17,6 +17,10 @@
 
 #include "exec/parquet/hdfs-parquet-scanner.h"
 
+#include <cstring>
+
+#include "util/in-list-filter.h"
+
 #include <algorithm>
 #include <queue>
 #include <stack>
@@ -843,6 +847,201 @@ Status HdfsParquetScanner::EvaluateOverlapForRowGroup(
   return Status::OK();
 }
 
+SlotDescriptor* HdfsParquetScanner::InListTargetSlot(const RuntimeFilter* filter) {
+  if (filter == nullptr || !filter->is_in_list_filter() || !filter->HasFilter()) {
+    return nullptr;
+  }
+  InListFilter* in_list = filter->get_in_list_filter();
+  if (in_list == nullptr || in_list->AlwaysTrue()) return nullptr;
+  for (const TRuntimeFilterTargetDesc& target : filter->filter_desc().targets) {
+    if (target.node_id != scan_node_->id()) continue;
+    if (target.target_expr.nodes.size() != 1) return nullptr;
+    if (!target.target_expr.nodes[0].__isset.slot_ref) return nullptr;
+    if (target.target_expr_slotids.size() != 1) return nullptr;
+    TSlotId sid = target.target_expr_slotids[0];
+    for (SlotDescriptor* slot : scan_node_->tuple_desc()->slots()) {
+      if (slot->id() == sid) return slot;
+    }
+  }
+  return nullptr;
+}
+
+Status HdfsParquetScanner::InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
+    SchemaNode* node, const ColumnType& col_type, InListFilter* in_list, bool* reject) {
+  *reject = false;
+  if (node == nullptr || node->element == nullptr) return Status::OK();
+  if (col_type.type == TYPE_DATE) return Status::OK();
+  if (!IsParquetBloomFilterSupported(node->element->type, col_type)) return Status::OK();
+  const int col_idx = node->col_idx;
+  if (col_idx < 0 || col_idx >= static_cast<int>(row_group.columns.size())) {
+    return Status::OK();
+  }
+  const parquet::ColumnChunk& col_chunk = row_group.columns[col_idx];
+  if (!col_chunk.__isset.meta_data || !col_chunk.meta_data.__isset.bloom_filter_offset
+      || IsDictionaryEncoded(col_chunk.meta_data)) {
+    return Status::OK();
+  }
+
+  parquet::BloomFilterHeader bloom_filter_header;
+  ScopedBuffer header_buffer(scan_node_->mem_tracker());
+  uint32_t header_size = 0;
+  RETURN_IF_ERROR(ReadBloomFilterHeader(col_chunk.meta_data.bloom_filter_offset,
+      &header_buffer, &header_size, &bloom_filter_header));
+  RETURN_IF_ERROR(ValidateBloomFilterHeader(bloom_filter_header));
+  ScopedBuffer data_buffer(scan_node_->mem_tracker());
+  if (bloom_filter_header.numBytes <= 0
+      || !data_buffer.TryAllocate(bloom_filter_header.numBytes)) {
+    return Status::OK();
+  }
+  const uint32_t data_already_read = header_buffer.Size() - header_size;
+  memcpy(data_buffer.buffer(), header_buffer.buffer() + header_size, data_already_read);
+  const uint32_t data_to_read = bloom_filter_header.numBytes - data_already_read;
+  RETURN_IF_ERROR(ReadToBuffer(col_chunk.meta_data.bloom_filter_offset + header_buffer.Size(),
+      data_buffer.buffer() + data_already_read, data_to_read));
+  ParquetBloomFilter bloom_filter;
+  RETURN_IF_ERROR(bloom_filter.Init(data_buffer.buffer(), data_buffer.Size(), false));
+  const bool hit = in_list->AnyValue([&](const void* value) {
+    vector<uint8_t> storage;
+    uint8_t* ptr = nullptr;
+    size_t len = 0;
+    Status converted = BytesToParquetType(
+        value, col_type, node->element->type, &storage, &ptr, &len);
+    if (!converted.ok() || ptr == nullptr) return true;
+    return bloom_filter.Find(ParquetBloomFilter::Hash(ptr, len));
+  });
+  *reject = !hit;
+  return Status::OK();
+}
+
+Status HdfsParquetScanner::EvaluateInListForRowGroup(
+    const parquet::FileMetaData& file_metadata, const parquet::RowGroup& row_group,
+    bool* skip_row_group) {
+  *skip_row_group = false;
+  if (!state_->query_options().parquet_read_statistics) return Status::OK();
+
+  alignas(16) uint8_t min_buf[32];
+  alignas(16) uint8_t max_buf[32];
+  for (const FilterContext* ctx : filter_ctxs_) {
+    SlotDescriptor* slot = InListTargetSlot(ctx->filter);
+    if (slot == nullptr) continue;
+    InListFilter* in_list = ctx->filter->get_in_list_filter();
+    if (in_list->AlwaysFalse()) {
+      *skip_row_group = true;
+      ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 1);
+      COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
+      return Status::OK();
+    }
+    bool missing_field = false;
+    SchemaNode* node = nullptr;
+    RETURN_IF_ERROR(ResolveSchemaForStatFiltering(slot, &missing_field, &node));
+    if (missing_field || node == nullptr) continue;
+
+    ColumnStatsReader stats_reader =
+        CreateStatsReader(file_metadata, row_group, node, slot->type());
+    bool all_nulls = false;
+    if (stats_reader.AllNulls(&all_nulls) && all_nulls) {
+      if (!in_list->ContainsNull()) {
+        *skip_row_group = true;
+        ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 1);
+        COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
+        return Status::OK();
+      }
+      continue;
+    }
+
+    // Parquet blooms do not index NULLs. A filter that contains NULL matches NULL
+    // rows, so the bloom fallback must not run when the row group may contain them.
+    int64_t null_count = 0;
+    const bool null_count_known = stats_reader.ReadNullCountStat(&null_count);
+    if (in_list->ContainsNull() && (!null_count_known || null_count > 0)) {
+      ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 0);
+      continue;
+    }
+
+    memset(min_buf, 0, sizeof(min_buf));
+    memset(max_buf, 0, sizeof(max_buf));
+    if (!stats_reader.ReadMinMaxFromThrift(min_buf, max_buf)) {
+      bool reject = false;
+      RETURN_IF_ERROR(InListBloomRejectsRowGroup(
+          row_group, node, slot->type(), in_list, &reject));
+      if (reject) {
+        *skip_row_group = true;
+        ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 1);
+        COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
+        return Status::OK();
+      }
+      continue;
+    }
+    if (!in_list->OverlapsRange(min_buf, max_buf, slot->type())) {
+      *skip_row_group = true;
+      ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 1);
+      COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
+      return Status::OK();
+    }
+    ctx->stats->IncrCounters(FilterStats::ROW_GROUPS_KEY, 1, 1, 0);
+  }
+  return Status::OK();
+}
+
+Status HdfsParquetScanner::FindSkipRangesForPagesWithInListFilters(
+    vector<RowRange>* skip_ranges) {
+  DCHECK(skip_ranges != nullptr);
+  parquet::RowGroup& row_group = file_metadata_.row_groups[row_group_idx_];
+  alignas(16) uint8_t min_buf[32];
+  alignas(16) uint8_t max_buf[32];
+  int filtered_pages = 0;
+  for (const FilterContext* ctx : filter_ctxs_) {
+    SlotDescriptor* slot = InListTargetSlot(ctx->filter);
+    if (slot == nullptr) continue;
+    InListFilter* in_list = ctx->filter->get_in_list_filter();
+    bool missing_field = false;
+    SchemaNode* node = nullptr;
+    RETURN_IF_ERROR(ResolveSchemaForStatFiltering(slot, &missing_field, &node));
+    if (missing_field || node == nullptr) continue;
+    const int col_idx = node->col_idx;
+    if (scalar_reader_map_.find(col_idx) == scalar_reader_map_.end()) continue;
+    if (col_idx < 0 || col_idx >= static_cast<int>(row_group.columns.size())) continue;
+    const parquet::ColumnChunk& col_chunk = row_group.columns[col_idx];
+    if (col_chunk.column_index_length == 0) continue;
+
+    parquet::ColumnIndex column_index;
+    RETURN_IF_ERROR(page_index_.DeserializeColumnIndex(col_chunk, &column_index));
+    ColumnStatsReader stats_reader =
+        CreateStatsReader(file_metadata_, row_group, node, slot->type());
+    const int num_of_pages = column_index.null_pages.size();
+    if (num_of_pages <= 1) continue;
+    for (int page_idx = 0; page_idx < num_of_pages; ++page_idx) {
+      memset(min_buf, 0, sizeof(min_buf));
+      memset(max_buf, 0, sizeof(max_buf));
+      bool is_null_page = false;
+      const bool value_read = ReadStatFromIndex(
+          stats_reader, column_index, page_idx, &is_null_page, min_buf, max_buf);
+      if (is_null_page) {
+        if (!in_list->ContainsNull()) {
+          RETURN_IF_ERROR(AddToSkipRanges(min_buf, max_buf, row_group, page_idx,
+              slot->type(), col_idx, col_chunk, skip_ranges, &filtered_pages));
+        }
+        continue;
+      }
+      if (!value_read) continue;
+      if (in_list->ContainsNull() && column_index.__isset.null_counts
+          && page_idx < static_cast<int>(column_index.null_counts.size())
+          && column_index.null_counts[page_idx] > 0) {
+        continue;
+      }
+      if (in_list->ContainsNull() && !column_index.__isset.null_counts) continue;
+      if (!in_list->OverlapsRange(min_buf, max_buf, slot->type())) {
+        RETURN_IF_ERROR(AddToSkipRanges(min_buf, max_buf, row_group, page_idx,
+            slot->type(), col_idx, col_chunk, skip_ranges, &filtered_pages));
+      }
+    }
+  }
+  if (filtered_pages > 0) {
+    COUNTER_ADD(num_minmax_filtered_pages_counter_, filtered_pages);
+  }
+  return Status::OK();
+}
+
 bool HdfsParquetScanner::ShouldProcessPageIndex() {
   if (!state_->query_options().parquet_read_page_index) return false;
   if (!stats_conjunct_evals_.empty()) return true;
@@ -850,6 +1049,9 @@ bool HdfsParquetScanner::ShouldProcessPageIndex() {
     if (IsFilterWorthyForOverlapCheck(FindFilterIndex(desc.filter_id))) {
       return true;
     }
+  }
+  for (const FilterContext* ctx : filter_ctxs_) {
+    if (InListTargetSlot(ctx->filter) != nullptr) return true;
   }
   return false;
 }
@@ -941,6 +1143,11 @@ Status HdfsParquetScanner::NextRowGroup() {
       COUNTER_ADD(num_minmax_filtered_row_groups_counter_, 1);
       continue;
     }
+
+    bool skip_row_group_on_in_list;
+    RETURN_IF_ERROR(EvaluateInListForRowGroup(
+        file_metadata_, row_group, &skip_row_group_on_in_list));
+    if (skip_row_group_on_in_list) continue;
 
     // Evaluate page index with min-max conjuncts and/or min/max overlap predicates.
     if (ShouldProcessPageIndex()) {
@@ -1612,6 +1819,7 @@ Status HdfsParquetScanner::EvaluatePageIndex() {
       != TMinmaxFilteringLevel::ROW_GROUP) {
     RETURN_IF_ERROR(FindSkipRangesForPagesWithMinMaxFilters(&skip_ranges));
   }
+  RETURN_IF_ERROR(FindSkipRangesForPagesWithInListFilters(&skip_ranges));
 
   if (skip_ranges.empty()) return Status::OK();
 

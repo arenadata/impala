@@ -37,6 +37,7 @@ class ParquetBloomFilter;
 
 /// Internal schema representation and resolution.
 struct SchemaNode;
+class InListFilter;
 
 /// Class that implements Parquet definition and repetition level decoding.
 class ParquetLevelDecoder;
@@ -607,6 +608,24 @@ class HdfsParquetScanner : public HdfsColumnarScanner {
   Status EvaluateOverlapForRowGroup(
     const parquet::FileMetaData& file_metadata, const parquet::RowGroup& row_group,
     bool* skip_row_group);
+
+  /// Skips a row group when no value of an IN_LIST runtime filter falls inside the
+  /// column chunk's min/max. When those stats are missing and the file has a Parquet
+  /// Bloom filter on the column, skips the row group if no key hits that filter.
+  Status EvaluateInListForRowGroup(const parquet::FileMetaData& file_metadata,
+      const parquet::RowGroup& row_group, bool* skip_row_group);
+
+  /// Page-index counterpart of EvaluateInListForRowGroup.
+  Status FindSkipRangesForPagesWithInListFilters(std::vector<RowRange>* skip_ranges);
+
+  /// The scan slot an IN_LIST filter targets, or nullptr when the filter cannot be
+  /// applied to column statistics.
+  SlotDescriptor* InListTargetSlot(const RuntimeFilter* filter);
+
+  /// Sets 'reject' when a Parquet Bloom filter is present and no IN_LIST key hits it.
+  /// Read, header, and init errors are returned. A failed allocation does not prune.
+  Status InListBloomRejectsRowGroup(const parquet::RowGroup& row_group,
+      SchemaNode* node, const ColumnType& col_type, InListFilter* in_list, bool* reject);
 
   /// Return true if filter 'minmax_filter' of fitler id 'filter_id' is too close to
   /// column min/max stats available at the target desc entry targets[0] in

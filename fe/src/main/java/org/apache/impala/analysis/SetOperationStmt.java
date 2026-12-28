@@ -101,6 +101,13 @@ public class SetOperationStmt extends QueryStmt {
       if (operator_ == SetOperator.INTERSECT || operator_ == SetOperator.EXCEPT) {
         parent.setSetOpNeedsRewrite();
       }
+      // A select that was already analyzed (the MERGE upsert leg) keeps the analyzer
+      // that bound its slots. Re-analyzing it under a fresh child would not rebind
+      // those slots, and planning would then see an empty analyzer.
+      if (queryStmt_.isAnalyzed()) {
+        analyzer_ = queryStmt_.getAnalyzer();
+        return;
+      }
       analyzer_ = new Analyzer(parent);
       queryStmt_.analyze(analyzer_);
     }
