@@ -1,0 +1,254 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Publication manifest
+on:
+  workflow_dispatch:
+    inputs:
+      coordinates:
+        description: 'Publisher JSON array, one object per file (groupId, artifactId, version, extension, optional classifier)'
+        type: string
+        required: true
+  pull_request:
+    paths:
+      - '.readiness/publication.yaml'
+
+permissions: {}
+
+jobs:
+  manifest:
+    if: github.event_name == 'pull_request' || github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      changed: ${{ steps.manifest.outputs.changed }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          path: project
+          sparse-checkout: |
+            .github/workflows
+            .readiness
+
+      - name: Check the manifest submitted for review
+        if: github.event_name == 'pull_request'
+        working-directory: project
+        run: |
+          set -euo pipefail
+          file=.readiness/publication.yaml
+          [[ -f "$file" && ! -L "$file" && ! -L .readiness ]]
+          sed -n '1,/^$/p' .github/workflows/publication-manifest.yml > "$RUNNER_TEMP/license"
+          cmp -n "$(wc -c < "$RUNNER_TEMP/license")" "$RUNNER_TEMP/license" "$file"
+          # Never probe a URL from a pull request with the workflow token.
+          yq -o=json '.' "$file" | jq -se '
+            length == 1 and (.[0] |
+              .schema == "adrm/publication-manifest/v1" and
+              .project == env.GITHUB_REPOSITORY and
+              .registry == ("https://maven.pkg.github.com/" + env.GITHUB_REPOSITORY) and
+              .version == "from-tag" and
+              (.groups | type == "object" and length > 0 and
+                all(.[]; type == "object" and length > 0 and
+                  all(.[]; type == "array" and length > 0 and all(.[]; test("^[-.][A-Za-z0-9_.-]+\\z"))))) and
+              ([.groups[][][]] | length) == .generated.primaryFiles
+            )' > /dev/null
+
+      - name: Check out the manifest generator
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: arenadata/adrm-checks
+          ref: 2342bc825d74fa179f9f0e894d838d57258e8dd6
+          persist-credentials: false
+          path: adrm-checks
+          sparse-checkout: src
+
+      # The distribution build also packages third-party JARs. Use the publisher's
+      # complete file list for a single release, never the contents of lib/.
+      - name: Generate from the publisher's Maven coordinates
+        id: manifest
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          COORDINATES: ${{ inputs.coordinates }}
+        run: |
+          set -euo pipefail
+          file="$GITHUB_WORKSPACE/project/.readiness/publication.yaml"
+          [[ ! -L "$file" && ! -L "$GITHUB_WORKSPACE/project/.readiness" ]]
+          cd "$RUNNER_TEMP"
+          jq -es '
+            def plain: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\\z")
+              and . != "__proto__" and . != "constructor" and . != "prototype";
+            select(length == 1) | .[0] | if type == "object" then .files else . end |
+            select(type == "array" and length > 0 and length <= 5000) |
+            select(all(.[];
+              (.groupId | plain and test("^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\z")) and
+              (.artifactId | plain) and (.extension | plain) and
+              (.classifier == null or (.classifier | plain)) and
+              (.version | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}\\z")
+                and (test("-SNAPSHOT$"; "i") | not)))) |
+            select((map(.version) | unique | length) == 1) |
+            select(length == (unique_by([.groupId, .artifactId, .extension, .classifier]) | length))
+          ' <<< "$COORDINATES" > coordinates.json || {
+            echo "::error::Expected unique Maven files from one non-SNAPSHOT release."
+            exit 1
+          }
+          status=0
+          node "$GITHUB_WORKSPACE/adrm-checks/src/publication-manifest.mjs" generate \
+            --from-coordinates coordinates.json --repo "$GITHUB_REPOSITORY" \
+            --source-sha "$GITHUB_SHA" --source-ref "$GITHUB_REF_NAME" \
+            --out "$file" --exit-code-on-change || status=$?
+          case "$status" in
+            0) echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
+            3) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Verify every file in GitHub Packages
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          list="$RUNNER_TEMP/coordinates.json"
+          node adrm-checks/src/publication-manifest.mjs verify \
+            --manifest project/.readiness/publication.yaml --version "$(jq -r '.[0].version' "$list")" \
+            --json "$RUNNER_TEMP/verification.json"
+          jq -e --argjson count "$(jq length "$list")" \
+            '.verdict == "complete" and .counts.expected == $count and .counts.present == $count' \
+            "$RUNNER_TEMP/verification.json" > /dev/null
+
+      - name: Prepare the licensed manifest
+        if: steps.manifest.outputs.changed == 'true'
+        working-directory: project
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/manifest"
+          {
+            sed -n '1,/^$/p' .github/workflows/publication-manifest.yml
+            cat .readiness/publication.yaml
+          } > "$RUNNER_TEMP/manifest/publication.yaml"
+
+      - name: Upload only the generated manifest
+        if: github.event_name == 'workflow_dispatch' && steps.manifest.outputs.changed == 'true'
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: publication-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/manifest/publication.yaml
+          if-no-files-found: error
+          retention-days: 1
+
+  pull-request:
+    needs: manifest
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && needs.manifest.outputs.changed == 'true' && needs.manifest.outputs.artifact_id != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: publication-manifest-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .readiness
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.manifest.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/incoming
+
+      - name: Commit only the manifest from this run
+        id: commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/incoming/publication.yaml"
+          file=.readiness/publication.yaml
+          [[ -f "$src" && ! -L "$src" && ! -L .readiness && ! -L "$file" ]]
+          grep -Fxq 'schema: adrm/publication-manifest/v1' "$src"
+          grep -Fxq "project: $GITHUB_REPOSITORY" "$src"
+          grep -Fxq "  sourceSha: $GITHUB_SHA" "$src"
+          install -Dm644 "$src" "$file"
+          git add -- "$file"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'readiness: refresh publication manifest from verified coordinates' -- "$file"
+          echo 'created=true' >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the manifest pull request
+        if: steps.commit.outputs.created == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          base=$GITHUB_REF_NAME
+          pulls="repos/$GITHUB_REPOSITORY/pulls"
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          # Ask gh for credentials over Git's helper protocol, only for this command.
+          authenticated_git() {
+            git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' "$@"
+          }
+          open_pr() {
+            gh api --method GET "$pulls" -f state=open -f "base=$base" \
+              -f "head=$GITHUB_REPOSITORY_OWNER:$1" --jq '.[0].number // empty'
+          }
+
+          # Reuse a PR opened by the previous workflow, otherwise isolate each release line.
+          branch=readiness/publication-manifest
+          number=$(open_pr "$branch")
+          if [[ -z "$number" ]]; then
+            branch="readiness/publication-manifest-$base"
+            number=$(open_pr "$branch")
+          fi
+          ref="refs/heads/$branch"
+          current=$(authenticated_git ls-remote --refs "$remote" "refs/heads/$base" "$ref")
+          base_sha=$(awk -v ref="refs/heads/$base" '$2 == ref { print $1 }' <<< "$current")
+          old_sha=$(awk -v ref="$ref" '$2 == ref { print $1 }' <<< "$current")
+          if [[ "$base_sha" != "$GITHUB_SHA" || "$branch" == "$base" ]]; then
+            echo "::error::The target branch changed. Run Publication manifest again."
+            exit 1
+          fi
+          if [[ -n "$old_sha" ]]; then
+            # Do not overwrite manual edits to the bot branch.
+            managed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$old_sha" \
+              --jq '.committer.login == "github-actions[bot]" and [.files[].filename] == [".readiness/publication.yaml"]')
+            if [[ "$managed" != true ]]; then
+              echo "::error::The manifest branch contains manual changes."
+              exit 1
+            fi
+          fi
+          authenticated_git push --force-with-lease="$ref:$old_sha" "$remote" "HEAD:$ref"
+
+          title='readiness: refresh publication manifest'
+          body='All listed files were found in GitHub Packages. Check the list against the publisher output for missing or removed files.'
+          if [[ -n "$number" ]]; then
+            gh api --method PATCH "$pulls/$number" -f "title=$title" -f "body=$body" --jq .html_url
+          else
+            gh api --method POST "$pulls" -f "head=$branch" -f "base=$base" \
+              -f "title=$title" -f "body=$body" --jq .html_url
+          fi
