@@ -17,11 +17,24 @@
 
 package org.apache.impala.extdatasource.jdbc.dao;
 
+import java.sql.Connection;
+import java.sql.SQLException;
+
 /**
  * Postgres specific data accessor. Postgres JDBC drivers do not support generic LIMIT and
  * OFFSET escape functions
  */
 public class PostgresDatabaseAccessor extends GenericJdbcDatabaseAccessor {
+
+  @Override
+  protected void configureScanConnection(Connection conn, int fetchSize)
+      throws SQLException {
+    if (fetchSize > 0) {
+      // pgJDBC needs a transaction to keep the cursor open between fetches.
+      // Invalidating the connection at the end of the scan closes the transaction.
+      conn.setAutoCommit(false);
+    }
+  }
 
   @Override
   public String getCaseSensitiveName(String name) {

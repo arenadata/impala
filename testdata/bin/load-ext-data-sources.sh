@@ -108,6 +108,17 @@ INSERT INTO test_strategy (strategy_id, name, referrer, landing, priority,
 __EOT__
 sudo -u postgres psql -U hiveuser -d functional -f /tmp/jdbc_test_strategy.sql
 
+# Generate wide scan rows on demand and fail a separate scan after the first fetches.
+sudo -u postgres psql -v ON_ERROR_STOP=1 -U hiveuser -d functional <<'SQL'
+CREATE VIEW jdbc_streaming_rows AS
+SELECT id, repeat(md5(id::text), 256) AS payload
+FROM generate_series(1, 98304) AS rows(id);
+
+CREATE VIEW jdbc_streaming_error AS
+SELECT CASE WHEN id = 33 THEN 1 / (id - id) ELSE id END AS value
+FROM generate_series(1, 64) AS rows(id);
+SQL
+
 # Load data to jdbc table
 cat ${IMPALA_HOME}/testdata/target/AllTypes/* > /tmp/jdbc_alltypes.csv
 loadCmd="\COPY alltypes FROM '/tmp/jdbc_alltypes.csv' DELIMITER ',' CSV"

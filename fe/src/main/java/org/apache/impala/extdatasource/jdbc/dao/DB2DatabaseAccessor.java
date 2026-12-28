@@ -18,8 +18,7 @@
 package org.apache.impala.extdatasource.jdbc.dao;
 
 /**
- * DB2 specific data accessor. DB2 JDBC drivers works similar to Postgres, so the current
- * implementation of DB2DatabaseAccessor is the same as PostgresDatabaseAccessor
+ * Db2-specific SQL for limiting and offsetting scans.
  */
 public class DB2DatabaseAccessor extends GenericJdbcDatabaseAccessor {
 

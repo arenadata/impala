@@ -155,13 +155,8 @@ public class JdbcDataSource implements ExternalDataSource {
       Preconditions.checkState(tableConfig_ != null);
       dbAccessor_ = DatabaseAccessorFactory.getAccessor(tableConfig_);
       buildQueryAndExecute(params);
-    } catch (JdbcDatabaseAccessException e) {
-      if (dbAccessor_ != null) {
-        dbAccessor_.close(null, cleanDbcpDSCache_);
-        dbAccessor_ = null;
-      }
-      return new TOpenResult(
-          new TStatus(TErrorCode.RUNTIME_ERROR, Lists.newArrayList(e.getMessage())));
+    } catch (JdbcDatabaseAccessException | RuntimeException e) {
+      return new TOpenResult(scanFailure(TErrorCode.RUNTIME_ERROR, e));
     }
     scanHandle_ = UUID.randomUUID().toString();
     return new TOpenResult(STATUS_OK).setScan_handle(scanHandle_);
@@ -192,27 +187,18 @@ public class JdbcDataSource implements ExternalDataSource {
           ++numRows;
         }
       } catch (UnsupportedOperationException e) {
-        try {
-          Connection connToBeClosed = null;
-          if (iterator_ != null) {
-            Preconditions.checkNotNull(dbAccessor_);
-            connToBeClosed = iterator_.getConnection();
-            iterator_.close();
-          }
-          if (dbAccessor_ != null) {
-            dbAccessor_.close(connToBeClosed, cleanDbcpDSCache_);
-          }
-          iterator_ = null;
-          dbAccessor_ = null;
-        } catch (JdbcDatabaseAccessException e2) {
-          LOG.warn("Failed to close connection or DataSource", e2);
-        }
-        return new TGetNextResult(new TStatus(
-            TErrorCode.JDBC_CONFIGURATION_ERROR, Lists.newArrayList(e.getMessage())));
-      } catch (Exception e) {
-        hasNext = false;
+        return new TGetNextResult(scanFailure(TErrorCode.JDBC_CONFIGURATION_ERROR, e));
+      } catch (JdbcDatabaseAccessException | RuntimeException e) {
+        return new TGetNextResult(scanFailure(TErrorCode.RUNTIME_ERROR, e));
       }
-      if (!hasNext) eos_ = true;
+      if (!hasNext) {
+        eos_ = true;
+        try {
+          closeResources();
+        } catch (JdbcDatabaseAccessException | RuntimeException e) {
+          LOG.warn("Failed to close JDBC resources at end of scan", e);
+        }
+      }
     } else { // for count(*)
       // Don't need to check batchSize_. But number of rows returned in a RowBatch can
       // not exceed Integer.MAX_VALUE due to the restriction of RowBatch capacity in
@@ -229,28 +215,41 @@ public class JdbcDataSource implements ExternalDataSource {
   @Override
   public TCloseResult close(TCloseParams params) {
     Preconditions.checkState(state_ == DataSourceState.OPENED);
-    Preconditions.checkArgument(params.getScan_handle().equals(scanHandle_));
+    // Impala can close the data source after an unsuccessful open, without a handle.
+    Preconditions.checkArgument(scanHandle_ == null || scanHandle_.equals(params.getScan_handle()));
+    state_ = DataSourceState.CLOSED;
     try {
-      // JdbcRecordIterator.close() call java.sql.Connection.close() to close connection.
-      // But that API does not effectively add closed connection back to connection pool.
-      // We should call GenericJdbcDatabaseAccessor.close() to close a connection since
-      // the function call BasicDataSource.invalidateConnection() to close connection
-      // which is more efficient than java.sql.Connection.close().
-      Connection connToBeClosed = null;
-      if (iterator_ != null) {
-        Preconditions.checkNotNull(dbAccessor_);
-        connToBeClosed = iterator_.getConnection();
-        iterator_.close();
-      }
-      if (dbAccessor_ != null) {
-        dbAccessor_.close(connToBeClosed, cleanDbcpDSCache_);
-      }
-      state_ = DataSourceState.CLOSED;
+      closeResources();
       return new TCloseResult(STATUS_OK);
     } catch (Exception e) {
       return new TCloseResult(
           new TStatus(TErrorCode.RUNTIME_ERROR, Lists.newArrayList(e.getMessage())));
     }
+  }
+
+  private void closeResources() throws JdbcDatabaseAccessException {
+    JdbcRecordIterator iterator = iterator_;
+    DatabaseAccessor accessor = dbAccessor_;
+    iterator_ = null;
+    dbAccessor_ = null;
+    if (accessor == null) return;
+    try {
+      if (iterator != null) iterator.close();
+    } finally {
+      // Invalidate the physical connection even when closing the cursor fails.
+      accessor.close(iterator == null ? null : iterator.getConnection(), cleanDbcpDSCache_);
+    }
+  }
+
+  private TStatus scanFailure(TErrorCode code, Exception failure) {
+    try {
+      closeResources();
+    } catch (Exception e) {
+      failure.addSuppressed(e);
+    }
+    LOG.warn("JDBC scan failed", failure);
+    String message = failure.getMessage();
+    return new TStatus(code, Lists.newArrayList(message == null ? failure.toString() : message));
   }
 
   protected boolean convertInitStringToConfiguration(String initString) {

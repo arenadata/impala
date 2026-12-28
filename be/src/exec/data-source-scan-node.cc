@@ -132,6 +132,7 @@ Status DataSourceScanNode::Open(RuntimeState* state) {
   RETURN_IF_ERROR(data_source_executor_->Open(params, &result));
   RETURN_IF_ERROR(Status(result.status));
   scan_handle_ = result.scan_handle;
+  RETURN_IF_CANCELLED(state);
   return GetNextInputBatch();
 }
 
@@ -400,6 +401,7 @@ Status DataSourceScanNode::GetNext(RuntimeState* state, RowBatch* row_batch, boo
 
     // Need more rows
     DCHECK(!InputBatchHasNext());
+    RETURN_IF_CANCELLED(state);
     RETURN_IF_ERROR(GetNextInputBatch());
   }
 }
