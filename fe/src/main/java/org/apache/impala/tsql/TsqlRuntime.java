@@ -158,8 +158,6 @@ public final class TsqlRuntime {
   private final Map<String, String> procedureOptions = new HashMap<String, String>();
   private final List<Frame> stack = new ArrayList<Frame>();
   private final String originalSource;
-  private final Map<String, TsqlAst.CreateProc> defined =
-      new HashMap<String, TsqlAst.CreateProc>();
   private final long maxSteps;
   private final int maxNesting;
   private long steps;
@@ -453,7 +451,6 @@ public final class TsqlRuntime {
         String stored = originalSource == null ? "" : originalSource;
         proc.source = stored;
         String db = proc.database == null ? database : proc.database;
-        defined.put((db + "." + proc.name).toLowerCase(Locale.ROOT), proc);
         store.upsert(db, proc.name, current != null ? current : access.shortUser(user),
             stored);
       }
@@ -469,23 +466,23 @@ public final class TsqlRuntime {
       throw new TsqlError("Procedure nesting exceeded " + maxNesting + " (--tsql_max_nesting)");
     }
     String db = call.database == null ? database : call.database;
-    // Before the source lookup, so a denial does not reveal whether it exists.
-    String owner = store.getOwner(db, call.name);
+    // One read supplies the owner Ranger checks and the source that runs.
+    // The read happens before the check. Unknown procedure is reported only
+    // after an allow, so a denial does not reveal whether it exists.
+    TsqlProcedureStore.Procedure stored = store.getProcedure(db, call.name);
+    String owner = stored == null ? null : stored.owner;
     if (!access.canExecute(db, call.name, owner, user)) {
       throw denied("execute", db, call.name);
     }
-    String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
-    TsqlAst.CreateProc found = defined.get(key);
-    String source = null;
-    if (found == null) {
-      source = store.getSource(db, call.name);
-      if (source == null) throw new TsqlParser.ParseException("Unknown procedure " + call.name);
-      TsqlAst.Script script = parseDialect(source);
-      for (TsqlAst.Stmt s : script.statements) {
-        if (s instanceof TsqlAst.CreateProc
-            && ((TsqlAst.CreateProc) s).name.equalsIgnoreCase(call.name)) {
-          found = (TsqlAst.CreateProc) s;
-        }
+    if (stored == null) throw new TsqlParser.ParseException("Unknown procedure " + call.name);
+    String source = stored.source;
+    if (source == null) throw new TsqlParser.ParseException("Unknown procedure " + call.name);
+    TsqlAst.CreateProc found = null;
+    TsqlAst.Script script = parseDialect(source);
+    for (TsqlAst.Stmt s : script.statements) {
+      if (s instanceof TsqlAst.CreateProc
+          && ((TsqlAst.CreateProc) s).name.equalsIgnoreCase(call.name)) {
+        found = (TsqlAst.CreateProc) s;
       }
     }
     if (found == null) throw new TsqlParser.ParseException("Unknown procedure " + call.name);
@@ -504,7 +501,7 @@ public final class TsqlRuntime {
       }
     }
     checkCallArgs(call);
-    boolean tsql = source == null ? scope().tsql : !LpsqlParser.looksLikeLpsql(source);
+    boolean tsql = !LpsqlParser.looksLikeLpsql(source);
     Scope child = new Scope(tsql);
     child.returnTarget = call.returnTarget;
     for (int i = 0; i < found.params.size(); i++) {
@@ -658,7 +655,6 @@ public final class TsqlRuntime {
         throw denied("DROP", db, drop.name);
       }
       store.drop(db, drop.name);
-      defined.remove((db + "." + drop.name).toLowerCase(Locale.ROOT));
     }
   }
 
@@ -1118,15 +1114,21 @@ public final class TsqlRuntime {
       return out;
     }
 
-    public String getSource(String database, String name) {
-      return sources.get(key(database, name));
-    }
-
-    public String getOwner(String database, String name) {
+    public TsqlProcedureStore.Procedure getProcedure(String database, String name) {
       String key = key(database, name);
       if (!sources.containsKey(key)) return null;
       String owner = ownerNames.get(key);
-      return owner == null ? "" : owner;
+      return new TsqlProcedureStore.Procedure(owner == null ? "" : owner, sources.get(key));
+    }
+
+    public String getSource(String database, String name) {
+      TsqlProcedureStore.Procedure proc = getProcedure(database, name);
+      return proc == null ? null : proc.source;
+    }
+
+    public String getOwner(String database, String name) {
+      TsqlProcedureStore.Procedure proc = getProcedure(database, name);
+      return proc == null ? null : proc.owner;
     }
 
     private static String key(String database, String name) {

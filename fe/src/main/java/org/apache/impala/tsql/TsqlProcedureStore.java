@@ -37,6 +37,20 @@ public interface TsqlProcedureStore {
     }
   }
 
+  /**
+   * Owner and source from one catalog read. {@code CALL} authorizes the owner
+   * and then runs this source, so both fields come from the same row.
+   */
+  final class Procedure {
+    public final String owner;
+    public final String source;
+
+    public Procedure(String owner, String source) {
+      this.owner = owner;
+      this.source = source;
+    }
+  }
+
   void upsert(String database, String name, String owner, String source);
 
   /** Procedure names in one database, lowercase and sorted. Empty when there are none. */
@@ -55,6 +69,12 @@ public interface TsqlProcedureStore {
   default List<Entry> describe(String database) {
     return describe(database, null);
   }
+
+  /**
+   * Owner and source of one procedure, or null when it is absent. One read.
+   * A present procedure whose owner name is missing reports owner {@code ""}.
+   */
+  Procedure getProcedure(String database, String name);
 
   /** The stored batch, starting with TSQL or LPSQL, or null when absent. */
   String getSource(String database, String name);

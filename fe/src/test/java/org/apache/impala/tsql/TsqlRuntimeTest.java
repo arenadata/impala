@@ -68,9 +68,10 @@ public final class TsqlRuntimeTest {
     positionalAfterNamedIsRejected();
     duplicateArgumentNameIsRejected();
     leadingPositionalThenNamedBinds();
-    qualifiedCallChecksExecuteBeforeLookup();
+    qualifiedCallDenialHidesExistence();
     unqualifiedCallChecksExecute();
-    nestedCallChecksExecuteBeforeLookup();
+    nestedCallChecksEachProcedure();
+    callUsesOneStoreRead();
     authorizationDenialIsNotCaught();
     dropDenialHidesExistence();
     callPassesStoredOwner();
@@ -886,12 +887,15 @@ public final class TsqlRuntimeTest {
     }
   }
 
-  private static void qualifiedCallChecksExecuteBeforeLookup() {
+  private static void qualifiedCallDenialHidesExistence() {
     RecordingAccess access = new RecordingAccess();
     access.allowExecute = false;
     TsqlProcedureStore store = new TsqlRuntime.MemoryStore() {
+      @Override public String getOwner(String database, String name) {
+        throw new AssertionError("CALL used getOwner");
+      }
       @Override public String getSource(String database, String name) {
-        throw new AssertionError("lookup before privilege check");
+        throw new AssertionError("CALL used getSource");
       }
     };
     TsqlRuntime.Step step = new TsqlRuntime(
@@ -899,6 +903,8 @@ public final class TsqlRuntimeTest {
     check(step.kind == TsqlRuntime.Kind.FAILED, "qualified call should fail");
     check(step.errorMessage.startsWith("AuthorizationException"),
         "message was " + step.errorMessage);
+    check(!step.errorMessage.contains("Unknown procedure"),
+        "denial revealed absence: " + step.errorMessage);
     check(access.calls.size() == 1 && "execute other.p owner=null".equals(access.calls.get(0)),
         "checks were " + access.calls);
   }
@@ -918,7 +924,7 @@ public final class TsqlRuntimeTest {
         "checks were " + access.calls);
   }
 
-  private static void nestedCallChecksExecuteBeforeLookup() {
+  private static void nestedCallChecksEachProcedure() {
     final List<String> events = new ArrayList<String>();
     RecordingAccess access = new RecordingAccess() {
       @Override
@@ -928,9 +934,15 @@ public final class TsqlRuntimeTest {
       }
     };
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore() {
+      @Override public TsqlProcedureStore.Procedure getProcedure(String database, String name) {
+        events.add("procedure " + database + "." + name);
+        return super.getProcedure(database, name);
+      }
+      @Override public String getOwner(String database, String name) {
+        throw new AssertionError("CALL used getOwner");
+      }
       @Override public String getSource(String database, String name) {
-        events.add("source " + database + "." + name);
-        return super.getSource(database, name);
+        throw new AssertionError("CALL used getSource");
       }
     };
     store.upsert("default", "outer_p", "alice",
@@ -941,13 +953,36 @@ public final class TsqlRuntimeTest {
         "TSQL\nEXEC outer_p;\n", "default", "bob", store, access).next(null);
     check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "nested call was " + step.kind
         + " " + step.errorMessage);
+    int procedureOuter = events.indexOf("procedure default.outer_p");
+    int executeOuter = events.indexOf("execute default.outer_p owner=alice");
+    int procedureInner = events.indexOf("procedure default.inner_p");
     int executeInner = events.indexOf("execute default.inner_p owner=alice");
-    int sourceInner = events.indexOf("source default.inner_p");
-    check(executeInner >= 0 && sourceInner >= 0 && executeInner < sourceInner,
-        "order was " + events);
-    check(events.indexOf("execute default.outer_p owner=alice")
-        < events.indexOf("source default.outer_p"),
+    check(procedureOuter >= 0 && executeOuter > procedureOuter,
         "outer order was " + events);
+    check(procedureInner >= 0 && executeInner > procedureInner,
+        "inner order was " + events);
+  }
+
+  private static void callUsesOneStoreRead() {
+    RecordingAccess access = new RecordingAccess();
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore() {
+      @Override public String getOwner(String database, String name) {
+        throw new AssertionError("CALL used getOwner");
+      }
+      @Override public String getSource(String database, String name) {
+        throw new AssertionError("CALL used getSource");
+      }
+    };
+    store.upsert("default", "p", "alice",
+        "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
+    TsqlRuntime.Step step = new TsqlRuntime(
+        "TSQL\nEXEC p;\n", "default", "bob", store, access).next(null);
+    check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "call was " + step.kind
+        + " " + step.errorMessage);
+    check(step.sql != null && step.sql.contains("1"), "sql was " + step.sql);
+    check(access.calls.size() == 1
+        && "execute default.p owner=alice".equals(access.calls.get(0)),
+        "checks were " + access.calls);
   }
 
   private static void authorizationDenialIsNotCaught() {
