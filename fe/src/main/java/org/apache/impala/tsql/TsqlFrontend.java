@@ -238,9 +238,9 @@ public final class TsqlFrontend {
   }
 
   /**
-   * Static CREATE / EXEC / CALL / DROP names in the client batch. Nested calls
-   * inside a stored body are not expanded here. CREATE records the new
-   * procedure and does not walk the body that is only being stored.
+   * Static CREATE / EXEC / CALL / DROP names in the client batch. Operations
+   * inside a stored body are added at runtime by {@link TsqlBridge}. CREATE
+   * records the new procedure and does not walk the body that is only being stored.
    */
   static List<TAccessEvent> procedureAccessEvents(TsqlAst.Script script,
       String sessionDatabase) {
@@ -289,11 +289,16 @@ public final class TsqlFrontend {
   private static void addFunctionEvent(List<TAccessEvent> events, String database,
       String procedure, String privilege) {
     if (procedure == null || procedure.isEmpty()) return;
+    TAccessEvent event = new TAccessEvent(functionName(database, procedure),
+        TCatalogObjectType.FUNCTION, privilege);
+    if (!events.contains(event)) events.add(event);
+  }
+
+  /** Audit name of a procedure: lowercase database.procedure. */
+  static String functionName(String database, String procedure) {
     String db = database == null ? "" : database.toLowerCase(Locale.ROOT);
     String name = procedure.toLowerCase(Locale.ROOT);
-    String fq = db.isEmpty() ? name : db + "." + name;
-    TAccessEvent event = new TAccessEvent(fq, TCatalogObjectType.FUNCTION, privilege);
-    if (!events.contains(event)) events.add(event);
+    return db.isEmpty() ? name : db + "." + name;
   }
 
   private static TsqlAst.Script rejectUnlessParsed(String sql, boolean lpsql)

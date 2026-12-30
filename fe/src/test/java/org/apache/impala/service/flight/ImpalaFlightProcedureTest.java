@@ -330,29 +330,30 @@ public class ImpalaFlightProcedureTest {
   /**
    * A batch that only drops procedures is an update: its errors (no such procedure, one
    * owned by another user) are the client's there too, through a statement and a
-   * prepared statement.
+   * prepared statement. An ownership denial is UNAUTHORIZED.
    */
   @Test
   public void testProcedureUpdateErrorIsTheClients() throws Exception {
     String drop = "LPSQL DROP PROCEDURE db.p;";
-    hs2_.on(drop).operationError = "Procedure db.p is owned by 'bob'";
+    hs2_.on(drop).operationError =
+        "AuthorizationException: Procedure db.p is owned by 'bob'";
     String missing = "TSQL\nDROP PROCEDURE missing;";
     hs2_.on(missing).operationError = "Unknown procedure missing";
     for (String sql : new String[] {drop, missing}) {
+      FlightStatusCode expected = sql.equals(drop)
+          ? FlightStatusCode.UNAUTHORIZED : FlightStatusCode.INVALID_ARGUMENT;
       try {
         sql_.executeUpdate(sql, ALICE);
         fail("no error: " + sql);
       } catch (FlightRuntimeException e) {
-        assertEquals(
-            e.getMessage(), FlightStatusCode.INVALID_ARGUMENT, e.status().code());
+        assertEquals(e.getMessage(), expected, e.status().code());
       }
       FlightSqlClient.PreparedStatement ps = sql_.prepare(sql, ALICE);
       try {
         ps.executeUpdate(ALICE);
         fail("no error: " + sql);
       } catch (FlightRuntimeException e) {
-        assertEquals(
-            e.getMessage(), FlightStatusCode.INVALID_ARGUMENT, e.status().code());
+        assertEquals(e.getMessage(), expected, e.status().code());
       }
       ps.close(ALICE);
     }

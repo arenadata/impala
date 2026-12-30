@@ -19,12 +19,14 @@ package org.apache.impala.tsql;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.impala.service.Frontend;
+import org.apache.impala.thrift.TSqlAccessEvent;
 import org.apache.impala.thrift.TSqlCell;
 import org.apache.impala.thrift.TSqlFeed;
 import org.apache.impala.thrift.TSqlValueKind;
@@ -93,7 +95,8 @@ public final class TsqlBridge {
         return serialize(TsqlRuntime.Step.failed("Unknown T-SQL execution"));
       }
       TsqlSqlRunner.Result previous = toResult(request.feed);
-      return serialize(runtime.next(previous));
+      TsqlRuntime.Step step = runtime.next(previous);
+      return serialize(step, runtime.drainAccess());
     } catch (RuntimeException e) {
       return serialize(TsqlRuntime.Step.failed(e.getMessage()));
     } catch (TException e) {
@@ -132,7 +135,15 @@ public final class TsqlBridge {
   }
 
   private static byte[] serialize(TsqlRuntime.Step step) {
+    return serialize(step, Collections.<TsqlRuntime.Access>emptyList());
+  }
+
+  private static byte[] serialize(TsqlRuntime.Step step, List<TsqlRuntime.Access> access) {
     TSqlStep out = new TSqlStep();
+    for (TsqlRuntime.Access event : access) {
+      out.addToAccess_events(new TSqlAccessEvent(
+          TsqlFrontend.functionName(event.database, event.procedure), event.privilege));
+    }
     switch (step.kind) {
       case SQL: out.setKind(TSqlStepKind.SQL); break;
       case CLIENT_RESULT: out.setKind(TSqlStepKind.CLIENT_RESULT); break;

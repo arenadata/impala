@@ -300,12 +300,29 @@ Here is an excerpt from a sample audit log file:
         <codeph>DML</codeph>. <codeph>SHOW CREATE PROCEDURE</codeph> and
         <codeph>DESCRIBE PROCEDURE</codeph> are not statements in this release.
       </p>
+      <p>
+        A batch lists each procedure it creates, calls, or drops as a
+        <codeph>FUNCTION</codeph> object named <codeph>database.procedure</codeph>.
+        The privilege is <codeph>CREATE</codeph> for <codeph>CREATE PROCEDURE</codeph>,
+        <codeph>SELECT</codeph> for <codeph>EXEC</codeph> and <codeph>CALL</codeph>,
+        and <codeph>DROP</codeph> for <codeph>DROP PROCEDURE</codeph>. Calls and
+        drops that run inside a stored procedure are added to the same record.
+      </p>
+      <p>
+        A privilege or ownership denial on a procedure operation ends the batch
+        with an <codeph>AuthorizationException</codeph>, even inside
+        <codeph>TRY</codeph>/<codeph>CATCH</codeph> or
+        <codeph>EXCEPTION WHEN OTHERS</codeph>, and the record has
+        <codeph>authorization_failure</codeph> set to <codeph>true</codeph>. When
+        the denial happens during planning, <codeph>catalog_objects</codeph> is
+        empty, as it is for other SQL.
+      </p>
       <p>Example record for <codeph>SHOW PROCEDURES</codeph>:</p>
       <codeblock>{
   "1710000000000": {
     "query_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
     "session_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
-    "start_time": "2026-12-23 05:00:00.000000000",
+    "start_time": "2026-12-23 05:00:00.000000",
     "authorization_failure": false,
     "status": "",
     "user": "analyst",

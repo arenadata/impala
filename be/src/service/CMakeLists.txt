@@ -53,6 +53,7 @@ target_sources(Service PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-flags.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-child-query.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-executor.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-audit.cc
 )
 
 # this shared library provides Impala executor functionality to FE test.
@@ -148,6 +149,8 @@ add_library(ServiceTests STATIC
   workload-management-worker-test.cc
 )
 add_dependencies(ServiceTests gen-deps)
+# ADH-TSQL
+target_sources(ServiceTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tsql/tsql-audit-test.cc)
 
 # Exception to unified be tests: Custom main() due to leak
 ADD_BE_TEST(session-expiry-test session-expiry-test.cc) # TODO: this leaks thrift server
@@ -157,3 +160,4 @@ ADD_UNIFIED_BE_LSAN_TEST(impala-server-test ImpalaServerTest.*)
 ADD_UNIFIED_BE_LSAN_TEST(query-state-record-test QueryStateRecordTest.*)
 ADD_UNIFIED_BE_LSAN_TEST(workload-management-worker-test WorkloadManagementWorkerTest.*)
 ADD_BE_LSAN_TEST(internal-server-test)
+ADD_UNIFIED_BE_LSAN_TEST(tsql-audit-test TsqlAuditTest.*) # ADH-TSQL

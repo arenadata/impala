@@ -70,6 +70,15 @@ struct TSqlFeed {
   5: optional list<TSqlValueKind> column_kinds
 }
 
+// A procedure operation run inside a stored procedure body. The coordinator adds
+// it to the batch's audit record as a FUNCTION object.
+struct TSqlAccessEvent {
+  // Lowercase database.procedure.
+  1: required string name
+  // SELECT for EXEC / CALL, DROP for DROP PROCEDURE.
+  2: required string privilege
+}
+
 struct TSqlStep {
   1: required TSqlStepKind kind
   2: optional string sql
@@ -79,6 +88,8 @@ struct TSqlStep {
   5: optional list<list<string>> summary_rows
   // Query options that apply only to statements inside the current procedure.
   6: optional map<string, string> procedure_options
+  // Procedure operations first seen inside stored bodies since the previous step.
+  7: optional list<TSqlAccessEvent> access_events
 }
 
 struct TSqlStartResponse {

@@ -117,8 +117,16 @@ syntax error is not recorded.
 
 `SHOW PROCEDURES` records the database with privilege `ANY`. A batch records
 each static `CREATE PROCEDURE`, `EXEC` / `CALL`, and `DROP PROCEDURE` as a
-`FUNCTION` object named `database.procedure`. SQL that the batch runs is also
+`FUNCTION` object named `database.procedure`. The privilege is `CREATE` for
+`CREATE PROCEDURE`, `SELECT` for `EXEC` / `CALL`, and `DROP` for
+`DROP PROCEDURE`. An `EXEC` / `CALL` or `DROP PROCEDURE` that runs inside a
+stored procedure is added to the same record. SQL that the batch runs is also
 recorded as its own `QUERY`, `DML`, or `DDL` event.
+
+A privilege or ownership denial on a procedure operation ends the batch with an
+`AuthorizationException`, even inside `TRY`/`CATCH` or `EXCEPTION WHEN OTHERS`,
+and the record has `authorization_failure: true`. When the denial happens during
+planning, `catalog_objects` is empty, as it is for other SQL.
 
 `SHOW CREATE PROCEDURE` and `DESCRIBE PROCEDURE` are not statements in this
 release, so they do not appear in the audit log.
@@ -130,7 +138,7 @@ Example `SHOW_PROCEDURES` record:
   "1710000000000": {
     "query_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
     "session_id": "fb4b4b4b4b4b4b4b:fb4b4b4b4b4b4b4b",
-    "start_time": "2026-12-23 05:00:00.000000000",
+    "start_time": "2026-12-23 05:00:00.000000",
     "authorization_failure": false,
     "status": "",
     "user": "analyst",

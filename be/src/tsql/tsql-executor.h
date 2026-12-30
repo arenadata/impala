@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include "common/status.h"
 #include "gen-cpp/Tsql_types.h"
@@ -45,6 +46,8 @@ class TsqlExecutor {
   // SHOW PROCEDURES rows already computed by the frontend. No JNI runtime.
   // Safe to call on the Exec thread; does not start async work.
   Status PublishPreparedRows(const TSqlRequest& request);
+  // Procedure operations run inside stored bodies, for the batch's audit record.
+  std::vector<TSqlAccessEvent> AccessEvents();
 
  private:
   Status RunInternal();
@@ -57,6 +60,7 @@ class TsqlExecutor {
   // Stays set once Cancel() runs, including between child statements.
   bool cancelled_ = false;
   bool admitted_ = false;
+  std::vector<TSqlAccessEvent> access_events_;
   void Release();
   // mutex, not a spinlock: Cancel() calls CancelOperation while holding it.
   std::mutex lock_;
