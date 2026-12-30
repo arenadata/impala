@@ -164,6 +164,9 @@ public final class TsqlRuntime {
   private final int maxNesting;
   private long steps;
   private int burst;
+  // Set after a statement that called the procedure store or an access check.
+  // next() yields before the following statement so the coordinator can cancel.
+  private boolean yieldAfterExternal;
   private String waitSql;
   private List<String> waitAssign;
   private String waitCursor;
@@ -210,6 +213,11 @@ public final class TsqlRuntime {
         waitSql = null;
       }
       while (true) {
+        if (yieldAfterExternal) {
+          yieldAfterExternal = false;
+          burst = 0;
+          return Step.yield();
+        }
         if (maxSteps > 0 && ++steps > maxSteps) {
           throw new TsqlError("T-SQL batch exceeded " + maxSteps
               + " statements (--tsql_max_steps)");
@@ -302,6 +310,7 @@ public final class TsqlRuntime {
     }
     if (stmt instanceof TsqlAst.ExecProc) {
       pushProc((TsqlAst.ExecProc) stmt);
+      yieldAfterExternal = true;
       return null;
     }
     if (stmt instanceof TsqlAst.IfStmt) {
@@ -375,6 +384,7 @@ public final class TsqlRuntime {
     }
     if (stmt instanceof TsqlAst.DropProc) {
       dropProc((TsqlAst.DropProc) stmt);
+      yieldAfterExternal = true;
       return null;
     }
     if (stmt instanceof TsqlAst.DeclareCursor) {
@@ -440,6 +450,7 @@ public final class TsqlRuntime {
       String db = proc.database == null ? database : proc.database;
       defined.put((db + "." + proc.name).toLowerCase(Locale.ROOT), proc);
       store.upsert(db, proc.name, current != null ? current : user, stored);
+      yieldAfterExternal = true;
       return null;
     }
     throw new TsqlParser.ParseException("Unsupported statement");

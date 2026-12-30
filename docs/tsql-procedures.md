@@ -69,8 +69,11 @@ escapes. `EXEC(@sql)` is already Impala SQL and is not rewritten.
 
 `ExecuteStatement` returns a handle while the batch is still running, so
 `KILL QUERY`, the web UI, `exec_time_limit_s` and Ctrl+C in impala-shell can cancel
-it. `GetResultSetMetadata` waits until the batch has produced its final schema.
-A loop that runs no SQL yields often enough for cancellation to be noticed.
+it. Cancel stops the statement that is running inside the procedure. Otherwise it
+takes effect at the next procedure statement, or after the current metastore or
+authorization call. `GetResultSetMetadata` waits until the batch has produced its
+final schema. A loop that runs no SQL yields often enough for cancellation to be
+noticed.
 
 ## Listing procedures
 
