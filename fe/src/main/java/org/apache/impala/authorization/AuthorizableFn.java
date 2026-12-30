@@ -17,6 +17,8 @@
 
 package org.apache.impala.authorization;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 
@@ -26,12 +28,19 @@ import com.google.common.base.Strings;
 public class AuthorizableFn extends Authorizable {
   private final String dbName_;
   private final String fnName_;
+  private final String ownerUser_;
 
   public AuthorizableFn(String dbName, String fnName) {
+    this(dbName, fnName, null);
+  }
+
+  // ADH-TSQL. Procedures are checked as functions and carry their stored owner.
+  public AuthorizableFn(String dbName, String fnName, @Nullable String ownerUser) {
     Preconditions.checkArgument(!Strings.isNullOrEmpty(dbName));
     Preconditions.checkArgument(!Strings.isNullOrEmpty(fnName));
     dbName_ = dbName;
     fnName_ = fnName;
+    ownerUser_ = ownerUser;
   }
 
   @Override
@@ -45,4 +54,7 @@ public class AuthorizableFn extends Authorizable {
 
   @Override
   public String getFnName() { return fnName_; }
+
+  @Override
+  public String getOwnerUser() { return ownerUser_; }
 }

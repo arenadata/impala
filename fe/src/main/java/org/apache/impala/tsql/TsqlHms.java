@@ -117,16 +117,23 @@ public final class TsqlHms implements TsqlProcedureStore {
   }
 
   @Override
-  public String getSource(String database, String name) {
+  public Procedure getProcedure(String database, String name) {
     StoredProcedure proc = fetch(database, name);
-    return proc == null ? null : proc.getSource();
+    if (proc == null) return null;
+    String owner = proc.getOwnerName() == null ? "" : proc.getOwnerName();
+    return new Procedure(owner, proc.getSource());
+  }
+
+  @Override
+  public String getSource(String database, String name) {
+    Procedure proc = getProcedure(database, name);
+    return proc == null ? null : proc.source;
   }
 
   @Override
   public String getOwner(String database, String name) {
-    StoredProcedure proc = fetch(database, name);
-    if (proc == null) return null;
-    return proc.getOwnerName() == null ? "" : proc.getOwnerName();
+    Procedure proc = getProcedure(database, name);
+    return proc == null ? null : proc.owner;
   }
 
   private StoredProcedure fetch(String database, String name) {
