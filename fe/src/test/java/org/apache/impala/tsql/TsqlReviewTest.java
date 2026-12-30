@@ -162,6 +162,119 @@ public class TsqlReviewTest {
   }
 
   @Test
+  public void denialsAreAuthorizationFailures() {
+    TsqlRuntime.MemoryStore store = define("CREATE PROCEDURE mine AS BEGIN RETURN; END\n");
+    TsqlAccess none = new TsqlAccess() {
+      public boolean canCreate(String database, String user) { return false; }
+      public boolean canReplaceAny(String database, String user) { return false; }
+      public boolean canAccessDatabase(String database, String user) { return false; }
+    };
+    assertDenied("TSQL\nCREATE PROCEDURE other AS BEGIN RETURN; END\n", store, none,
+        "does not have privileges to CREATE procedures");
+    assertDenied("TSQL\nCREATE OR ALTER PROCEDURE mine AS BEGIN RETURN; END\n", store,
+        TsqlAccess.OWNER_ONLY, "is owned by 'tester'");
+    assertDenied("TSQL\nEXEC other_db.mine;\n", store, none,
+        "does not have privileges to access database 'other_db'");
+    assertDenied("TSQL\nDROP PROCEDURE other_db.mine;\n", store, none,
+        "does not have privileges to access database 'other_db'");
+    assertDenied("TSQL\nDROP PROCEDURE mine;\n", store, TsqlAccess.OWNER_ONLY,
+        "is owned by 'tester'");
+    assertEquals("tester", store.getOwner("default", "mine"));
+  }
+
+  @Test
+  public void deniedDropIsNotCaught() {
+    TsqlRuntime.MemoryStore store = define("CREATE PROCEDURE mine AS BEGIN RETURN; END\n");
+    assertDenied("TSQL\nBEGIN TRY DROP PROCEDURE mine; END TRY BEGIN CATCH END CATCH\n",
+        store, TsqlAccess.OWNER_ONLY, "is owned by 'tester'");
+    assertDenied("LPSQL\nBEGIN DROP PROCEDURE mine; EXCEPTION WHEN OTHERS THEN NULL; END;\n",
+        store, TsqlAccess.OWNER_ONLY, "is owned by 'tester'");
+    assertEquals("tester", store.getOwner("default", "mine"));
+    TsqlRuntime.Step missing = run(
+        "BEGIN TRY DROP PROCEDURE absent; END TRY BEGIN CATCH END CATCH\nSELECT 1 AS ok;\n",
+        new Recording(), store);
+    assertTrue(missing.sql, missing.sql.contains("1"));
+  }
+
+  @Test
+  public void nestedCreateIsRejected() {
+    String tsql = "CREATE PROCEDURE inner_p AS BEGIN RETURN; END\n";
+    String lpsql = "CREATE PROCEDURE inner_p() BEGIN NULL; END;";
+    String[] batches = {
+        "TSQL\nIF 1 = 1 " + tsql,
+        "TSQL\nIF 1 = 1 RETURN; ELSE " + tsql,
+        "TSQL\nWHILE 1 = 1 " + tsql,
+        "TSQL\nCREATE PROCEDURE outer_p AS " + tsql,
+        "LPSQL\nIF 1 = 1 THEN " + lpsql + " END IF;",
+        "LPSQL\nIF 1 = 1 THEN NULL; ELSE " + lpsql + " END IF;",
+        "LPSQL\nWHILE 1 = 1 LOOP " + lpsql + " END LOOP;",
+        "LPSQL\nBEGIN " + lpsql + " EXCEPTION WHEN OTHERS THEN NULL; END;",
+        "LPSQL\nBEGIN NULL; EXCEPTION WHEN OTHERS THEN " + lpsql + " END;",
+        "LPSQL\nCREATE PROCEDURE outer_p() BEGIN " + lpsql + " END;",
+    };
+    for (String batch : batches) {
+      try {
+        TsqlRuntime.parseDialect(batch);
+        fail("accepted: " + batch);
+      } catch (TsqlParser.ParseException e) {
+        assertTrue(batch + ": " + e.getMessage(),
+            e.getMessage().contains("must be the only statement"));
+      }
+    }
+    TsqlAst.Script script = new TsqlAst.Script();
+    TsqlAst.Block block = new TsqlAst.Block();
+    block.body.add(new TsqlAst.CreateProc());
+    script.statements.add(block);
+    try {
+      TsqlParser.validateSingleCreate(script);
+      fail("accepted CREATE inside a block");
+    } catch (TsqlParser.ParseException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("must be the only statement"));
+    }
+    TsqlRuntime.parseDialect("TSQL\n" + tsql);
+    TsqlRuntime.parseDialect("LPSQL\n" + lpsql);
+  }
+
+  @Test
+  public void operationsInsideStoredBodiesAreNoted() {
+    TsqlRuntime.MemoryStore store = define("CREATE PROCEDURE inner_p AS BEGIN RETURN; END\n");
+    store.upsert("default", "gone", "tester",
+        "TSQL\nCREATE PROCEDURE gone AS BEGIN RETURN; END\n");
+    store.upsert("default", "wrapper", "tester",
+        "TSQL\nCREATE PROCEDURE wrapper AS BEGIN\n"
+            + "EXEC inner_p;\nIF 1 = 1 EXEC INNER_P;\nDROP PROCEDURE gone;\nEND\n");
+    TsqlRuntime rt = new TsqlRuntime("TSQL\nEXEC wrapper;\n", "default", "tester", store);
+    TsqlRuntime.Step step = rt.next(null);
+    assertEquals(step.errorMessage, TsqlRuntime.Kind.FINISHED, step.kind);
+    List<TsqlRuntime.Access> access = rt.drainAccess();
+    assertEquals(2, access.size());
+    assertEquals("default", access.get(0).database);
+    assertEquals("inner_p", access.get(0).procedure);
+    assertEquals("SELECT", access.get(0).privilege);
+    assertEquals("gone", access.get(1).procedure);
+    assertEquals("DROP", access.get(1).privilege);
+    assertTrue(rt.drainAccess().isEmpty());
+
+    store.upsert("default", "dropper", "tester",
+        "TSQL\nCREATE PROCEDURE dropper AS BEGIN DROP PROCEDURE inner_p; END\n");
+    TsqlRuntime denied = new TsqlRuntime("TSQL\nEXEC dropper;\n", "default", "bob", store);
+    assertEquals(TsqlRuntime.Kind.FAILED, denied.next(null).kind);
+    access = denied.drainAccess();
+    assertEquals(1, access.size());
+    assertEquals("inner_p", access.get(0).procedure);
+    assertEquals("DROP", access.get(0).privilege);
+  }
+
+  private static void assertDenied(String batch, TsqlRuntime.MemoryStore store,
+      TsqlAccess access, String text) {
+    TsqlRuntime.Step step = new TsqlRuntime(batch, "default", "bob", store, access)
+        .next(null);
+    assertEquals(batch + ": " + step.errorMessage, TsqlRuntime.Kind.FAILED, step.kind);
+    assertTrue(step.errorMessage, step.errorMessage.startsWith("AuthorizationException: "));
+    assertTrue(step.errorMessage, step.errorMessage.contains(text));
+  }
+
+  @Test
   public void arithmeticOperators() {
     TsqlRuntime.Step step = run(
         "DECLARE @x INT = 2 * 3;\nSET @x = @x / 2;\nSET @x = @x % 2;\nSELECT @x AS x;\n",

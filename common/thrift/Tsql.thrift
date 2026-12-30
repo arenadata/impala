@@ -50,6 +50,10 @@ struct TSqlRequest {
   // SHOW PROCEDURES. The coordinator returns these rows and does not start
   // the procedure runtime. Each inner list is one row of strings.
   9: optional list<list<string>> result_rows
+  // ADH-TSQL. Audit log statement_type: SHOW_PROCEDURES, LPSQL, or TSQL.
+  // Execution stays TStmtType.TSQL. The coordinator writes this string to
+  // --audit_event_log_dir.
+  10: optional string audit_statement_type
 }
 
 struct TSqlCell {
@@ -66,6 +70,15 @@ struct TSqlFeed {
   5: optional list<TSqlValueKind> column_kinds
 }
 
+// A procedure operation run inside a stored procedure body. The coordinator adds
+// it to the batch's audit record as a FUNCTION object.
+struct TSqlAccessEvent {
+  // Lowercase database.procedure.
+  1: required string name
+  // SELECT for EXEC / CALL, DROP for DROP PROCEDURE.
+  2: required string privilege
+}
+
 struct TSqlStep {
   1: required TSqlStepKind kind
   2: optional string sql
@@ -75,6 +88,8 @@ struct TSqlStep {
   5: optional list<list<string>> summary_rows
   // Query options that apply only to statements inside the current procedure.
   6: optional map<string, string> procedure_options
+  // Procedure operations first seen inside stored bodies since the previous step.
+  7: optional list<TSqlAccessEvent> access_events
 }
 
 struct TSqlStartResponse {

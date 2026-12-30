@@ -151,6 +151,11 @@ void TsqlExecutor::Cancel() {
   if (active_ != nullptr) active_->Cancel();
 }
 
+vector<TSqlAccessEvent> TsqlExecutor::AccessEvents() {
+  lock_guard<mutex> l(lock_);
+  return access_events_;
+}
+
 void TsqlExecutor::Run() {
   Status status;
   try {
@@ -273,6 +278,11 @@ Status TsqlExecutor::RunInternal() {
     TSqlStep step;
     RETURN_IF_ERROR(DeserializeThriftMsg(reinterpret_cast<const uint8_t*>(step_raw.data()),
         &step_len, false, &step));
+    if (step.__isset.access_events && !step.access_events.empty()) {
+      lock_guard<mutex> l(lock_);
+      access_events_.insert(access_events_.end(), step.access_events.begin(),
+          step.access_events.end());
+    }
     if (step.kind == TSqlStepKind::YIELD) {
       feed = TSqlFeed();
       continue;

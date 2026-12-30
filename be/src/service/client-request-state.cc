@@ -17,6 +17,7 @@
 
 #include "service/client-request-state.h"
 
+#include "tsql/tsql-audit.h"
 #include "tsql/tsql-executor.h"
 #include "tsql/tsql-flags.h"
 
@@ -2168,6 +2169,9 @@ void ClientRequestState::LogQueryEvents() {
     case TStmtType::LOAD:
     case TStmtType::SET:
     case TStmtType::ADMIN_FN:
+    case TStmtType::TSQL:
+      // ADH-TSQL. Log a planned procedure operation on success and on failure.
+      break;
     default:
       break;
   }
@@ -2218,7 +2222,12 @@ Status ClientRequestState::LogAuditRecord(const Status& query_status) {
     writer.String(connected_user().c_str());
   }
   writer.String("statement_type");
-  if (request.stmt_type == TStmtType::DDL) {
+  // ADH-TSQL. Prefer the procedure command name. Auth failures leave stmt_type
+  // UNKNOWN because SetExecRequest never ran; classify those from the SQL text.
+  string procedure_stmt_type = ProcedureAuditStatementType(request, sql_stmt());
+  if (!procedure_stmt_type.empty()) {
+    writer.String(procedure_stmt_type.c_str());
+  } else if (request.stmt_type == TStmtType::DDL) {
     if (request.catalog_op_request.op_type == TCatalogOpType::DDL) {
       writer.String(PrintValue(request.catalog_op_request.ddl_params.ddl_type).c_str());
     } else {
@@ -2237,7 +2246,15 @@ Status ClientRequestState::LogAuditRecord(const Status& query_status) {
   writer.String("catalog_objects");
 
   writer.StartArray();
-  for (const TAccessEvent& event: request.access_events) {
+  // ADH-TSQL. Add procedure operations that ran inside stored procedure bodies.
+  vector<TAccessEvent> merged_events;
+  const vector<TAccessEvent>* events = &request.access_events;
+  if (tsql_executor_ != nullptr) {
+    merged_events = MergeProcedureAccessEvents(request.access_events,
+        tsql_executor_->AccessEvents());
+    events = &merged_events;
+  }
+  for (const TAccessEvent& event: *events) {
     writer.StartObject();
     writer.String("name");
     writer.String(event.name.c_str());

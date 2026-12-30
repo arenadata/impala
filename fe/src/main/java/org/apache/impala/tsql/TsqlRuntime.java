@@ -89,6 +89,19 @@ public final class TsqlRuntime {
     }
   }
 
+  /** A procedure operation run inside a stored procedure body. */
+  public static final class Access {
+    public final String database;
+    public final String procedure;
+    public final String privilege;
+
+    Access(String database, String procedure, String privilege) {
+      this.database = database;
+      this.procedure = procedure;
+      this.privilege = privilege;
+    }
+  }
+
   private static final class Cursor {
     List<String> columns = new ArrayList<String>();
     List<TsqlSqlRunner.ValueKind> kinds = new ArrayList<TsqlSqlRunner.ValueKind>();
@@ -170,6 +183,8 @@ public final class TsqlRuntime {
   private boolean waitClient;
   private boolean stop;
   private String failMessage;
+  private final Set<String> seenAccess = new HashSet<String>();
+  private List<Access> pendingAccess = new ArrayList<Access>();
 
   public TsqlRuntime(String source, String database, String user, TsqlProcedureStore store) {
     this(source, database, user, store, TsqlAccess.OWNER_ONLY, 1000000L, 32);
@@ -236,6 +251,31 @@ public final class TsqlRuntime {
 
   public Map<String, String> procedureOptions() {
     return procedureOptions;
+  }
+
+  /**
+   * Procedure operations first seen inside stored bodies since the last call.
+   * Operations of the client batch itself are left out: the frontend lists those.
+   */
+  public List<Access> drainAccess() {
+    if (pendingAccess.isEmpty()) return Collections.<Access>emptyList();
+    List<Access> out = pendingAccess;
+    pendingAccess = new ArrayList<Access>();
+    return out;
+  }
+
+  private void noteAccess(String db, String procedure, String privilege) {
+    if (procedure == null || procedure.isEmpty()) return;
+    boolean nested = false;
+    for (Frame frame : stack) {
+      if (frame.procBody) {
+        nested = true;
+        break;
+      }
+    }
+    if (!nested) return;
+    String key = (db + "." + procedure).toLowerCase(Locale.ROOT) + " " + privilege;
+    if (seenAccess.add(key)) pendingAccess.add(new Access(db, procedure, privilege));
   }
 
   private Step advance() {
@@ -422,7 +462,7 @@ public final class TsqlRuntime {
     if (stmt instanceof TsqlAst.CreateProc) {
       TsqlAst.CreateProc proc = (TsqlAst.CreateProc) stmt;
       if (!access.canCreate(proc.database == null ? database : proc.database, user)) {
-        throw new TsqlParser.ParseException(String.format(
+        throw denied(String.format(
             "User '%s' does not have privileges to CREATE procedures in database '%s'",
             user, proc.database == null ? database : proc.database));
       }
@@ -430,7 +470,7 @@ public final class TsqlRuntime {
       String current = store.getOwner(dbName, proc.name);
       if (current != null && !TsqlAccess.isOwner(current, user)
           && !access.canReplaceAny(dbName, user)) {
-        throw new TsqlParser.ParseException(String.format(
+        throw denied(String.format(
             "Procedure %s.%s is owned by '%s'. Only the owner or a user with ALL on "
                 + "database %s may replace it",
             dbName, proc.name, current, dbName));
@@ -446,14 +486,15 @@ public final class TsqlRuntime {
   }
 
   private void pushProc(TsqlAst.ExecProc call) {
+    String db = call.database == null ? database : call.database;
+    noteAccess(db, call.name, "SELECT");
     int depth = 0;
     for (Frame frame : stack) if (frame.procBody) depth++;
     if (maxNesting > 0 && depth + 1 > maxNesting) {
       throw new TsqlError("Procedure nesting exceeded " + maxNesting + " (--tsql_max_nesting)");
     }
-    String db = call.database == null ? database : call.database;
     if (call.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
+      throw denied(String.format(
           "User '%s' does not have privileges to access database '%s'", user, db));
     }
     String key = (db + "." + call.name).toLowerCase(Locale.ROOT);
@@ -615,10 +656,20 @@ public final class TsqlRuntime {
     if (child.returnTarget != null) setVar(parent, child.returnTarget, child.returnValue);
   }
 
+  /**
+   * A privilege or ownership denial. Not a {@link TsqlError}, so TRY/CATCH cannot
+   * swallow it. The prefix is what the coordinator's audit log reads as an
+   * authorization failure.
+   */
+  private static TsqlParser.ParseException denied(String message) {
+    return new TsqlParser.ParseException("AuthorizationException: " + message);
+  }
+
   private void dropProc(TsqlAst.DropProc drop) {
     String db = drop.database == null ? database : drop.database;
+    noteAccess(db, drop.name, "DROP");
     if (drop.database != null && !access.canAccessDatabase(db, user)) {
-      throw new TsqlParser.ParseException(String.format(
+      throw denied(String.format(
           "User '%s' does not have privileges to access database '%s'", user, db));
     }
     String owner = store.getOwner(db, drop.name);
@@ -627,7 +678,7 @@ public final class TsqlRuntime {
       throw new TsqlError("Unknown procedure " + drop.name);
     }
     if (!TsqlAccess.isOwner(owner, user) && !access.canReplaceAny(db, user)) {
-      throw new TsqlError("Procedure " + db + "." + drop.name + " is owned by '" + owner + "'");
+      throw denied("Procedure " + db + "." + drop.name + " is owned by '" + owner + "'");
     }
     store.drop(db, drop.name);
     defined.remove((db + "." + drop.name).toLowerCase(Locale.ROOT));
