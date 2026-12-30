@@ -186,7 +186,7 @@ public final class LpsqlRuntimeTest {
         + "END";
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
     TsqlRuntime create = new TsqlRuntime(src, "default", "owner", store);
-    TsqlRuntime.Step created = create.next(null);
+    TsqlRuntime.Step created = finish(create);
     check(created.kind == TsqlRuntime.Kind.FINISHED, "create finished: " + created.errorMessage);
     String stored = store.getSource("default", "p");
     check(stored != null && stored.startsWith("LPSQL"), "stored batch: " + stored);
@@ -217,7 +217,7 @@ public final class LpsqlRuntimeTest {
         "LPSQL\nCREATE OR REPLACE PROCEDURE custom_db.stored_p (IN n INT)\nBEGIN\n"
             + "  SELECT :n AS result;\nEND",
         "default", "owner", store);
-    TsqlRuntime.Step created = create.next(null);
+    TsqlRuntime.Step created = finish(create);
     check(created.kind == TsqlRuntime.Kind.FINISHED,
         "qualified create: " + created.errorMessage);
     check(store.getSource("custom_db", "stored_p") != null, "stored under the qualifier");
@@ -283,6 +283,14 @@ public final class LpsqlRuntimeTest {
     }
   }
 
+  private static TsqlRuntime.Step finish(TsqlRuntime runtime) {
+    TsqlRuntime.Step step;
+    do {
+      step = runtime.next(null);
+    } while (step.kind == TsqlRuntime.Kind.YIELD);
+    return step;
+  }
+
   private static String lpsql(String body) {
     return "LPSQL $$\n" + body + "\n$$";
   }
@@ -295,10 +303,14 @@ public final class LpsqlRuntimeTest {
       TsqlRuntime.MemoryStore store) {
     TsqlRuntime rt = new TsqlRuntime(src, "default", "tester", store);
     TsqlSqlRunner.Result prev = null;
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 1000; i++) {
       TsqlRuntime.Step step = rt.next(prev);
       if (step.kind == TsqlRuntime.Kind.FAILED) {
         throw new AssertionError(step.errorMessage);
+      }
+      if (step.kind == TsqlRuntime.Kind.YIELD) {
+        prev = null;
+        continue;
       }
       if (step.kind != TsqlRuntime.Kind.SQL) return step;
       prev = runner.execute(step.sql, step.procedureOptions);

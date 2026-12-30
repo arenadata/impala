@@ -403,12 +403,31 @@ Status TsqlChildQuery::FetchInternal(int max_rows, bool* hit_cap) {
   }
   server_->ExecuteStatement(exec_resp, req);
   RETURN_IF_ERROR(Status(exec_resp.status));
-  handle_ = exec_resp.operationHandle;
+  TUniqueId query_id;
+  bool cancelled = false;
+  Status id_status;
   {
     lock_guard<mutex> l(lock_);
+    handle_ = exec_resp.operationHandle;
+    TUniqueId secret_unused;
+    id_status = ImpalaServer::THandleIdentifierToTUniqueId(
+        handle_.operationId, &query_id_, &secret_unused);
     running_ = true;
+    cancelled = cancelled_;
+    query_id = query_id_;
+  }
+  if (!id_status.ok()) return id_status;
+  // Cancel during ExecuteStatement cannot reach the child: the handle is not
+  // published yet. Cancel it now that the id is known.
+  if (cancelled) {
+    CancelRunning(query_id);
+    return Status::CANCELLED;
   }
 
+  {
+    lock_guard<mutex> l(lock_);
+    if (cancelled_) return Status::CANCELLED;
+  }
   TGetResultSetMetadataReq meta_req;
   meta_req.operationHandle = handle_;
   TGetResultSetMetadataResp meta_resp;
@@ -474,14 +493,24 @@ Status TsqlChildQuery::FetchInternal(int max_rows, bool* hit_cap) {
   return Status::OK();
 }
 
+void TsqlChildQuery::CancelRunning(const TUniqueId& query_id) {
+  // Bypass HS2 so the parent session is not re-checked on the cancelling thread
+  // and is not attached to that thread's connection.
+  Status status = server_->CancelInternal(query_id);
+  if (!status.ok()) {
+    VLOG_QUERY << "T-SQL child cancel: " << status.GetDetail();
+  }
+}
+
 void TsqlChildQuery::Cancel() {
-  lock_guard<mutex> l(lock_);
-  cancelled_ = true;
-  if (!running_) return;
-  TCancelOperationReq req;
-  req.operationHandle = handle_;
-  TCancelOperationResp resp;
-  server_->CancelOperation(resp, req);
+  TUniqueId query_id;
+  {
+    lock_guard<mutex> l(lock_);
+    cancelled_ = true;
+    if (!running_) return;
+    query_id = query_id_;
+  }
+  CancelRunning(query_id);
 }
 
 } // namespace impala

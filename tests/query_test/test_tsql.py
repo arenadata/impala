@@ -19,8 +19,13 @@
 # impalads, HDFS), which is where a removed single-node workaround would show up.
 from __future__ import absolute_import, division, print_function
 
+import json
+import time
+
+from tests.common.impala_cluster import ImpalaCluster
 from tests.common.impala_test_suite import ImpalaTestSuite
 from tests.common.skip import SkipIfFS
+from tests.util.cancel_util import assert_kill_ok
 
 
 class TestTsql(ImpalaTestSuite):
@@ -119,3 +124,76 @@ class TestTsql(ImpalaTestSuite):
         "SELECT 'hijacked' AS who; END", user='impala_other')
     text = str(failure).lower()
     assert 'owned by' in text or 'privileges' in text
+
+  def _is_running(self, client, handle):
+    state = client.get_state(handle)
+    states = getattr(client, 'QUERY_STATES', None)
+    if states is not None and state == states.get('RUNNING'):
+      return True
+    return 'RUNNING' in str(state).upper()
+
+  def _wait_until_running(self, client, handle, timeout_s=10):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+      if self._is_running(client, handle):
+        return
+      state = str(client.get_state(handle)).upper()
+      if 'EXCEPTION' in state or 'ERROR' in state:
+        raise AssertionError("procedure failed before it could be cancelled")
+      time.sleep(0.2)
+    raise AssertionError("procedure did not start running")
+
+  def test_kill_query_stops_slow_child(self, vector):
+    """KILL QUERY stops a procedure that is waiting inside sleep()."""
+    handle = self.execute_query_async("TSQL\nSELECT sleep(60000) AS s;")
+    try:
+      self._wait_until_running(self.client, handle)
+      query_id = self.client.get_query_id(handle)
+      killer = self.create_client_for_nth_impalad(0, vector.get_protocol())
+      try:
+        assert_kill_ok(killer, query_id)
+      finally:
+        killer.close()
+      deadline = time.time() + 10
+      err = None
+      while time.time() < deadline:
+        try:
+          self.client.fetch("TSQL\nSELECT sleep(60000) AS s;", handle)
+        except Exception as e:
+          err = str(e)
+          break
+        time.sleep(0.2)
+      assert err is not None, "cancelled procedure kept running"
+      assert 'cancel' in err.lower() or 'invalid or unknown query handle' in err.lower()
+    finally:
+      try:
+        self.client.close_query(handle)
+      except Exception:
+        pass
+
+  def test_close_session_stops_slow_child(self, vector):
+    """Closing the issuing session stops the procedure and its child statement."""
+    client = self.create_client_for_nth_impalad(0, vector.get_protocol())
+    handle = client.execute_async("TSQL\nSELECT sleep(60000) AS s;")
+    self._wait_until_running(client, handle)
+    service = ImpalaCluster.get_e2e_test_cluster().impalads[0].service
+    sessions = json.loads(service.read_debug_webpage("sessions?json")).get("sessions") or []
+    closed = 0
+    for session in sessions:
+      inflight = session.get("num_inflight_queries") or 0
+      if inflight and session.get("session_id"):
+        service.read_debug_webpage("close_session?session_id=%s" % session["session_id"])
+        closed += 1
+    assert closed >= 1, "no session with the sleeping procedure"
+    deadline = time.time() + 10
+    while time.time() < deadline:
+      queries = json.loads(service.read_debug_webpage("queries?json"))
+      running = queries.get("in_flight_queries") or []
+      if not any("sleep" in (q.get("stmt") or "").lower() for q in running):
+        try:
+          client.close()
+        except Exception:
+          pass
+        return
+      time.sleep(0.2)
+    raise AssertionError("procedure still running after session close")

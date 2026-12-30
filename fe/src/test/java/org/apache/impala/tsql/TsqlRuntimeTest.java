@@ -75,6 +75,7 @@ public final class TsqlRuntimeTest {
     ownerCanReplaceAndStrangerCannot();
     principalOwnerIsTheShortNameUser();
     memoryStoreListsNames();
+    nestedCallYieldsAfterEachLookup();
     if (failed > 0) {
       System.err.println(failed + " test(s) failed");
       throw new AssertionError(failed + " test(s) failed");
@@ -509,7 +510,7 @@ public final class TsqlRuntimeTest {
   private static void ownerCanReplaceAndStrangerCannot() {
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
     String create = "CREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n";
-    TsqlRuntime.Step step = new TsqlRuntime(batch(create), "default", "alice", store).next(null);
+    TsqlRuntime.Step step = finish(new TsqlRuntime(batch(create), "default", "alice", store));
     check(step.kind == TsqlRuntime.Kind.FINISHED, "alice create: " + step.errorMessage);
 
     TsqlAccess noReplace = new TsqlAccess() {
@@ -526,7 +527,7 @@ public final class TsqlRuntimeTest {
       public boolean canReplaceAny(String database, String user) { return true; }
     };
     String replace = "CREATE OR ALTER PROCEDURE p AS BEGIN SELECT 2 AS result; END\n";
-    step = new TsqlRuntime(batch(replace), "default", "carol", store, admin).next(null);
+    step = finish(new TsqlRuntime(batch(replace), "default", "carol", store, admin));
     check(step.kind == TsqlRuntime.Kind.FINISHED, "admin replace: " + step.errorMessage);
     check("alice".equals(store.getOwner("default", "p")),
         "owner stayed " + store.getOwner("default", "p"));
@@ -567,10 +568,10 @@ public final class TsqlRuntimeTest {
       TsqlRuntime.Step step =
           new TsqlRuntime(batch(replace), "default", "bob", store, noReplace).next(null);
       check(step.kind == TsqlRuntime.Kind.FAILED, "bob should not replace it");
-      step = new TsqlRuntime(batch(replace), "default", "alice", store, noReplace).next(null);
+      step = finish(new TsqlRuntime(batch(replace), "default", "alice", store, noReplace));
       check(step.kind == TsqlRuntime.Kind.FINISHED, "alice replace: " + step.errorMessage);
-      step = new TsqlRuntime("TSQL\nDROP PROCEDURE p;\n", "default", "alice", store,
-          noReplace).next(null);
+      step = finish(new TsqlRuntime("TSQL\nDROP PROCEDURE p;\n", "default", "alice", store,
+          noReplace));
       check(step.kind == TsqlRuntime.Kind.FINISHED, "alice drop: " + step.errorMessage);
       check(store.getOwner("default", "p") == null, "dropped");
     } finally {
@@ -608,7 +609,7 @@ public final class TsqlRuntimeTest {
     String create = ""
         + "CREATE PROCEDURE p @a STRING = 'A', @b STRING = 'B', @c STRING = 'C'\n"
         + "AS BEGIN SELECT @a AS a, @b AS b, @c AS c; END\n";
-    TsqlRuntime.Step created = new TsqlRuntime(batch(create), "default", "tester", store).next(null);
+    TsqlRuntime.Step created = finish(new TsqlRuntime(batch(create), "default", "tester", store));
     check(created.kind == TsqlRuntime.Kind.FINISHED, "create p: " + created.errorMessage);
     return store;
   }
@@ -663,8 +664,8 @@ public final class TsqlRuntimeTest {
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
     store.upsert("default", "p", "alice",
         "TSQL\nCREATE PROCEDURE p AS BEGIN SELECT 1 AS result; END\n");
-    TsqlRuntime.Step step = new TsqlRuntime(
-        "TSQL\nEXEC p;\n", "default", "bob", store, denyDatabase()).next(null);
+    TsqlRuntime.Step step = finish(new TsqlRuntime(
+        "TSQL\nEXEC p;\n", "default", "bob", store, denyDatabase()));
     check(step.kind == TsqlRuntime.Kind.CLIENT_RESULT, "unqualified call was " + step.kind
         + " " + step.errorMessage);
     check(step.sql != null && step.sql.contains("1"), "sql was " + step.sql);
@@ -695,6 +696,64 @@ public final class TsqlRuntimeTest {
     check(step.sql.contains("-2"), "negative arg substituted: " + step.sql);
   }
 
+  private static void nestedCallYieldsAfterEachLookup() {
+    TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
+    TsqlRuntime creating = new TsqlRuntime(
+        batch("CREATE PROCEDURE p AS BEGIN INSERT INTO t VALUES (1); END"),
+        "default", "tester", store);
+    TsqlRuntime.Step created;
+    do {
+      created = creating.next(null);
+      if (created.kind == TsqlRuntime.Kind.FAILED) {
+        throw new AssertionError(created.errorMessage);
+      }
+    } while (created.kind == TsqlRuntime.Kind.YIELD);
+    check(created.kind == TsqlRuntime.Kind.FINISHED, "create finished: " + created.kind);
+
+    TsqlRuntime rt = new TsqlRuntime(batch(
+        "DECLARE @i INT = 0;\n"
+            + "WHILE @i < 3 BEGIN\n"
+            + "  EXEC p;\n"
+            + "  SET @i = @i + 1;\n"
+            + "END\n"
+            + "SELECT @i AS result;\n"),
+        "default", "tester", store);
+    RecordingRunner runner = new RecordingRunner();
+    TsqlSqlRunner.Result prev = null;
+    int yields = 0;
+    int sqls = 0;
+    TsqlRuntime.Step step = null;
+    for (int i = 0; i < 1000; i++) {
+      step = rt.next(prev);
+      if (step.kind == TsqlRuntime.Kind.FAILED) {
+        throw new AssertionError(step.errorMessage);
+      }
+      if (step.kind == TsqlRuntime.Kind.YIELD) {
+        yields++;
+        prev = null;
+        continue;
+      }
+      if (step.kind == TsqlRuntime.Kind.SQL) {
+        sqls++;
+        prev = runner.execute(step.sql, step.procedureOptions);
+        continue;
+      }
+      break;
+    }
+    check(yields >= 3, "yield after each EXEC, got " + yields);
+    check(sqls == 3, "three inner inserts, got " + sqls);
+    check(step != null && step.kind == TsqlRuntime.Kind.CLIENT_RESULT,
+        "final select: " + (step == null ? "null" : step.kind));
+  }
+
+  private static TsqlRuntime.Step finish(TsqlRuntime runtime) {
+    TsqlRuntime.Step step;
+    do {
+      step = runtime.next(null);
+    } while (step.kind == TsqlRuntime.Kind.YIELD);
+    return step;
+  }
+
   private static String batch(String src) {
     if (DialectCheck.leadingIs(src, "TSQL") || DialectCheck.leadingIs(src, "LPSQL")) return src;
     return "TSQL\n" + src;
@@ -707,7 +766,11 @@ public final class TsqlRuntimeTest {
     if (split < 0) split = text.lastIndexOf("\nCALL ");
     if (split > 0 && (text.contains("PROCEDURE") || text.contains("procedure"))) {
       String create = text.substring(0, split);
-      TsqlRuntime.Step created = new TsqlRuntime(batch(create), "default", "tester", store).next(null);
+      TsqlRuntime creating = new TsqlRuntime(batch(create), "default", "tester", store);
+      TsqlRuntime.Step created;
+      do {
+        created = creating.next(null);
+      } while (created.kind == TsqlRuntime.Kind.YIELD);
       if (created.kind == TsqlRuntime.Kind.FAILED) throw new AssertionError(created.errorMessage);
       text = text.substring(split + 1);
     }

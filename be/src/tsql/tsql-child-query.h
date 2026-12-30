@@ -74,13 +74,17 @@ class TsqlChildQuery {
   // Closes the HS2 operation after it has been opened. Safe to call when the
   // statement failed; a second close is ignored by the server.
   void Close();
+  // Cancels the child query id. Caller must not hold lock_.
+  void CancelRunning(const TUniqueId& query_id);
   ClientRequestState* parent_;
   ImpalaServer* server_;
   std::string sql_;
-  // mutex, not a spinlock: Cancel() calls CancelOperation while holding it.
+  // Protects cancelled_, running_, handle_ and query_id_. CancelInternal runs
+  // outside this lock.
   std::mutex lock_;
   bool cancelled_ = false;
   apache::hive::service::cli::thrift::TOperationHandle handle_;
+  TUniqueId query_id_;
   bool running_ = false;
   std::map<std::string, std::string> options_;
   std::vector<std::string> columns_;

@@ -140,8 +140,8 @@ public class TsqlReviewTest {
     assertEquals(TsqlRuntime.Kind.FAILED, loop.kind);
     assertTrue(loop.errorMessage, loop.errorMessage.contains("exceeded"));
     TsqlRuntime.MemoryStore store = define("CREATE PROCEDURE self_p AS BEGIN EXEC self_p; END\n");
-    TsqlRuntime.Step failed = new TsqlRuntime("TSQL\nEXEC self_p;\n", "default", "t", store,
-        TsqlAccess.OWNER_ONLY, 1000000L, 4).next(null);
+    TsqlRuntime.Step failed = finish(new TsqlRuntime("TSQL\nEXEC self_p;\n", "default", "t", store,
+        TsqlAccess.OWNER_ONLY, 1000000L, 4));
     assertEquals(TsqlRuntime.Kind.FAILED, failed.kind);
     assertTrue(failed.errorMessage, failed.errorMessage.contains("nesting"));
   }
@@ -156,8 +156,8 @@ public class TsqlReviewTest {
     TsqlRuntime.Step denied = new TsqlRuntime("TSQL\nDROP PROCEDURE mine;\n", "default", "bob",
         store).next(null);
     assertEquals(TsqlRuntime.Kind.FAILED, denied.kind);
-    TsqlRuntime.Step dropped = new TsqlRuntime("TSQL\nDROP PROCEDURE mine;\n", "default", "tester",
-        store).next(null);
+    TsqlRuntime.Step dropped = finish(new TsqlRuntime("TSQL\nDROP PROCEDURE mine;\n", "default",
+        "tester", store));
     assertEquals(dropped.errorMessage, TsqlRuntime.Kind.FINISHED, dropped.kind);
   }
 
@@ -171,9 +171,17 @@ public class TsqlReviewTest {
 
   private static TsqlRuntime.MemoryStore define(String create) {
     TsqlRuntime.MemoryStore store = new TsqlRuntime.MemoryStore();
-    TsqlRuntime.Step step = new TsqlRuntime("TSQL\n" + create, "default", "tester", store).next(null);
+    TsqlRuntime.Step step = finish(new TsqlRuntime("TSQL\n" + create, "default", "tester", store));
     if (step.kind == TsqlRuntime.Kind.FAILED) throw new AssertionError(step.errorMessage);
     return store;
+  }
+
+  private static TsqlRuntime.Step finish(TsqlRuntime runtime) {
+    TsqlRuntime.Step step;
+    do {
+      step = runtime.next(null);
+    } while (step.kind == TsqlRuntime.Kind.YIELD);
+    return step;
   }
 
   private static String sql(String src) {

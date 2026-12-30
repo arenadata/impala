@@ -58,7 +58,7 @@ class TsqlExecutor {
   bool cancelled_ = false;
   bool admitted_ = false;
   void Release();
-  // mutex, not a spinlock: Cancel() calls CancelOperation while holding it.
+  // mutex, not a spinlock: Cancel() calls into the child while holding it.
   std::mutex lock_;
 
   DISALLOW_COPY_AND_ASSIGN(TsqlExecutor);

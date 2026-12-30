@@ -732,6 +732,7 @@ class ImpalaServer : public ImpalaServiceIf,
   struct ExpirationEvent;
   class SecretArg;
   friend class ChildQuery;
+  friend class TsqlChildQuery; // ADH-TSQL
   friend class ControlService;
   friend class ImpalaHttpHandler;
   friend struct SessionState;
